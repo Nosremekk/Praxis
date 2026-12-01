@@ -101,3 +101,33 @@ func BenchmarkValidatorInspectGoTestsAST(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkGoTestStreamParser(b *testing.B) {
+	for _, events := range []int{100, 1000, 10000} {
+		events := events
+		b.Run(fmt.Sprintf("events_%d", events), func(b *testing.B) {
+			var payload []byte
+			payload = append(payload, `{"Action":"start","Package":"pkg/bench"}`+"\n"...)
+			for i := 0; i < events; i++ {
+				line := fmt.Sprintf(`{"Action":"output","Package":"pkg/bench","Test":"Test_%d","Output":"=== RUN Test_%d\n"}`+"\n", i%50, i%50)
+				payload = append(payload, line...)
+			}
+			for i := 0; i < 50; i++ {
+				payload = append(payload, fmt.Sprintf(`{"Action":"run","Package":"pkg/bench","Test":"Test_%d"}`+"\n", i)...)
+				payload = append(payload, fmt.Sprintf(`{"Action":"pass","Package":"pkg/bench","Test":"Test_%d"}`+"\n", i)...)
+			}
+			payload = append(payload, `{"Action":"pass","Package":"pkg/bench"}`+"\n"...)
+
+			b.SetBytes(int64(len(payload)))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				p := validator.NewGoTestStreamParser(0)
+				_, _ = p.Write(payload)
+				res := p.Finish()
+				if !res.StreamComplete || len(res.PassedNames) != 50 {
+					b.Fatalf("unexpected stream parse result: %+v", res)
+				}
+			}
+		})
+	}
+}

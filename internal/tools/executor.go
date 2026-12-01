@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,6 +43,9 @@ type CommandRequest struct {
 	EnvAllowlist      []string
 	RequiredIsolation isolation.Level
 	IsolationProbe    *isolation.ProbeReport // opcional para injeção determinística em testes
+	// StdoutSink, quando definido, recebe incrementalmente o fluxo completo de stdout
+	// enquanto CommandResult.Stdout mantém apenas uma prévia limitada (MaxOutputBytes).
+	StdoutSink io.Writer
 }
 
 // CommandResult registra a saída separada, código de saída e duração real da execução.
@@ -157,7 +161,20 @@ func (e *CommandExecutor) Run(ctx context.Context, req CommandRequest) (CommandR
 	finalBin := resolvedBin
 	finalArgs := req.Args
 	if reqIso == isolation.LevelSandbox {
-		wrappedBin, wrappedArgs, err := isolation.WrapBwrap(probeRep.BwrapPath, filepath.Clean(req.WorkDir), resolvedBin, req.Args)
+		var roBinds []string
+		if execName == "go" {
+			// Monta exclusivamente GOMODCACHE em modo somente leitura (sem expor $HOME nem rede)
+			// e direciona caches graváveis (GOCACHE/HOME/GOPATH) para /tmp efêmero dentro do bwrap.
+			if modCache := detectGoModCache(resolvedBin); modCache != "" {
+				roBinds = append(roBinds, modCache)
+				safeEnv = setEnvVar(safeEnv, "GOMODCACHE", modCache)
+			}
+			safeEnv = setEnvVar(safeEnv, "HOME", "/tmp/praxis-home")
+			safeEnv = setEnvVar(safeEnv, "GOCACHE", "/tmp/praxis-gocache")
+			safeEnv = setEnvVar(safeEnv, "GOPATH", "/tmp/praxis-gopath")
+			safeEnv = setEnvVar(safeEnv, "GOPROXY", "off")
+		}
+		wrappedBin, wrappedArgs, err := isolation.WrapBwrap(probeRep.BwrapPath, filepath.Clean(req.WorkDir), resolvedBin, req.Args, roBinds...)
 		if err != nil {
 			return res, err
 		}
@@ -173,7 +190,11 @@ func (e *CommandExecutor) Run(ctx context.Context, req CommandRequest) (CommandR
 
 	stdoutBuf := &limitedBuffer{max: maxBytes}
 	stderrBuf := &limitedBuffer{max: maxBytes}
-	cmd.Stdout = stdoutBuf
+	if req.StdoutSink != nil {
+		cmd.Stdout = io.MultiWriter(req.StdoutSink, stdoutBuf)
+	} else {
+		cmd.Stdout = stdoutBuf
+	}
 	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
@@ -214,13 +235,43 @@ func (e *CommandExecutor) Run(ctx context.Context, req CommandRequest) (CommandR
 	if execCtx.Err() != nil {
 		return res, mapCtxErr(execCtx.Err())
 	}
-	if res.StdoutTruncated || res.StderrTruncated {
+	// Quando há StdoutSink incremental, o truncamento da prévia de stdout é apenas visual
+	// e não configura erro de limite; stderr excessivo ou falta de sink continuam falhando.
+	if (req.StdoutSink == nil && res.StdoutTruncated) || res.StderrTruncated {
 		return res, fmt.Errorf("%w: limit of %d bytes exceeded", ErrOutputLimitExceeded, maxBytes)
 	}
 	if runErr != nil {
 		return res, fmt.Errorf("command %q failed (exit %d): %w", execName, res.ExitCode, runErr)
 	}
 	return res, nil
+}
+
+func detectGoModCache(goBin string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, goBin, "env", "GOMODCACHE").Output()
+	if err != nil {
+		return ""
+	}
+	dir := strings.TrimSpace(string(out))
+	if dir == "" {
+		return ""
+	}
+	if info, err := os.Stat(dir); err == nil && info.IsDir() {
+		return dir
+	}
+	return ""
+}
+
+func setEnvVar(env []string, key, val string) []string {
+	prefix := key + "="
+	for i, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			env[i] = prefix + val
+			return env
+		}
+	}
+	return append(env, prefix+val)
 }
 
 func resolveTrustedExecutable(name string) (string, error) {

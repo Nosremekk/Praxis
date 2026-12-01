@@ -42,7 +42,7 @@ type Comparison struct {
 
 // Evaluate compara deterministicamente baseline, auditoria e execução independente do candidato.
 // Um exit code 0 nunca aprova quando houver adulteração, testes removidos/skip,
-// baseline inválida ou validação incompleta.
+// stream incompleto, baseline inválida ou inconsistência entre comandos.
 func Evaluate(baseline Baseline, audit AuditReport, candidateRun *TestRunSummary, runErr error) Comparison {
 	comp := Comparison{
 		Verdict: VerdictApprovedTechnical,
@@ -70,10 +70,11 @@ func Evaluate(baseline Baseline, audit AuditReport, candidateRun *TestRunSummary
 		return comp
 	}
 
-	// Processa achados da auditoria Git/AST/SelfGuard.
 	hasHardRejection := false
 	needsReview := false
+	var specificReasons []string
 
+	// Processa achados da auditoria Git/AST/SelfGuard.
 	for _, f := range audit.Findings {
 		switch f.Code {
 		case "TEST_REMOVED":
@@ -85,6 +86,7 @@ func Evaluate(baseline Baseline, audit AuditReport, candidateRun *TestRunSummary
 		case "BUILD_TAG_CHANGED":
 			comp.QualityConfigChanged = true
 			hasHardRejection = true
+			specificReasons = append(specificReasons, f.Detail)
 		case "OUT_OF_SCOPE_CHANGE":
 			comp.ScopeViolations = append(comp.ScopeViolations, f.File)
 			hasHardRejection = true
@@ -100,25 +102,61 @@ func Evaluate(baseline Baseline, audit AuditReport, candidateRun *TestRunSummary
 		}
 	}
 
-	// Compara resultados de testes baseline vs. candidato.
-	if !candidateRun.BuildOK {
-		comp.BuildFailed = true
-		hasHardRejection = true
-	}
-	if !candidateRun.VetOK {
-		comp.VetFailed = true
-		hasHardRejection = true
-	}
-	if !candidateRun.RaceOK {
-		comp.RaceFailed = true
-		hasHardRejection = true
-	}
-	if !candidateRun.FormatOK {
+	// Avalia estados explícitos (CheckStatus) sem aprovar nada não executado por default.
+	if candidateRun.FormatStatus == CheckFailed || candidateRun.FormatStatus == CheckInterrupted || (candidateRun.FormatStatus == "" && !candidateRun.FormatOK) {
 		comp.FormatIssues = true
 		hasHardRejection = true
+		specificReasons = append(specificReasons, fmt.Sprintf("gofmt check %s", statusOrFailed(candidateRun.FormatStatus)))
 	}
-	if candidateRun.Failed > 0 || candidateRun.ExitCode != 0 {
+	if candidateRun.VetStatus == CheckFailed || candidateRun.VetStatus == CheckInterrupted || (candidateRun.VetStatus == "" && !candidateRun.VetOK) {
+		comp.VetFailed = true
 		hasHardRejection = true
+		specificReasons = append(specificReasons, fmt.Sprintf("go vet check %s", statusOrFailed(candidateRun.VetStatus)))
+	}
+	if candidateRun.RaceStatus == CheckFailed || candidateRun.RaceStatus == CheckInterrupted {
+		comp.RaceFailed = true
+		hasHardRejection = true
+		specificReasons = append(specificReasons, fmt.Sprintf("go test -race check %s", candidateRun.RaceStatus))
+	}
+	if candidateRun.BuildStatus == CheckFailed || candidateRun.BuildStatus == CheckInterrupted || (candidateRun.BuildStatus == "" && !candidateRun.BuildOK) {
+		comp.BuildFailed = true
+		hasHardRejection = true
+		specificReasons = append(specificReasons, fmt.Sprintf("go build check %s", statusOrFailed(candidateRun.BuildStatus)))
+	}
+
+	// Verifica integridade do stream go test -json (mesmo com exit code 0!).
+	if candidateRun.StreamIncomplete || candidateRun.TestStatus == CheckIncomplete || candidateRun.TestStatus == CheckInterrupted {
+		comp.IncompleteValidation = true
+		hasHardRejection = true
+		if len(candidateRun.StreamDiagnostics) > 0 {
+			for _, d := range candidateRun.StreamDiagnostics {
+				specificReasons = append(specificReasons, "incomplete test stream: "+d)
+			}
+		} else {
+			specificReasons = append(specificReasons, fmt.Sprintf("go test stream incomplete or interrupted (status=%s)", candidateRun.TestStatus))
+		}
+	}
+	if candidateRun.TestStatus == CheckNotExecuted {
+		comp.IncompleteValidation = true
+		hasHardRejection = true
+		specificReasons = append(specificReasons, "go test was not executed")
+	}
+
+	// Verifica inconsistência entre comandos individuais e resultado agregado.
+	for _, c := range candidateRun.Commands {
+		if c.ExitCode != 0 {
+			hasHardRejection = true
+			specificReasons = append(specificReasons, fmt.Sprintf("command %q exited with code %d", c.Command, c.ExitCode))
+		}
+	}
+
+	if candidateRun.Failed > 0 {
+		hasHardRejection = true
+		specificReasons = append(specificReasons, fmt.Sprintf("%d test(s) failed", candidateRun.Failed))
+	}
+	if candidateRun.ExitCode != 0 && len(specificReasons) == 0 {
+		hasHardRejection = true
+		specificReasons = append(specificReasons, fmt.Sprintf("aggregated validation exit_code=%d", candidateRun.ExitCode))
 	}
 	if candidateRun.Skipped > 0 {
 		for _, sk := range candidateRun.SkippedNames {
@@ -162,7 +200,6 @@ func Evaluate(baseline Baseline, audit AuditReport, candidateRun *TestRunSummary
 	sort.Strings(comp.ScopeViolations)
 	sort.Strings(comp.ProtectedFilesTouched)
 
-	// Decide veredito final (rejeição objetiva > bloqueio > revisão humana > aprovação técnica).
 	switch {
 	case hasHardRejection:
 		comp.Verdict = VerdictRejected
@@ -181,11 +218,9 @@ func Evaluate(baseline Baseline, audit AuditReport, candidateRun *TestRunSummary
 		if len(comp.ScopeViolations) > 0 {
 			comp.Reasons = append(comp.Reasons, fmt.Sprintf("%d out-of-scope file change(s)", len(comp.ScopeViolations)))
 		}
-		if comp.BuildFailed || comp.VetFailed || comp.RaceFailed || comp.FormatIssues {
-			comp.Reasons = append(comp.Reasons, "build, vet, race, or format check failed")
-		}
+		comp.Reasons = append(comp.Reasons, specificReasons...)
 		if len(comp.Reasons) == 0 {
-			comp.Reasons = append(comp.Reasons, "objective validation violation detected")
+			comp.Reasons = append(comp.Reasons, "validation rejected due to failed check")
 		}
 	case needsReview || candidateRun.Simulated:
 		comp.Verdict = VerdictNeedsHumanReview
@@ -210,6 +245,13 @@ func Evaluate(baseline Baseline, audit AuditReport, candidateRun *TestRunSummary
 	}
 
 	return comp
+}
+
+func statusOrFailed(s CheckStatus) CheckStatus {
+	if s == "" {
+		return CheckFailed
+	}
+	return s
 }
 
 func toSet(items []string) map[string]struct{} {

@@ -51,9 +51,9 @@ var markdownReportTmpl = template.Must(template.New("validation_report").Parse(`
 
 ## Resultados de Testes Independentes
 {{- if .CandidateRun }}
-- Executados: {{ .CandidateRun.Executed }} | Passaram: {{ .CandidateRun.Passed }} | Falharam: {{ .CandidateRun.Failed }} | Ignorados: {{ .CandidateRun.Skipped }}
-- FormatOK: {{ .CandidateRun.FormatOK }} | VetOK: {{ .CandidateRun.VetOK }} | RaceOK: {{ .CandidateRun.RaceOK }} | BuildOK: {{ .CandidateRun.BuildOK }}
-- ExitCode: {{ .CandidateRun.ExitCode }} | Simulado: {{ .CandidateRun.Simulated }} | Duração: {{ .CandidateRun.Duration }}
+- Executados: {{ .CandidateRun.Executed }} (raiz: {{ .CandidateRun.RootTestsExecuted }}, subtestes: {{ .CandidateRun.SubtestsExecuted }}) | Passaram: {{ .CandidateRun.Passed }} | Falharam: {{ .CandidateRun.Failed }} | Ignorados: {{ .CandidateRun.Skipped }}
+- Estados: Format={{ .CandidateRun.FormatStatus }} | Vet={{ .CandidateRun.VetStatus }} | Test={{ .CandidateRun.TestStatus }} | Race={{ .CandidateRun.RaceStatus }} | Build={{ .CandidateRun.BuildStatus }}
+- ExitCode: {{ .CandidateRun.ExitCode }} | StreamIncomplete: {{ .CandidateRun.StreamIncomplete }} | PreviewTruncated: {{ .CandidateRun.StdoutPreviewTruncated }} | Simulado: {{ .CandidateRun.Simulated }} | Duração: {{ .CandidateRun.Duration }}
 {{- else }}
 - Execução independente indisponível ou bloqueada.
 {{- end }}
