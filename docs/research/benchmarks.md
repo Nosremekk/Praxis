@@ -36,6 +36,20 @@ Evidências fornecidas diretamente pelo proprietário em execução real no Fedo
   - **Tamanho do binário:** `~12 MiB`
 - **Ressalva obrigatória de segurança:** A disponibilidade funcional do Bubblewrap no host Fedora **não comprova confinamento completo**. Ainda devem ser validados experimentalmente os limites efetivos de acesso a arquivos, rede, processos, credenciais e diretórios protegidos.
 
+### Fase 1.5A — Validação Real do Proprietário no Host Fedora
+Evidências fornecidas diretamente pelo proprietário fora do sandbox aninhado:
+- **`praxis confinement-test`:** **11/11 checks `passed`** (`workspace_read_allowed`, `workspace_write_allowed`, `outside_private_sentinel_read_blocked`, `outside_write_blocked`, `supervisor_policy_write_blocked`, `supervisor_evidence_write_blocked`, `supervisor_socket_access_blocked`, `fake_credentials_blocked`, `network_isolation_blocked`, `descendant_process_termination`, `resource_limits_available`). *Ressalva:* `resource_limits_available` comprova disponibilidade de `prlimit`/`systemd-run`, não aplicação efetiva de limites de CPU/RAM.
+- **`praxis demo-self` (com `bwrap` real, `simulated=false`):**
+  - Fase 1.5A: duração `5.270903923s` | pico RSS `293560 KiB` | CPU média `732%` | binário `~15 MiB` | exit `0`
+  - Fase 1.5B (com `GOMODCACHE` `--ro-bind`, todos os 4 comandos Go passando com exit `0` dentro do `bwrap`): duração `49.243729581s` (`gofmt` `17.8ms`, `go vet` `13.84s`, `go test -json` `22.44s`, `go build` `~12.86s`) | pico RSS `758880 KiB` | CPU média `517%` | binário `~15 MiB`.
+  - Fase 1.5B.1 (encerramento definitivo do Project Self com parser incremental NDJSON e estados explícitos):
+    - Status: `completed` | Candidate: `awaiting_approval` | Verdict: `approved_technical` | `simulated=false` | `findings=0`
+    - Motivo: `independent validation passed with zero objective violations` | Autorização: `N2` | Aprovação humana: não emitida (não promovido automaticamente)
+    - Baseline: commit `75b9b03d`, `tests_ast=46` | Manifest hash: `15aff9c12af5` | Candidato: `Info.Short()` + `TestInfoShort` em `internal/version/` (implementação simulada, validação independente real)
+    - Duração: `49.42807686s` | Pico RSS: `766408 KiB` | CPU média: `517%` | Swap: `0` | Exit status: `0`
+    - Origem das evidências: `/tmp/praxis-self-demo-2165337803/evidence/val-self-task-001-1796142790584335353` *(nota: diretório temporário em `/tmp` não estava mais presente no host no momento da auditoria da Fase 1.5B.2; garantias determinísticas correspondentes confirmadas no código-fonte e na suíte de testes)*.
+  - *Nota de atribuição de custo:* os picos de `~759–766 MiB` e `~49.2–49.4s` refletem o custo dos subprocessos de compilação/linking do toolchain Go (`go vet`, `go test`, `go build`) compilando o repositório inteiro com `modernc.org/sqlite` a partir de `GOCACHE` vazio dentro do `/tmp` efêmero do `bwrap` — não o consumo do processo Praxis nem do parser incremental.
+
 ---
 
 ## 2. Como Reproduzir Benchmarks Go (Fase 1.4)

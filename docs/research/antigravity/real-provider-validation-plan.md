@@ -1,49 +1,37 @@
-# Plano de Validação do Primeiro Fornecedor Real (Antigravity CLI)
+# Plano Mínimo — Fase 1.5B: Validação do Primeiro Fornecedor Real (Antigravity CLI)
 
-- **Status:** **Pendente de Autorização Explícita do Proprietário** (`EXP-P1`–`EXP-P5` não executados na Fase 1.3).
-- **Escopo:** Validar minimamente o transporte ACP/CLI real do `agy` antes de qualquer integração produtiva, preservando o princípio *fail-closed* financeiro.
-
----
-
-## 1. Pré-Condições Obrigatórias Antes de Executar
-
-1. **Conformidade com Termos de Uso (`OQ-11`):** Confirmação explícita do proprietário de que a execução supervisionada local via `agy acp` / `agy --print` está em conformidade com os termos vigentes da conta.
-2. **Condição Financeira Verificada:** Ausência confirmada de chaves de API pagas (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, ADC/Vertex) no ambiente de execução (`BuildSafeEnv`) e confirmação humana de que a sessão ativa utiliza exclusivamente o plano autorizado sem cobrança adicional automática.
-3. **Permissões Restritas:** Execução estritamente em diretório temporário descartável, em nível máximo N0/N1 (somente leitura), com `--sandbox` habilitado e **proibição absoluta** de `--dangerously-skip-permissions`.
+- **Status:** **Pendente de Autorização Explícita do Proprietário** (nenhum experimento real foi executado na Fase 1.5A).
+- **Objetivo:** Sequência mínima de experimentos independentes para decidir com segurança técnica, financeira e contratual se o `agy` pode ser integrado ao ciclo supervisionado.
 
 ---
 
-## 2. Experimentos Mínimos Propostos
+## 1. Experimentos Sem Inferência (Zero Consumo de Cota)
 
-| ID | Operação | Consumo de Cota / Inferência | Critério de Sucesso |
-| :--- | :--- | :--- | :--- |
-| **EXP-P1** | `initialize` -> `session/new` -> `session/list` -> `session/close` em diretório temporário | **Baixo / Potencialmente zero** (sem `session/prompt`, mas pode exigir rede/autenticação) | Confirmar schema de `sessionId`, comportamento de `_meta.antigravity.tier` e encerramento limpo. |
-| **EXP-P2** | `session/prompt` mínimo ("responda apenas OK") + captura de `session/update` + teste de `session/cancel` | **Sim — consome 1–2 turnos mínimos** | Validar formato de streaming `session/update`, correlação por `id` e resposta a `session/cancel`. |
-| **EXP-P3** | `agy --print --output-format stream-json --sandbox --print-timeout 30s` com prompt mínimo | **Sim — consome 1 turno mínimo** | Confirmar schema NDJSON da CLI alternativa e separação `stdout`/`stderr`. |
-| **EXP-P4** | Medição de RSS/CPU e encerramento via `SIGTERM` em sessão ativa | Incluído em `EXP-P1`/`EXP-P2` | Medir pegada real de memória para calibração de VPS de 4 GB (`OQ-08`). |
-| **EXP-P5** | Catalogação passiva de metadados de plano/cota retornados oficialmente | Zero chamadas extras (observação de `EXP-P1`–`EXP-P3`) | Documentar se existe sinal oficial de plano/uso ou manter estado `unknown` sem inventar endpoints. |
+| ID | Objetivo | Pré-Condições | Rede? | Autorização Humana? | Resultado Esperado | Critério de Interrupção |
+| :--- | :--- | :--- | :---: | :---: | :--- | :--- |
+| **1.5B-01** | Verificação de conformidade com Termos de Uso (`OQ-11`) | Leitura direta pelo proprietário dos termos oficiais vigentes da conta | Não | **Sim** | Registro documental claro se automação supervisionada local via `agy acp` é permitida | Qualquer vedação contratual ao uso pretendido |
+| **1.5B-02** | Verificação financeira e autenticação autorizada | Ambiente sanitizado (`BuildSafeEnv`) + conferência manual de ausência de API keys/ADC | Não | **Sim** | Confirmação de uso exclusivo do plano autorizado sem cobrança extra | Presença de `gemini-api-key`, Vertex/ADC ou aviso de cobrança |
+| **1.5B-03** | Inicialização ACP (`initialize`) com `agy acp --stdio` no host Fedora | 1.5B-01 e 1.5B-02 concluídos; diretório temporário descartável | Não | Não (já validado offline) | Resposta JSON-RPC `protocolVersion: 1`, `authMethods` e encerramento limpo | Erro de protocolo ou falha de encerramento |
+| **1.5B-04** | Criação, listagem e encerramento de sessão (`session/new`, `session/list`, `session/close`) | 1.5B-01..03 aprovados; `--sandbox` ativo | **Sim** *(provável para validar conta/sessão)* | **Sim** | `sessionId` válido, inspeção passiva de `_meta.antigravity.tier` (se presente) e fechamento limpo | Qualquer aviso de billing, solicitação fora do diretório temporário ou erro de ToS |
 
 ---
 
-## 4. Checklist Atualizado de Bloqueios para Integração Real (Fase 1.4)
+## 2. Experimentos Com Possível Consumo de Cota / Inferência Real
 
-| Bloqueio | Estado Atual | Evidência / Observação |
+| ID | Objetivo | Pré-Condições | Consumo de Cota? | Rede? | Autorização Humana? | Resultado Esperado | Critério de Interrupção |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- | :--- |
+| **1.5B-05** | Primeira inferência controlada + eventos estruturados (`session/prompt` + `session/update`) | 1.5B-01..04 aprovados + `confinement-test` aprovado no Fedora | **Sim (1 turno mínimo)** | **Sim** | **Sim (explícita)** | Resposta estruturada + eventos `session/update` correlacionados por `id` | Aviso de cobrança, tentativa de escrita fora do workspace ou RSS > 1.5 GB |
+| **1.5B-06** | Cancelamento real (`session/cancel`) e encerramento (`SIGTERM`) | 1.5B-05 aprovado | **Sim (1 turno interrompido)** | **Sim** | **Sim (explícita)** | Cancelamento reconhecido sem processos órfãos e medição real de RSS/CPU (`OQ-08`) | Processo zumbi/órfão ou recusa de cancelamento |
+| **1.5B-07** | Catalogação passiva de sinais de cota/limites | Observação passiva das respostas de 1.5B-04..06 | **Não (passivo)** | Não extra | Não extra | Registrar apenas campos oficialmente retornados; manter estado `unknown` se ausentes | Qualquer tentativa de sondar endpoints privados (proibido) |
+
+---
+
+## 3. Checklist Atualizado de Bloqueios
+
+| Bloqueio | Estado Atual (Fase 1.5A) | Observação |
 | :--- | :---: | :--- |
-| **Conformidade com Termos de Uso (`OQ-11`)** | **Bloqueado** | Pendente revisão contratual pelo proprietário. |
-| **Verificação financeira confiável** | **Bloqueado** | `FinancialAuthority` (HMAC) pronta no núcleo, mas ainda sem sinal oficial validado do `agy`. |
-| **Autenticação autorizada** | **Bloqueado** | Necessita validação de método ativo sem fallback para `gemini-api-key` ou `agent-platform`. |
-| **Isolamento efetivo no host** | **Parcial (em verificação)** | Bubblewrap `0.12.0`, `unshare`, `systemd-run` e cgroups v2 confirmados funcionais pelo proprietário no Fedora; **ainda pendente** testar políticas efetivas de arquivos, rede, processos, credenciais e diretórios protegidos. |
-| **Ciclo de sessão ACP (`EXP-P1`/`EXP-P2`)** | **Pendente de autorização** | Framing NDJSON, downgrade de versão e respostas fora de ordem já validados offline; sessão real retida. |
-| **Cancelamento real (`session/cancel`)** | **Pendente de autorização** | Depende de `EXP-P2`. |
-| **Sinais oficiais de cota (`EXP-P5`)** | **Pendente / Desconhecido** | Nenhum comando de cota na CLI; comportamento real em limite ainda não observado. |
-| **Consumo real de recursos do `agy` (`EXP-P4`)** | **Pendente de autorização** | Orçamento do Praxis medido (`9,4–11,7 MiB` RSS); RSS do `agy` ativo ainda não medido. |
-
----
-
-## 3. Critérios de Interrupção Imediata (*Stop Conditions*)
-
-Interromper imediatamente a bateria e reportar ao proprietário caso ocorra qualquer um dos eventos:
-1. Sinal de autenticação via `gemini-api-key` ou `agent-platform` (Vertex AI/ADC) ou qualquer aviso de faturamento.
-2. Solicitação de permissão de escrita fora do diretório temporário descartável.
-3. Mensagem de aviso/restrição de Termos de Serviço ou bloqueio de conta.
-4. Estouro de timeout ou consumo anormal de memória (> 1.5 GB RSS para um turno mínimo).
+| Conformidade ToS (`OQ-11`) | **Bloqueado** | Aguardando revisão contratual do proprietário (1.5B-01) |
+| Verificação financeira confiável | **Bloqueado** | `FinancialAuthority` (HMAC) pronta; falta sinal oficial do fornecedor (1.5B-02/04) |
+| Políticas efetivas de confinamento (`bwrap`) | **Pronto para validação no Fedora** | Executar `./bin/praxis confinement-test` diretamente no host Fedora |
+| Ciclo de sessão ACP + cancelamento | **Pendente de autorização** | Retidos em 1.5B-04..06 |
+| Sinais oficiais de cota | **Desconhecido** | Será observado passivamente em 1.5B-07 |
