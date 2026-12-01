@@ -25,6 +25,21 @@
 
 ---
 
+## 4. Checklist Atualizado de Bloqueios para Integração Real (Fase 1.4)
+
+| Bloqueio | Estado Atual | Evidência / Observação |
+| :--- | :---: | :--- |
+| **Conformidade com Termos de Uso (`OQ-11`)** | **Bloqueado** | Pendente revisão contratual pelo proprietário. |
+| **Verificação financeira confiável** | **Bloqueado** | `FinancialAuthority` (HMAC) pronta no núcleo, mas ainda sem sinal oficial validado do `agy`. |
+| **Autenticação autorizada** | **Bloqueado** | Necessita validação de método ativo sem fallback para `gemini-api-key` ou `agent-platform`. |
+| **Isolamento efetivo no host** | **Parcial (em verificação)** | Bubblewrap `0.12.0`, `unshare`, `systemd-run` e cgroups v2 confirmados funcionais pelo proprietário no Fedora; **ainda pendente** testar políticas efetivas de arquivos, rede, processos, credenciais e diretórios protegidos. |
+| **Ciclo de sessão ACP (`EXP-P1`/`EXP-P2`)** | **Pendente de autorização** | Framing NDJSON, downgrade de versão e respostas fora de ordem já validados offline; sessão real retida. |
+| **Cancelamento real (`session/cancel`)** | **Pendente de autorização** | Depende de `EXP-P2`. |
+| **Sinais oficiais de cota (`EXP-P5`)** | **Pendente / Desconhecido** | Nenhum comando de cota na CLI; comportamento real em limite ainda não observado. |
+| **Consumo real de recursos do `agy` (`EXP-P4`)** | **Pendente de autorização** | Orçamento do Praxis medido (`9,4–11,7 MiB` RSS); RSS do `agy` ativo ainda não medido. |
+
+---
+
 ## 3. Critérios de Interrupção Imediata (*Stop Conditions*)
 
 Interromper imediatamente a bateria e reportar ao proprietário caso ocorra qualquer um dos eventos:

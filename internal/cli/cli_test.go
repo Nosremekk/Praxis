@@ -172,6 +172,9 @@ func TestRunPersistentCLIFlowAndDemo(t *testing.T) {
 	if out, e, c := runStep("demo-persistent"); c != ExitOK || !strings.Contains(out, "task-hash-ok") || !strings.Contains(out, "awaiting_approval") {
 		t.Fatalf("demo-persistent failed: code=%d out=%s err=%s", c, out, e)
 	}
+	if out, e, c := runStep("demo-validate"); c != ExitOK || !strings.Contains(out, "verdict=rejected") || !strings.Contains(out, "rejected_tampered=true") {
+		t.Fatalf("demo-validate failed: code=%d out=%s err=%s", c, out, e)
+	}
 }
 
 func TestRunErrorCases(t *testing.T) {

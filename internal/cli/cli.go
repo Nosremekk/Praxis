@@ -113,6 +113,8 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return runDemo(subargs, stdout, stderr, logger)
 	case "demo-persistent":
 		return runDemoPersistent(subargs, stdout, stderr)
+	case "demo-validate":
+		return runDemoValidate(subargs, stdout, stderr)
 	case "project":
 		return runProject(subargs, dbPath, stdout, stderr, logger)
 	case "task":
@@ -222,6 +224,7 @@ Comandos disponíveis (Fase 1.3):
   isolation        Verifica mecanismos reais de isolamento de processos Linux no host
   demo             Executa demonstração híbrida offline (ferramentas + provedor simulado)
   demo-persistent  Executa demonstração completa em SQLite descartável + worktree + authz
+  demo-validate    Executa demonstração de validação independente, AST e evidências
 
 Opções globais:
   -config <arquivo>       Caminho opcional para arquivo JSON de configuração

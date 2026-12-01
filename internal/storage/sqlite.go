@@ -54,6 +54,21 @@ type EventRecord struct {
 	RecordedAt time.Time `json:"recorded_at"`
 }
 
+// ValidationRunRecord persiste metadados imutáveis de uma execução do validador independente.
+type ValidationRunRecord struct {
+	RunID         string    `json:"run_id"`
+	TaskID        string    `json:"task_id"`
+	ProjectID     string    `json:"project_id"`
+	BaseCommit    string    `json:"base_commit"`
+	CandidateHash string    `json:"candidate_hash"`
+	Verdict       string    `json:"verdict"`
+	BundleDir     string    `json:"bundle_dir"`
+	ManifestHash  string    `json:"manifest_hash"`
+	Simulated     bool      `json:"simulated"`
+	Summary       string    `json:"summary"`
+	RecordedAt    time.Time `json:"recorded_at"`
+}
+
 // SQLiteStore implementa task.Store e project.Store com persistência durável ACID.
 type SQLiteStore struct {
 	db          *sql.DB
@@ -282,6 +297,29 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (1, ?)`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 			return fmt.Errorf("record migration v1: %w", err)
+		}
+	}
+
+	if current < 2 {
+		if _, err := tx.ExecContext(ctx, `
+			CREATE TABLE IF NOT EXISTS validation_runs (
+				run_id TEXT PRIMARY KEY,
+				task_id TEXT NOT NULL,
+				project_id TEXT NOT NULL,
+				base_commit TEXT NOT NULL,
+				candidate_hash TEXT NOT NULL,
+				verdict TEXT NOT NULL,
+				bundle_dir TEXT NOT NULL,
+				manifest_hash TEXT NOT NULL,
+				simulated INTEGER NOT NULL,
+				summary TEXT NOT NULL,
+				recorded_at TEXT NOT NULL
+			)
+		`); err != nil {
+			return fmt.Errorf("migration v2 failed: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (2, ?)`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return fmt.Errorf("record migration v2: %w", err)
 		}
 	}
 
@@ -684,6 +722,52 @@ func (s *SQLiteStore) ListEvents(ctx context.Context, taskID string) ([]EventRec
 		if err := rows.Scan(&r.ID, &r.TaskID, &r.EventType, &r.Message, &tsStr); err != nil {
 			return nil, err
 		}
+		r.RecordedAt, _ = time.Parse(time.RFC3339Nano, tsStr)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// RecordValidationRun persiste os metadados auditáveis de uma validação independente.
+func (s *SQLiteStore) RecordValidationRun(ctx context.Context, r ValidationRunRecord) error {
+	if r.RecordedAt.IsZero() {
+		r.RecordedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO validation_runs(
+			run_id, task_id, project_id, base_commit, candidate_hash,
+			verdict, bundle_dir, manifest_hash, simulated, summary, recorded_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, r.RunID, r.TaskID, r.ProjectID, r.BaseCommit, r.CandidateHash,
+		r.Verdict, r.BundleDir, r.ManifestHash, boolToInt(r.Simulated),
+		r.Summary, r.RecordedAt.UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// ListValidationRuns retorna as execuções de validação persistidas para uma tarefa.
+func (s *SQLiteStore) ListValidationRuns(ctx context.Context, taskID string) ([]ValidationRunRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT run_id, task_id, project_id, base_commit, candidate_hash,
+		       verdict, bundle_dir, manifest_hash, simulated, summary, recorded_at
+		FROM validation_runs WHERE task_id = ? ORDER BY recorded_at ASC
+	`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []ValidationRunRecord
+	for rows.Next() {
+		var r ValidationRunRecord
+		var simInt int
+		var tsStr string
+		if err := rows.Scan(
+			&r.RunID, &r.TaskID, &r.ProjectID, &r.BaseCommit, &r.CandidateHash,
+			&r.Verdict, &r.BundleDir, &r.ManifestHash, &simInt, &r.Summary, &tsStr,
+		); err != nil {
+			return nil, err
+		}
+		r.Simulated = simInt != 0
 		r.RecordedAt, _ = time.Parse(time.RFC3339Nano, tsStr)
 		out = append(out, r)
 	}

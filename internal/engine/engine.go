@@ -28,15 +28,18 @@ type Config struct {
 }
 
 // Engine coordena a fila híbrida de tarefas determinísticas e de agentes simulados.
+// A FinancialAuthority pertence exclusivamente à instância do supervisor e não pode
+// ser substituída por tarefas ou agentes.
 type Engine struct {
-	store        task.Store
-	tools        *tools.Registry
-	provider     provider.Provider
-	workDir      string
-	maxAuthLevel task.AuthLevel
-	concurrency  int
-	onAgentEvent func(taskID string, ev provider.Event)
-	metrics      *MetricsCollector
+	store              task.Store
+	tools              *tools.Registry
+	provider           provider.Provider
+	financialAuthority *provider.FinancialAuthority
+	workDir            string
+	maxAuthLevel       task.AuthLevel
+	concurrency        int
+	onAgentEvent       func(taskID string, ev provider.Event)
+	metrics            *MetricsCollector
 }
 
 // New cria um Engine validado. Nesta fase, aceita apenas TransportSimulated para Provider.
@@ -56,16 +59,21 @@ func New(cfg Config) (*Engine, error) {
 	if cfg.Provider != nil && cfg.Provider.Info().Transport != provider.TransportSimulated {
 		return nil, fmt.Errorf("%w: got transport %q", ErrRealProviderNotAllowed, cfg.Provider.Info().Transport)
 	}
+	auth, err := provider.NewFinancialAuthority()
+	if err != nil {
+		return nil, fmt.Errorf("init supervisor financial authority: %w", err)
+	}
 
 	return &Engine{
-		store:        cfg.Store,
-		tools:        cfg.Tools,
-		provider:     cfg.Provider,
-		workDir:      cfg.WorkDir,
-		maxAuthLevel: cfg.MaxAuthLevel,
-		concurrency:  cfg.Concurrency,
-		onAgentEvent: cfg.OnAgentEvent,
-		metrics:      NewMetricsCollector(),
+		store:              cfg.Store,
+		tools:              cfg.Tools,
+		provider:           cfg.Provider,
+		financialAuthority: auth,
+		workDir:            cfg.WorkDir,
+		maxAuthLevel:       cfg.MaxAuthLevel,
+		concurrency:        cfg.Concurrency,
+		onAgentEvent:       cfg.OnAgentEvent,
+		metrics:            NewMetricsCollector(),
 	}, nil
 }
 

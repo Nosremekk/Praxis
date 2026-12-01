@@ -6,6 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"path/filepath"
@@ -219,6 +222,19 @@ func NewDefaultRegistry() *Registry {
 		Run:               runExecMeasure,
 	})
 
+	_ = reg.Register(ToolSpec{
+		ID:                "go.test.inventory",
+		Version:           "1.0.0",
+		Description:       "Inventaria funções Test* e chamadas t.Skip* via AST Go nativo (sem execução e sem IA).",
+		InputContract:     `{"dir": "<opcional, relativo ao workspace>"}`,
+		OutputContract:    `{"test_count": <int>, "skip_count": <int>, "tests": [<string>]}`,
+		RequiredAuthLevel: task.AuthLevelObserve,
+		Timeout:           10 * time.Second,
+		MaxOutputBytes:    32 * 1024,
+		Risk:              RiskLow,
+		Run:               runGoTestInventory,
+	})
+
 	return reg
 }
 
@@ -407,6 +423,74 @@ func runExecMeasure(ctx context.Context, _ ExecContext, input map[string]any) (O
 			"succeeded":         succeeded,
 			"failed":            failed,
 			"total_duration_ms": totalMs,
+		},
+	}, nil
+}
+
+func runGoTestInventory(ctx context.Context, ec ExecContext, input map[string]any) (Output, error) {
+	if err := ctx.Err(); err != nil {
+		return Output{}, mapCtxErr(err)
+	}
+	relDir, _ := input["dir"].(string)
+	targetDir, err := resolveWithinWorkspace(ec.WorkDir, relDir)
+	if err != nil {
+		return Output{}, err
+	}
+
+	fset := token.NewFileSet()
+	var testNames []string
+	skipCount := 0
+
+	err = filepath.WalkDir(targetDir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+		rel, _ := filepath.Rel(targetDir, path)
+		f, pErr := parser.ParseFile(fset, path, nil, 0)
+		if pErr != nil {
+			return pErr
+		}
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || !strings.HasPrefix(fn.Name.Name, "Test") {
+				continue
+			}
+			testNames = append(testNames, filepath.ToSlash(rel)+"::"+fn.Name.Name)
+			if fn.Body != nil {
+				ast.Inspect(fn.Body, func(n ast.Node) bool {
+					if call, ok := n.(*ast.CallExpr); ok {
+						if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+							if sel.Sel.Name == "Skip" || sel.Sel.Name == "Skipf" || sel.Sel.Name == "SkipNow" {
+								skipCount++
+							}
+						}
+					}
+					return true
+				})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return Output{ExitCode: 1}, err
+	}
+	sort.Strings(testNames)
+	return Output{
+		Summary:  fmt.Sprintf("inventory: tests=%d skips=%d", len(testNames), skipCount),
+		ExitCode: 0,
+		Data: map[string]any{
+			"test_count": len(testNames),
+			"skip_count": skipCount,
+			"tests":      testNames,
 		},
 	}, nil
 }
