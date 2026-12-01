@@ -37,6 +37,8 @@ var (
 // fingerprint determinístico da configuração efetiva (backend, runtime, imagem,
 // digest, mounts, rede e limites). Exige atestação interna (attested=true) e validade
 // temporal para impedir fabricação por struct literal externa.
+// Ressalva: o campo privado attested evita fabricação acidental fora do pacote, mas não
+// constitui, isoladamente, prova criptográfica de procedência.
 type ConfinementEvidence struct {
 	BackendKind       isolation.BackendKind `json:"backend_kind"`
 	ConfigFingerprint string                `json:"config_fingerprint"`

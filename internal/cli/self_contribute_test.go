@@ -37,8 +37,11 @@ exit 99
 	if dryRep.Mode != "dry_run" || dryRep.Backend != "podman_rootless" || dryRep.NetworkPolicy != "pasta" {
 		t.Fatalf("unexpected dry-run backend/network: %+v", dryRep)
 	}
-	if dryRep.Image != "not_configured" || dryRep.ImageDigest != "not_configured" || len(dryRep.Mounts) == 0 {
-		t.Fatalf("expected explicit image/digest/mounts in dry-run: %+v", dryRep)
+	if dryRep.Image != selfContributeDefaultImage || dryRep.ImageDigest != selfContributeDefaultImageDigest || len(dryRep.Mounts) == 0 {
+		t.Fatalf("expected final image/digest/mounts in dry-run: %+v", dryRep)
+	}
+	if len(dryRep.ResidualRisksRequiringHumanDecision) < 6 {
+		t.Fatalf("expected explicit residual risks in dry-run, got %d", len(dryRep.ResidualRisksRequiringHumanDecision))
 	}
 	if dryRep.ResourceLimits.MemoryMB <= 0 || dryRep.ResourceLimits.PIDsMax <= 0 || dryRep.ResourceLimits.CPUs <= 0 {
 		t.Fatalf("expected explicit resource limits in dry-run: %+v", dryRep.ResourceLimits)

@@ -18,44 +18,47 @@ import (
 )
 
 const (
-	selfContributeDefaultModel    = "gemini-4-hydrogen-low"
-	selfContributeDefaultTimeout  = 60 * time.Second
-	selfContributeDefaultMemoryMB = 1536
-	selfContributeDefaultPIDsMax  = 256
-	selfContributeDefaultCPUs     = 1.5
+	selfContributeDefaultModel       = "gemini-4-hydrogen-low"
+	selfContributeDefaultTimeout     = 60 * time.Second
+	selfContributeDefaultMemoryMB    = 1536
+	selfContributeDefaultPIDsMax     = 256
+	selfContributeDefaultCPUs        = 1.5
+	selfContributeDefaultImage       = "localhost/praxis-antigravity-agent:bookworm-slim"
+	selfContributeDefaultImageDigest = "sha256:31d245c206114c2e3a12b6f7e1987194b5049204f28df57a2257fd5d68bad76e"
 )
 
 // SelfContributeReport consolida o plano completo (dry-run, sem segredos) ou o
 // resultado supervisionado da primeira tarefa real N2 no Project Self.
 type SelfContributeReport struct {
-	Mode              string                          `json:"mode"` // "dry_run" ou "real_supervised"
-	TaskID            string                          `json:"task_id"`
-	AuthLevel         string                          `json:"auth_level"`
-	Backend           isolation.BackendKind           `json:"backend"`
-	Image             string                          `json:"image"`
-	ImageDigest       string                          `json:"image_digest"`
-	WorkspaceStrategy string                          `json:"workspace_strategy"`
-	Mounts            []isolation.MountSpec           `json:"mounts"`
-	NetworkPolicy     isolation.NetworkPolicy         `json:"network_policy"`
-	ResourceLimits    isolation.ResourceLimits        `json:"resource_limits"`
-	AuthState         string                          `json:"auth_state"`
-	ProviderID        string                          `json:"provider_id"`
-	RequestedModel    string                          `json:"requested_model"`
-	Timeout           string                          `json:"timeout"`
-	AllowedScope      []string                        `json:"allowed_scope"`
-	SettingsRequested string                          `json:"settings_requested"`
-	ConfinementCheck  selfcycle.AgentConfinementCheck `json:"confinement_check"`
-	BlockingReasons   []string                        `json:"blocking_reasons,omitempty"`
-	PromptPreview     string                          `json:"prompt_preview,omitempty"`
-	CandidateStatus   string                          `json:"candidate_status,omitempty"`
-	Verdict           string                          `json:"verdict,omitempty"`
-	FindingsCount     int                             `json:"findings_count,omitempty"`
-	EvidenceDir       string                          `json:"evidence_dir,omitempty"`
-	ManifestHash      string                          `json:"manifest_hash,omitempty"`
-	HumanApproval     string                          `json:"human_approval"`
-	ProviderMeta      *provider.CLIExecutionMetadata  `json:"provider_meta,omitempty"`
-	Error             string                          `json:"error,omitempty"`
-	ExecutedAt        time.Time                       `json:"executed_at"`
+	Mode                                string                          `json:"mode"` // "dry_run" ou "real_supervised"
+	TaskID                              string                          `json:"task_id"`
+	AuthLevel                           string                          `json:"auth_level"`
+	Backend                             isolation.BackendKind           `json:"backend"`
+	Image                               string                          `json:"image"`
+	ImageDigest                         string                          `json:"image_digest"`
+	WorkspaceStrategy                   string                          `json:"workspace_strategy"`
+	Mounts                              []isolation.MountSpec           `json:"mounts"`
+	NetworkPolicy                       isolation.NetworkPolicy         `json:"network_policy"`
+	ResourceLimits                      isolation.ResourceLimits        `json:"resource_limits"`
+	AuthState                           string                          `json:"auth_state"`
+	ProviderID                          string                          `json:"provider_id"`
+	RequestedModel                      string                          `json:"requested_model"`
+	Timeout                             string                          `json:"timeout"`
+	AllowedScope                        []string                        `json:"allowed_scope"`
+	SettingsRequested                   string                          `json:"settings_requested"`
+	ConfinementCheck                    selfcycle.AgentConfinementCheck `json:"confinement_check"`
+	BlockingReasons                     []string                        `json:"blocking_reasons,omitempty"`
+	ResidualRisksRequiringHumanDecision []string                        `json:"residual_risks_requiring_human_decision,omitempty"`
+	PromptPreview                       string                          `json:"prompt_preview,omitempty"`
+	CandidateStatus                     string                          `json:"candidate_status,omitempty"`
+	Verdict                             string                          `json:"verdict,omitempty"`
+	FindingsCount                       int                             `json:"findings_count,omitempty"`
+	EvidenceDir                         string                          `json:"evidence_dir,omitempty"`
+	ManifestHash                        string                          `json:"manifest_hash,omitempty"`
+	HumanApproval                       string                          `json:"human_approval"`
+	ProviderMeta                        *provider.CLIExecutionMetadata  `json:"provider_meta,omitempty"`
+	Error                               string                          `json:"error,omitempty"`
+	ExecutedAt                          time.Time                       `json:"executed_at"`
 }
 
 func runSelfContribute(args []string, stdout, stderr io.Writer) int {
@@ -82,8 +85,8 @@ func runSelfContribute(args []string, stdout, stderr io.Writer) int {
 	fs.DurationVar(&timeout, "timeout", selfContributeDefaultTimeout, "timeout explícito da execução única (ex.: 60s)")
 	fs.StringVar(&repoDir, "repo", ".", "caminho do repositório Praxis alvo (nunca modifica a branch principal)")
 	fs.StringVar(&podmanBinary, "podman-binary", isolation.DefaultPodmanBinary, "caminho opcional para o executável podman")
-	fs.StringVar(&image, "image", "", "imagem OCI local autorizada para o agente (sem download implícito)")
-	fs.StringVar(&imageDigest, "image-digest", "", "digest verificável da imagem OCI")
+	fs.StringVar(&image, "image", selfContributeDefaultImage, "imagem OCI local autorizada para o agente (sem download implícito)")
+	fs.StringVar(&imageDigest, "image-digest", selfContributeDefaultImageDigest, "digest verificável da imagem OCI")
 	fs.StringVar(&dedicatedHomeDir, "dedicated-home", "", "diretório HOME dedicado do perfil de autenticação (nunca o $HOME pessoal)")
 	fs.IntVar(&memoryMB, "memory-mb", selfContributeDefaultMemoryMB, "limite de memória do container em MiB (configurável por tarefa)")
 	fs.IntVar(&pidsMax, "pids-max", selfContributeDefaultPIDsMax, "limite de processos do container")
@@ -183,8 +186,16 @@ func runSelfContribute(args []string, stdout, stderr io.Writer) int {
 		SettingsRequested: `{"useG1Credits":false}`,
 		ConfinementCheck:  confCheck,
 		BlockingReasons:   append([]string(nil), confCheck.BlockingReasons...),
-		HumanApproval:     "not_issued",
-		ExecutedAt:        time.Now().UTC(),
+		ResidualRisksRequiringHumanDecision: []string{
+			"acesso potencial das ferramentas do agente ao perfil OAuth dedicado montado em /agent-home (Arquitetura A)",
+			"conectividade externa via pasta sem filtragem integral de egress por allowlist de destinos",
+			"possível acesso de rede a outros serviços expostos na LAN/gateway",
+			"limitações inerentes ao isolamento de containers rootless (kernel Linux compartilhado)",
+			"compatibilidade integral do --sandbox interno do agy 1.5.21 dentro do container ainda não comprovada em inferência real",
+			"ausência de confirmação financeira externa pelo servidor do fornecedor (confirmed_externally=unknown)",
+		},
+		HumanApproval: "not_issued",
+		ExecutedAt:    time.Now().UTC(),
 	}
 
 	if dryRun {

@@ -1,0 +1,21 @@
+# Imagem OCI mínima para execução isolada do Antigravity CLI no Praxis (Fase 1.5F).
+# Não inclui credenciais nem o executável proprietário `agy` (montado em /opt/agy:ro).
+# Não inclui toolchain Go completa (compilação/testes permanecem no validador independente Bubblewrap).
+# Ressalva: fixar o digest da imagem base garante reprodutibilidade da base, mas não garante
+# reprodução integral das versões de pacotes APT baixados durante `apt-get install`.
+FROM docker.io/library/debian:bookworm-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && update-ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /workspace /agent-home /opt \
+    && chmod 0755 /workspace /agent-home /opt
+
+ENV HOME=/agent-home \
+    XDG_CONFIG_HOME=/agent-home/.config \
+    XDG_CACHE_HOME=/agent-home/.cache \
+    XDG_DATA_HOME=/agent-home/.local/share \
+    PATH=/opt:/usr/local/bin:/usr/bin:/bin
+
+WORKDIR /workspace

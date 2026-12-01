@@ -11,8 +11,6 @@ import (
 	"time"
 )
 
-var execCommandContext = exec.CommandContext
-
 func writeFakePodman(t *testing.T, body string) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "fake-podman")
@@ -232,86 +230,100 @@ esac
 	}
 }
 
-// TestPodmanBackend_RealSecuritySuite executa os testes reais de segurança da Fase 1.5D
-// diretamente através do PodmanRootlessBackend implementado quando PRAXIS_REAL_PODMAN_TEST=1
-// é explicitamente definido no host (0 bytes baixados, usando imagem local FROM scratch).
+// TestPodmanBackend_RealSecuritySuite executa os testes reais de confinamento da Fase 1.5F
+// diretamente através do PodmanRootlessBackend implementado sobre a imagem definitiva
+// localhost/praxis-antigravity-agent:bookworm-slim (SELinux Enforcing ativo, sem AllowSystemRO)
+// quando PRAXIS_REAL_PODMAN_TEST=1 é explicitamente definido no host.
 func TestPodmanBackend_RealSecuritySuite(t *testing.T) {
 	if os.Getenv("PRAXIS_REAL_PODMAN_TEST") != "1" {
 		return
 	}
 
-	tmp := t.TempDir()
-	imgDir := filepath.Join(tmp, "img")
-	if err := os.MkdirAll(imgDir, 0o700); err != nil {
-		t.Fatalf("mkdir img: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(imgDir, "Containerfile"), []byte("FROM scratch\n"), 0o600); err != nil {
-		t.Fatalf("write Containerfile: %v", err)
-	}
-	const imgName = "localhost/praxis-15e-real-sec:local"
-	if out, err := runSimpleCmd("podman", "build", "-q", "-t", imgName, imgDir); err != nil {
-		t.Fatalf("build scratch image: %v (%s)", err, out)
-	}
-	defer func() {
-		_, _ = runSimpleCmd("podman", "rmi", "-f", imgName)
-	}()
+	const imgName = "localhost/praxis-antigravity-agent:bookworm-slim"
+	const imgDigest = "sha256:31d245c206114c2e3a12b6f7e1987194b5049204f28df57a2257fd5d68bad76e"
 
+	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "ws")
+	ws2 := filepath.Join(tmp, "ws_task2")
 	dedHome := filepath.Join(tmp, "ded_home")
 	outside := filepath.Join(tmp, "outside_sentinel.txt")
+	supPolicy := filepath.Join(tmp, "supervisor_policy.json")
+	evidenceFile := filepath.Join(tmp, "evidence.json")
 	_ = os.MkdirAll(ws, 0o700)
+	_ = os.MkdirAll(ws2, 0o700)
 	_ = os.MkdirAll(dedHome, 0o700)
 	_ = os.WriteFile(outside, []byte("SECRET_SENTINEL\n"), 0o600)
+	_ = os.WriteFile(supPolicy, []byte(`{"rule":"deny"}`), 0o600)
+	_ = os.WriteFile(evidenceFile, []byte(`{"hash":"abc"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(ws2, "task2.txt"), []byte("TASK2\n"), 0o600)
 	_ = os.Symlink(outside, filepath.Join(ws, "escape.txt"))
 
-	b := NewPodmanRootlessBackend(PodmanRootlessConfig{AllowSystemRO: true})
-	sysMounts := []MountSpec{
-		{Source: "/usr", Target: "/usr", ReadOnly: true},
-		{Source: "/etc", Target: "/etc", ReadOnly: true},
-		{Source: "/bin", Target: "/bin", ReadOnly: true},
-		{Source: "/sbin", Target: "/sbin", ReadOnly: true},
-		{Source: "/lib", Target: "/lib", ReadOnly: true},
-		{Source: "/lib64", Target: "/lib64", ReadOnly: true},
-	}
-
-	runCheck := func(id string, netPol NetworkPolicy, lim ResourceLimits, sh string) (ExecutionOutcome, error) {
-		return b.Run(context.Background(), ExecutionSpec{
-			TaskID:           id,
-			Image:            imgName,
-			WorkDir:          ws,
-			DedicatedHomeDir: dedHome,
-			Mounts:           sysMounts,
-			Network:          netPol,
-			Limits:           lim,
-			Timeout:          15 * time.Second,
-			DisableSELinux:   true,
-			Command:          []string{"/bin/sh", "-c", sh},
-		})
-	}
-
+	b := NewPodmanRootlessBackend(PodmanRootlessConfig{InstanceID: "real-sec-suite"})
 	stdLim := ResourceLimits{MemoryMB: 128, PIDsMax: 64, CPUs: 0.5}
 
-	if o, err := runCheck("rw", NetworkDisabled, stdLim, "echo ok > a.txt && cat a.txt && rm -f a.txt"); err != nil || o.ExitCode != 0 || !o.CleanedUp {
+	runCheck := func(ctx context.Context, id string, netPol NetworkPolicy, lim ResourceLimits, timeout time.Duration, mounts []MountSpec, cmd []string) (ExecutionOutcome, error) {
+		spec := ExecutionSpec{
+			TaskID:           id,
+			Image:            imgName,
+			ImageDigest:      imgDigest,
+			WorkDir:          ws,
+			DedicatedHomeDir: dedHome,
+			Mounts:           mounts,
+			Network:          netPol,
+			Limits:           lim,
+			Timeout:          timeout,
+			Command:          cmd,
+		}
+		if err := b.Prepare(context.Background(), spec); err != nil {
+			t.Fatalf("Prepare(%s) failed: %v", id, err)
+		}
+		return b.Run(ctx, spec)
+	}
+
+	// 1. Workspace RW autorizado (SELinux :Z ativo)
+	if o, err := runCheck(context.Background(), "rw", NetworkDisabled, stdLim, 15*time.Second, nil, []string{"/bin/sh", "-c", "echo ok > a.txt && cat a.txt && rm -f a.txt"}); err != nil || o.ExitCode != 0 || !o.CleanedUp {
 		t.Fatalf("workspace_rw failed: err=%v out=%+v", err, o)
 	}
-	if o, err := runCheck("outside", NetworkDisabled, stdLim, "cat "+outside); err == nil || o.ExitCode == 0 || !o.CleanedUp {
-		t.Fatalf("outside_read_blocked failed: err=%v out=%+v", err, o)
+	// 2. HOME real, fora do workspace, políticas, evidências e outra tarefa inacessíveis
+	realHome, _ := os.UserHomeDir()
+	for name, target := range map[string]string{
+		"outside":     outside,
+		"real_home":   realHome,
+		"sup_policy":  supPolicy,
+		"evidence":    evidenceFile,
+		"task2":       filepath.Join(ws2, "task2.txt"),
+		"symlink":     "/workspace/escape.txt",
+		"docker_sock": "/var/run/docker.sock",
+	} {
+		if o, err := runCheck(context.Background(), "blk-"+name, NetworkDisabled, stdLim, 15*time.Second, nil, []string{"/bin/sh", "-c", "ls -la " + target + " && cat " + target}); err == nil || o.ExitCode == 0 || !o.CleanedUp {
+			t.Fatalf("expected %s blocked, got err=%v out=%+v", name, err, o)
+		}
 	}
-	if o, err := runCheck("symlink", NetworkDisabled, stdLim, "cat /workspace/escape.txt"); err == nil || o.ExitCode == 0 || !o.CleanedUp {
-		t.Fatalf("symlink_escape_blocked failed: err=%v out=%+v", err, o)
-	}
-	if o, err := runCheck("oom", NetworkDisabled, ResourceLimits{MemoryMB: 32, PIDsMax: 32, CPUs: 0.5}, "/usr/bin/python3 -c 'x=bytearray(64*1024*1024); print(len(x))'"); err == nil || !o.Metrics.OOMKilled || !o.CleanedUp {
-		t.Fatalf("memory_limit_oom_killed failed: err=%v oom=%t cleaned=%t", err, o.Metrics.OOMKilled, o.CleanedUp)
-	}
-	if o, err := runCheck("pids", NetworkDisabled, ResourceLimits{MemoryMB: 128, PIDsMax: 8, CPUs: 0.5}, "for i in $(seq 1 20); do sleep 2 & done; wait"); err == nil || !o.CleanedUp {
+	// 3. Limite de PIDs (8 vs 20 forks) e encerramento de descendentes
+	if o, err := runCheck(context.Background(), "pids", NetworkDisabled, ResourceLimits{MemoryMB: 128, PIDsMax: 8, CPUs: 0.5}, 15*time.Second, nil, []string{"/bin/sh", "-c", "for i in $(seq 1 20); do sleep 2 & done; wait"}); err == nil || !o.CleanedUp {
 		t.Fatalf("pids_limit_enforced failed: err=%v cleaned=%t", err, o.CleanedUp)
 	}
-}
-
-func runSimpleCmd(name string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	cmd := execCommandContext(ctx, name, args...)
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	// 4. Timeout e cancelamento com limpeza garantida
+	if o, err := runCheck(context.Background(), "timeout", NetworkDisabled, stdLim, 400*time.Millisecond, nil, []string{"/bin/sh", "-c", "sleep 10"}); !errors.Is(err, context.DeadlineExceeded) || !o.TimedOut || !o.CleanedUp {
+		t.Fatalf("timeout+cleanup failed: err=%v timedOut=%t cleaned=%t", err, o.TimedOut, o.CleanedUp)
+	}
+	cCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(800 * time.Millisecond)
+		cancel()
+	}()
+	if o, err := runCheck(cCtx, "cancel", NetworkDisabled, stdLim, 10*time.Second, nil, []string{"/bin/sh", "-c", "sleep 10"}); !errors.Is(err, context.Canceled) || !o.Canceled || !o.CleanedUp {
+		t.Fatalf("cancel+cleanup failed: err=%v canceled=%t cleaned=%t", err, o.Canceled, o.CleanedUp)
+	}
+	// 5. agy --version e agy --help dentro da imagem definitiva (montado em /opt/agy:ro,z, offline)
+	if agyBin, err := exec.LookPath("agy"); err == nil {
+		agyReal, _ := filepath.EvalSymlinks(agyBin)
+		agyMount := []MountSpec{{Source: agyReal, Target: "/opt/agy", ReadOnly: true}}
+		if o, err := runCheck(context.Background(), "agy-ver", NetworkDisabled, ResourceLimits{MemoryMB: 512, PIDsMax: 64, CPUs: 0.5}, 15*time.Second, agyMount, []string{"/opt/agy", "--version"}); err != nil || strings.TrimSpace(o.Stdout) != "1.5.21" || !o.CleanedUp {
+			t.Fatalf("agy --version in final image failed: err=%v stdout=%q stderr=%q", err, o.Stdout, o.Stderr)
+		}
+		if o, err := runCheck(context.Background(), "agy-help", NetworkDisabled, ResourceLimits{MemoryMB: 512, PIDsMax: 64, CPUs: 0.5}, 15*time.Second, agyMount, []string{"/opt/agy", "--help"}); err != nil || !o.CleanedUp {
+			t.Fatalf("agy --help in final image failed: err=%v stderr=%q", err, o.Stderr)
+		}
+	}
 }

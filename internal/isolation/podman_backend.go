@@ -394,24 +394,32 @@ func (b *PodmanRootlessBackend) BuildRunArgs(containerName string, spec Executio
 		args = append(args, "--label", sanitizeContainerToken(k)+"="+sanitizeContainerToken(v))
 	}
 
-	// Workspace autorizado em RW.
+	// Workspace autorizado em RW (com relabel SELinux privado :Z quando SELinux ativo).
 	workAbs, _ := filepath.Abs(spec.WorkDir)
-	args = append(args, "-v", workAbs+":"+cWorkDir+":rw", "-w", cWorkDir)
+	rwOpt := ":rw"
+	if !spec.DisableSELinux {
+		rwOpt = ":rw,Z"
+	}
+	args = append(args, "-v", workAbs+":"+cWorkDir+rwOpt, "-w", cWorkDir)
 
 	// HOME dedicado opcional (nunca o $HOME real).
 	if strings.TrimSpace(spec.DedicatedHomeDir) != "" {
 		homeAbs, _ := filepath.Abs(spec.DedicatedHomeDir)
-		args = append(args, "-v", homeAbs+":"+DefaultContainerHomeDir+":rw", "-e", "HOME="+DefaultContainerHomeDir)
+		args = append(args, "-v", homeAbs+":"+DefaultContainerHomeDir+rwOpt, "-e", "HOME="+DefaultContainerHomeDir)
 	}
 
-	// Montagens explícitas validadas.
+	// Montagens explícitas validadas (:ro,z para compartilhamento somente leitura sob SELinux).
 	for _, m := range spec.Mounts {
 		srcAbs, _ := filepath.Abs(m.Source)
-		mode := "rw"
+		mode := rwOpt
 		if m.ReadOnly {
-			mode = "ro"
+			if !spec.DisableSELinux {
+				mode = ":ro,z"
+			} else {
+				mode = ":ro"
+			}
 		}
-		args = append(args, "-v", srcAbs+":"+m.Target+":"+mode)
+		args = append(args, "-v", srcAbs+":"+m.Target+mode)
 	}
 
 	// Ambiente previamente sanitizado.
@@ -553,6 +561,9 @@ func (b *PodmanRootlessBackend) Cleanup(ctx context.Context, containerName strin
 // CleanupAbandoned remove exclusivamente containers órfãos/encerrados pertencentes
 // a ESTA instância do Praxis (`praxis.instance=<InstanceID>`), nunca removendo
 // containers de outra instância ativa.
+// Ressalva: em uma futura recuperação pós-reinicialização do supervisor (onde um novo
+// InstanceID é gerado), será necessária reconciliação explícita contra o estado SQLite
+// para remover containers abandonados de instâncias anteriores encerradas.
 func (b *PodmanRootlessBackend) CleanupAbandoned(ctx context.Context) ([]string, error) {
 	binPath, err := exec.LookPath(b.cfg.BinaryPath)
 	if err != nil {
