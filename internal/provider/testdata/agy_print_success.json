@@ -1,0 +1,14 @@
+{
+  "conversation_id": "00000000-0000-0000-0000-000000000000",
+  "status": "SUCCESS",
+  "response": "PRAXIS_OK\n",
+  "duration_seconds": 1.651155307,
+  "num_turns": 1,
+  "usage": {
+    "input_tokens": 10805,
+    "output_tokens": 38,
+    "thinking_tokens": 32,
+    "cache_read_tokens": 0,
+    "total_tokens": 10843
+  }
+}

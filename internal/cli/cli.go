@@ -127,6 +127,8 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return runRecover(subargs, dbPath, stdout, stderr, logger)
 	case "isolation":
 		return runIsolation(subargs, stdout, stderr)
+	case "provider-experiment":
+		return runProviderExperiment(subargs, stdout, stderr)
 	default:
 		logger.Debug("unknown subcommand", "command", subcmd)
 		fmt.Fprintf(stderr, "praxis: comando desconhecido %q\n\nExecute 'praxis help' para listar os comandos disponíveis.\n", subcmd)
@@ -219,18 +221,19 @@ func writeGeneralHelp(w io.Writer) {
 Uso:
   praxis [opções globais] <comando> [opções do comando]
 
-Comandos disponíveis (Fase 1.5A):
-  help [comando]    Exibe instruções de uso gerais ou de um comando específico
-  version           Exibe versão, revisão, runtime Go e plataforma
-  project           Cadastra e lista projetos autorizados (add, list)
-  task              Gerencia tarefas determinísticas (create, list, run, show)
-  recover           Recupera com segurança tarefas interrompidas após reinicialização
-  isolation         Verifica mecanismos reais de isolamento de processos Linux no host
-  confinement-test  Executa suíte adversarial de confinamento com recursos artificiais
-  demo              Executa demonstração híbrida offline (ferramentas + provedor simulado)
-  demo-persistent   Executa demonstração completa em SQLite descartável + worktree + authz
-  demo-validate     Executa demonstração de validação independente, AST e evidências
-  demo-self         Executa primeiro ciclo supervisionado do Project Self (cópia descartável)
+Comandos disponíveis (Fase 1.5B.2):
+  help [comando]       Exibe instruções de uso gerais ou de um comando específico
+  version              Exibe versão, revisão, runtime Go e plataforma
+  project              Cadastra e lista projetos autorizados (add, list)
+  task                 Gerencia tarefas determinísticas (create, list, run, show)
+  recover              Recupera com segurança tarefas interrompidas após reinicialização
+  isolation            Verifica mecanismos reais de isolamento de processos Linux no host
+  confinement-test     Executa suíte adversarial de confinamento com recursos artificiais
+  provider-experiment  Executa experimento mínimo supervisionado via transporte CLI real
+  demo                 Executa demonstração híbrida offline (ferramentas + provedor simulado)
+  demo-persistent      Executa demonstração completa em SQLite descartável + worktree + authz
+  demo-validate        Executa demonstração de validação independente, AST e evidências
+  demo-self            Executa primeiro ciclo supervisionado do Project Self (cópia descartável)
 
 Opções globais:
   -config <arquivo>       Caminho opcional para arquivo JSON de configuração
