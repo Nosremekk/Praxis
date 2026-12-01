@@ -50,6 +50,17 @@ Evidências fornecidas diretamente pelo proprietário fora do sandbox aninhado:
     - Origem das evidências: `/tmp/praxis-self-demo-2165337803/evidence/val-self-task-001-1796142790584335353` *(nota: diretório temporário em `/tmp` não estava mais presente no host no momento da auditoria da Fase 1.5B.2; garantias determinísticas correspondentes confirmadas no código-fonte e na suíte de testes)*.
   - *Nota de atribuição de custo:* os picos de `~759–766 MiB` e `~49.2–49.4s` refletem o custo dos subprocessos de compilação/linking do toolchain Go (`go vet`, `go test`, `go build`) compilando o repositório inteiro com `modernc.org/sqlite` a partir de `GOCACHE` vazio dentro do `/tmp` efêmero do `bwrap` — não o consumo do processo Praxis nem do parser incremental.
 
+### Fase 1.5B.3 — Primeira Inferência Real Supervisionada (Host Fedora)
+Evidência real inspecionada diretamente em `/tmp/praxis-real-exp-1724475466/experiment-report.json` (executada pelo proprietário via `praxis provider-experiment`):
+- **Fornecedor / Transporte:** `antigravity-cli` (`agy 1.5.21`, `TransportCLI`, `--print=<prompt>`, `--output-format json`, `--sandbox`, `--settings '{"useG1Credits":false}'`)
+- **Modelo solicitado:** `gemini-4-hydrogen-low` | **Modelo observado no retorno:** `unknown` *(o schema JSON retornado não inclui campo de modelo)*
+- **Resultado:** `PRAXIS_OK` | `status: "SUCCESS"` | `outcome: "succeeded"` | `exit_code: 0` | `simulated: false`
+- **Duração total observada pelo Praxis:** `5.388432735s` | **Duração reportada pelo `agy`:** `1.651155307s` | **Turnos:** `1`
+- **Consumo de tokens observado (primeira observação empírica — não é custo fixo universal):**
+  - `input_tokens`: `10805` | `output_tokens`: `38` | `thinking_tokens`: `32` | `cache_read_tokens`: `0` | `total_tokens`: `10843` *(nota: `10805 + 38 = 10843`; não somar `thinking_tokens` novamente ao `total_tokens` reportado pelo fornecedor)*
+- **Honestidade das evidências:** `workspace_clean: true`, `tool_invocations_observed: "unknown"`, `no_edit_tools_executed_state: "unknown"`, `settings.confirmed_externally: "unknown"`, `all_criteria_met: false` *(comunicação real validada, mas modelo observado, telemetria de ferramentas e confirmação financeira externa permanecem incompletos)*.
+- **Incompatibilidade real descoberta em `stderr`:** `warning: --mode plan has no effect while slash command expansion is disabled.`
+
 ---
 
 ## 2. Como Reproduzir Benchmarks Go (Fase 1.4)
