@@ -11,8 +11,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
+	"praxis/internal/isolation"
 	"praxis/internal/provider"
 )
 
@@ -20,21 +22,26 @@ const DefaultMaxOutputBytes = 64 * 1024 // 64 KiB
 
 var (
 	ErrExecutableNotAllowed = errors.New("executable not allowed")
+	ErrUntrustedExecutable  = errors.New("executable not found in trusted system directories")
 	ErrInvalidCommand       = errors.New("invalid command request")
 	ErrOutputLimitExceeded  = errors.New("output limit exceeded")
 	ErrCommandTimeout       = errors.New("command timed out")
 	ErrCommandCanceled      = errors.New("command canceled")
+
+	trustedBinDirs = []string{"/usr/bin", "/bin", "/usr/local/bin"}
 )
 
 // CommandRequest descreve uma execução controlada de binário externo sem shell intermediário.
 type CommandRequest struct {
-	ToolID         string
-	Executable     string
-	Args           []string
-	WorkDir        string
-	Timeout        time.Duration
-	MaxOutputBytes int
-	EnvAllowlist   []string
+	ToolID            string
+	Executable        string
+	Args              []string
+	WorkDir           string
+	Timeout           time.Duration
+	MaxOutputBytes    int
+	EnvAllowlist      []string
+	RequiredIsolation isolation.Level
+	IsolationProbe    *isolation.ProbeReport // opcional para injeção determinística em testes
 }
 
 // CommandResult registra a saída separada, código de saída e duração real da execução.
@@ -111,6 +118,28 @@ func (e *CommandExecutor) Run(ctx context.Context, req CommandRequest) (CommandR
 		return res, err
 	}
 
+	resolvedBin, err := resolveTrustedExecutable(execName)
+	if err != nil {
+		return res, err
+	}
+
+	// Verifica isolamento exigido antes de iniciar qualquer subprocesso (sem fallback silencioso).
+	reqIso := req.RequiredIsolation
+	if reqIso == "" {
+		reqIso = isolation.LevelProcessGroup
+	}
+	var probeRep isolation.ProbeReport
+	if req.IsolationProbe != nil {
+		probeRep = *req.IsolationProbe
+	} else if reqIso == isolation.LevelSandbox {
+		probeRep = isolation.Probe(ctx)
+	} else {
+		probeRep = isolation.ProbeReport{SetpgidAvailable: true}
+	}
+	if err := isolation.Require(probeRep, reqIso); err != nil {
+		return res, err
+	}
+
 	maxBytes := req.MaxOutputBytes
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxOutputBytes
@@ -125,16 +154,48 @@ func (e *CommandExecutor) Run(ctx context.Context, req CommandRequest) (CommandR
 	execCtx, cancel := context.WithTimeout(ctx, req.Timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(execCtx, execName, req.Args...)
+	finalBin := resolvedBin
+	finalArgs := req.Args
+	if reqIso == isolation.LevelSandbox {
+		wrappedBin, wrappedArgs, err := isolation.WrapBwrap(probeRep.BwrapPath, filepath.Clean(req.WorkDir), resolvedBin, req.Args)
+		if err != nil {
+			return res, err
+		}
+		finalBin = wrappedBin
+		finalArgs = wrappedArgs
+	}
+
+	cmd := exec.Command(finalBin, finalArgs...)
 	cmd.Dir = filepath.Clean(req.WorkDir)
 	cmd.Env = safeEnv
+	// Grupo de processos dedicado para encerrar também processos descendentes em timeout/cancelamento.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stdoutBuf := &limitedBuffer{max: maxBytes}
 	stderrBuf := &limitedBuffer{max: maxBytes}
 	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderrBuf
 
-	runErr := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return res, fmt.Errorf("start command %q: %w", execName, err)
+	}
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+
+	var runErr error
+	select {
+	case runErr = <-waitDone:
+	case <-execCtx.Done():
+		// Encerra todo o grupo de processos (-pgid) para evitar processos descendentes órfãos.
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		runErr = <-waitDone
+	}
+
 	res.Duration = time.Since(start)
 	res.Stdout = stdoutBuf.String()
 	res.Stderr = stderrBuf.String()
@@ -160,6 +221,17 @@ func (e *CommandExecutor) Run(ctx context.Context, req CommandRequest) (CommandR
 		return res, fmt.Errorf("command %q failed (exit %d): %w", execName, res.ExitCode, runErr)
 	}
 	return res, nil
+}
+
+func resolveTrustedExecutable(name string) (string, error) {
+	for _, dir := range trustedBinDirs {
+		candidate := filepath.Join(dir, name)
+		info, err := os.Stat(candidate)
+		if err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("%w: %q", ErrUntrustedExecutable, name)
 }
 
 func isShellName(name string) bool {

@@ -107,6 +107,4 @@ go build ./cmd/praxis
 
 ## Licença
 
-**Pendente de definição (`[PENDENTE]`).**
-
-O Praxis foi concebido como um projeto open source, porém a escolha definitiva da licença depende de aprovação explícita do proprietário do projeto. Até que uma licença seja formalmente adicionada ao repositório, todos os direitos permanecem reservados ao autor/proprietário.
+Licenciado sob a **Licença MIT** (`[CONFIRMADO]` — ver [LICENSE](./LICENSE)).

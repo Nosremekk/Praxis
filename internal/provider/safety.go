@@ -1,11 +1,79 @@
 package provider
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"sort"
 	"strings"
 	"time"
 )
+
+// FinancialAuthority emite e verifica atestações financeiras vinculadas à instância
+// ativa do supervisor usando HMAC-SHA256 com chave secreta efêmera em memória.
+// Isso impede que código externo ou construtores exportados fabriquem evidências
+// aceitas por esta autoridade.
+type FinancialAuthority struct {
+	secret []byte
+}
+
+// NewFinancialAuthority cria uma autoridade emissora com chave secreta aleatória de 32 bytes.
+func NewFinancialAuthority() (*FinancialAuthority, error) {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("generate financial authority key: %w", err)
+	}
+	return &FinancialAuthority{secret: key}, nil
+}
+
+// Issue emite um FinancialStatus assinado por esta autoridade para fontes confiáveis.
+func (a *FinancialAuthority) Issue(source FinancialEvidenceSource, scope, evidence string, now time.Time, ttl time.Duration) (FinancialStatus, error) {
+	st, err := IssueVerifiedFinancialStatus(source, scope, evidence, now, ttl)
+	if err != nil {
+		return FinancialStatus{}, err
+	}
+	st.hmacTag = a.sign(st)
+	return st, nil
+}
+
+// Verify valida tanto as regras determinísticas de CheckFinancialSafety quanto a
+// assinatura HMAC emitida por esta autoridade específica (rejeitando status criados
+// por construtores exportados fora desta autoridade).
+func (a *FinancialAuthority) Verify(providerID string, transport TransportKind, status FinancialStatus, now time.Time) error {
+	if err := CheckFinancialSafety(providerID, transport, status, now); err != nil {
+		return err
+	}
+	if transport == TransportSimulated && status.Source == EvidenceSourceSimulated {
+		return nil
+	}
+	if a == nil || len(a.secret) == 0 || len(status.hmacTag) == 0 {
+		return &ProviderError{
+			Kind:       ErrKindFinancialBlocked,
+			ProviderID: providerID,
+			Message:    "execution blocked fail-closed: financial evidence lacks supervisor authority signature",
+		}
+	}
+	expected := a.sign(status)
+	if !hmac.Equal(status.hmacTag, expected) {
+		return &ProviderError{
+			Kind:       ErrKindFinancialBlocked,
+			ProviderID: providerID,
+			Message:    "execution blocked fail-closed: financial evidence signature mismatch or tampered fields",
+		}
+	}
+	return nil
+}
+
+func (a *FinancialAuthority) sign(st FinancialStatus) []byte {
+	mac := hmac.New(sha256.New, a.secret)
+	payload := fmt.Sprintf("%s|%s|%s|%s|%d|%d",
+		st.State, st.Source, st.Scope, st.Evidence,
+		st.VerifiedAt.UTC().UnixNano(), st.ExpiresAt.UTC().UnixNano(),
+	)
+	_, _ = mac.Write([]byte(payload))
+	return mac.Sum(nil)
+}
 
 // DefaultEnvAllowlist define o conjunto mínimo conservador de variáveis de ambiente
 // repassáveis a subprocessos de agentes.

@@ -1,7 +1,7 @@
 # ADR 0007: Comparativo de Drivers SQLite em Go e Estratégia de Persistência
 
 - **Data:** 2026-12-01
-- **Status:** **Proposta / Pendente de Aprovação Humana** *(A escolha do driver exige autorização explícita antes da adição ao `go.mod`)*
+- **Status:** **Confirmada** *(Aprovado `modernc.org/sqlite v1.64.0` pelo proprietário na Fase 1.3)*
 
 ---
 
@@ -21,10 +21,10 @@ O Praxis precisa persistir tarefas, dependências, histórico de tentativas, mé
 | **Segurança** | Sem superfície `cgo` direta; código transpilado grande | C nativo maduro (amalgamation oficial do SQLite) | Sandbox WASM adicional sobre o código C do SQLite |
 | **Consumo de recursos (VPS 4 GB)** | Baixo em runtime; build um pouco mais lento | Muito baixo em runtime e build rápido (com `gcc`) | Overhead moderado de memória da VM WASM (~dezenas de MB) |
 
-### Recomendação Proposta `[PROPOSTO]`
-- **Candidato principal:** **`modernc.org/sqlite`** (pela combinação de binário estático puro sem `cgo`, baixo consumo em runtime na VPS de 4 GB, licença BSD-3-Clause permissiva e manutenção ativa).
-- **Alternativa pragmática:** **`mattn/go-sqlite3`** caso o proprietário prefira o menor número possível de dependências Go e aceite `cgo`/`gcc` no ambiente Linux `amd64`.
-- **Estado atual na Fase 1.2:** Nenhuma dependência externa foi adicionada ao `go.mod`. Implementa-se apenas a interface `task.Store` e um `MemoryStore` determinístico para testes até aprovação explícita do driver pelo proprietário.
+### Decisão Confirmada (Fase 1.3) `[CONFIRMADO]`
+- **Driver adotado:** **`modernc.org/sqlite v1.64.0`** (fixado em `go.mod`/`go.sum`, sem `cgo`, binário estático puro, licença BSD-3-Clause).
+- **Requisito mínimo de Go atualizado:** `go 1.26.0` (exigido pelo pacote `modernc.org/sqlite v1.64.0` e suas dependências transitivas).
+- **Dependências transitivas auditadas (9 indiretas, todas MIT ou BSD-3-Clause):** `modernc.org/libc`, `modernc.org/mathutil`, `modernc.org/memory`, `golang.org/x/sys`, `github.com/google/uuid`, `github.com/dustin/go-humanize`, `github.com/mattn/go-isatty`, `github.com/ncruces/go-strftime`, `github.com/remyoudompheng/bigfft`. Nenhuma outra dependência direta foi introduzida.
 
 ---
 

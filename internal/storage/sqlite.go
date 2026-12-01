@@ -1,0 +1,934 @@
+// Package storage implementa a persistência durável em SQLite (modernc.org/sqlite),
+// migrações versionadas, exclusão mútua entre instâncias e recuperação segura.
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"praxis/internal/project"
+	"praxis/internal/provider"
+	"praxis/internal/task"
+)
+
+var (
+	ErrInstanceLockHeld = errors.New("another active praxis instance holds the storage lock")
+)
+
+// Options configura a abertura do SQLiteStore.
+type Options struct {
+	InstanceID  string
+	SkipLock    bool // apenas para testes internos de ownership concorrente no nível de banco
+	LeaseWindow time.Duration
+}
+
+// AttemptRecord representa um registro persistido de tentativa de execução.
+type AttemptRecord struct {
+	ID         int64         `json:"id"`
+	TaskID     string        `json:"task_id"`
+	Attempt    int           `json:"attempt"`
+	FinalState task.State    `json:"final_state"`
+	ExitCode   int           `json:"exit_code"`
+	Duration   time.Duration `json:"duration"`
+	Summary    string        `json:"summary"`
+	RecordedAt time.Time     `json:"recorded_at"`
+}
+
+// EventRecord representa um evento estruturado persistido de uma tarefa.
+type EventRecord struct {
+	ID         int64     `json:"id"`
+	TaskID     string    `json:"task_id"`
+	EventType  string    `json:"event_type"`
+	Message    string    `json:"message"`
+	RecordedAt time.Time `json:"recorded_at"`
+}
+
+// SQLiteStore implementa task.Store e project.Store com persistência durável ACID.
+type SQLiteStore struct {
+	db          *sql.DB
+	dbPath      string
+	instanceID  string
+	leaseWindow time.Duration
+	lockFile    *os.File
+}
+
+// Open abre ou cria o banco SQLite com permissões restritivas, lock de instância e migrações.
+func Open(ctx context.Context, dbPath string, opts Options) (*SQLiteStore, error) {
+	if strings.TrimSpace(dbPath) == "" {
+		return nil, errors.New("sqlite dbPath cannot be empty")
+	}
+	if opts.InstanceID == "" {
+		opts.InstanceID = fmt.Sprintf("praxis-%d-%d", os.Getpid(), time.Now().UTC().UnixNano())
+	}
+	if opts.LeaseWindow <= 0 {
+		opts.LeaseWindow = 30 * time.Second
+	}
+
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve db path: %w", err)
+	}
+	dir := filepath.Dir(absPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create db directory: %w", err)
+	}
+
+	var lockFile *os.File
+	if !opts.SkipLock {
+		lf, err := acquireFileLock(absPath + ".lock")
+		if err != nil {
+			return nil, err
+		}
+		lockFile = lf
+	}
+
+	db, err := sql.Open("sqlite", absPath)
+	if err != nil {
+		releaseFileLock(lockFile)
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// Controle conservador de conexões adequado a monólito de baixo consumo e SQLite WAL.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	store := &SQLiteStore{
+		db:          db,
+		dbPath:      absPath,
+		instanceID:  opts.InstanceID,
+		leaseWindow: opts.LeaseWindow,
+		lockFile:    lockFile,
+	}
+
+	if err := store.configurePragmas(ctx); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	if err := store.migrate(ctx); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+	// Garante permissões restritivas (0600) nos arquivos do banco (.db, -wal, -shm).
+	store.enforceStrictPermissions()
+
+	if err := store.registerInstance(ctx); err != nil {
+		_ = store.Close()
+		return nil, err
+	}
+
+	return store, nil
+}
+
+func (s *SQLiteStore) enforceStrictPermissions() {
+	for _, p := range []string{s.dbPath, s.dbPath + "-wal", s.dbPath + "-shm"} {
+		if _, err := os.Stat(p); err == nil {
+			_ = os.Chmod(p, 0o600)
+		}
+	}
+}
+
+// InstanceID retorna o identificador único desta instância proprietária.
+func (s *SQLiteStore) InstanceID() string {
+	return s.instanceID
+}
+
+// Close encerra a instância de forma graciosa (marcando-a inativa), fecha o SQLite e libera o lock.
+func (s *SQLiteStore) Close() error {
+	var firstErr error
+	if s.db != nil {
+		_, _ = s.db.Exec(`UPDATE executor_instances SET active = 0, updated_at = ? WHERE instance_id = ?`, time.Now().UTC().Format(time.RFC3339Nano), s.instanceID)
+		if err := s.db.Close(); err != nil {
+			firstErr = err
+		}
+	}
+	releaseFileLock(s.lockFile)
+	s.lockFile = nil
+	return firstErr
+}
+
+// SimulateAbruptClose fecha o banco e libera o lock SEM marcar a instância como inativa nem limpar tarefas Running,
+// útil exclusivamente para testar recuperação pós-queda.
+func (s *SQLiteStore) SimulateAbruptClose() error {
+	var firstErr error
+	if s.db != nil {
+		if err := s.db.Close(); err != nil {
+			firstErr = err
+		}
+	}
+	releaseFileLock(s.lockFile)
+	s.lockFile = nil
+	return firstErr
+}
+
+func (s *SQLiteStore) configurePragmas(ctx context.Context) error {
+	pragmas := []string{
+		`PRAGMA journal_mode = WAL`,
+		`PRAGMA foreign_keys = ON`,
+		`PRAGMA busy_timeout = 5000`,
+		`PRAGMA synchronous = NORMAL`,
+	}
+	for _, p := range pragmas {
+		if _, err := s.db.ExecContext(ctx, p); err != nil {
+			return fmt.Errorf("apply pragma %q: %w", p, err)
+		}
+	}
+	return nil
+}
+
+func (s *SQLiteStore) migrate(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version INTEGER PRIMARY KEY,
+			applied_at TEXT NOT NULL
+		)
+	`); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+
+	var current int
+	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&current)
+
+	if current < 1 {
+		stmts := []string{
+			`CREATE TABLE IF NOT EXISTS executor_instances (
+				instance_id TEXT PRIMARY KEY,
+				pid INTEGER NOT NULL,
+				active INTEGER NOT NULL,
+				heartbeat_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS projects (
+				id TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				root_path TEXT NOT NULL,
+				active INTEGER NOT NULL,
+				max_auth_level INTEGER NOT NULL,
+				allowed_tools_json TEXT NOT NULL,
+				max_concurrent_tasks INTEGER NOT NULL,
+				default_timeout_ns INTEGER NOT NULL,
+				policies_json TEXT NOT NULL,
+				git_repo INTEGER NOT NULL,
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS tasks (
+				id TEXT PRIMARY KEY,
+				project_id TEXT NOT NULL,
+				title TEXT NOT NULL,
+				objective TEXT NOT NULL,
+				kind TEXT NOT NULL,
+				priority INTEGER NOT NULL,
+				auth_level INTEGER NOT NULL,
+				state TEXT NOT NULL,
+				attempts INTEGER NOT NULL,
+				max_attempts INTEGER NOT NULL,
+				timeout_ns INTEGER NOT NULL,
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL,
+				tool_id TEXT NOT NULL,
+				tool_input_json TEXT NOT NULL,
+				agent_request_json TEXT NOT NULL,
+				result_json TEXT NOT NULL,
+				evidence_refs_json TEXT NOT NULL,
+				block_reason TEXT NOT NULL,
+				owner_instance_id TEXT NOT NULL DEFAULT ''
+			)`,
+			`CREATE TABLE IF NOT EXISTS task_dependencies (
+				task_id TEXT NOT NULL,
+				depends_on_id TEXT NOT NULL,
+				PRIMARY KEY (task_id, depends_on_id),
+				FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+			)`,
+			`CREATE TABLE IF NOT EXISTS task_attempts (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				task_id TEXT NOT NULL,
+				attempt INTEGER NOT NULL,
+				final_state TEXT NOT NULL,
+				exit_code INTEGER NOT NULL,
+				duration_ns INTEGER NOT NULL,
+				summary TEXT NOT NULL,
+				recorded_at TEXT NOT NULL,
+				FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+			)`,
+			`CREATE TABLE IF NOT EXISTS task_events (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				task_id TEXT NOT NULL,
+				event_type TEXT NOT NULL,
+				message TEXT NOT NULL,
+				recorded_at TEXT NOT NULL,
+				FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+			)`,
+		}
+		for _, stmt := range stmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("migration v1 failed: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (1, ?)`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return fmt.Errorf("record migration v1: %w", err)
+		}
+	}
+
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) registerInstance(ctx context.Context) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO executor_instances(instance_id, pid, active, heartbeat_at, updated_at)
+		VALUES (?, ?, 1, ?, ?)
+		ON CONFLICT(instance_id) DO UPDATE SET active = 1, heartbeat_at = excluded.heartbeat_at, updated_at = excluded.updated_at
+	`, s.instanceID, os.Getpid(), now, now)
+	return err
+}
+
+// --- project.Store ---
+
+func (s *SQLiteStore) CreateProject(ctx context.Context, p project.Project) error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if p.CreatedAt.IsZero() {
+		p.CreatedAt = now
+	}
+	if p.UpdatedAt.IsZero() {
+		p.UpdatedAt = p.CreatedAt
+	}
+
+	toolsJSON, err := json.Marshal(p.AllowedTools)
+	if err != nil {
+		return err
+	}
+	policiesJSON, err := json.Marshal(p.Policies)
+	if err != nil {
+		return err
+	}
+
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO projects(
+			id, name, root_path, active, max_auth_level, allowed_tools_json,
+			max_concurrent_tasks, default_timeout_ns, policies_json, git_repo,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, p.ID, p.Name, p.RootPath, boolToInt(p.Active), int(p.MaxAuthLevel), string(toolsJSON),
+		p.MaxConcurrentTasks, int64(p.DefaultTimeout), string(policiesJSON), boolToInt(p.GitRepo),
+		p.CreatedAt.UTC().Format(time.RFC3339Nano), p.UpdatedAt.UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return fmt.Errorf("%w: %q", project.ErrDuplicateProject, p.ID)
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *SQLiteStore) GetProject(ctx context.Context, id string) (project.Project, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, name, root_path, active, max_auth_level, allowed_tools_json,
+		       max_concurrent_tasks, default_timeout_ns, policies_json, git_repo,
+		       created_at, updated_at
+		FROM projects WHERE id = ?
+	`, id)
+	p, err := scanProject(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return project.Project{}, fmt.Errorf("%w: %q", project.ErrProjectNotFound, id)
+	}
+	return p, err
+}
+
+func (s *SQLiteStore) UpdateProject(ctx context.Context, p project.Project) error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	p.UpdatedAt = time.Now().UTC()
+	toolsJSON, _ := json.Marshal(p.AllowedTools)
+	policiesJSON, _ := json.Marshal(p.Policies)
+
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE projects SET
+			name = ?, root_path = ?, active = ?, max_auth_level = ?,
+			allowed_tools_json = ?, max_concurrent_tasks = ?, default_timeout_ns = ?,
+			policies_json = ?, git_repo = ?, updated_at = ?
+		WHERE id = ?
+	`, p.Name, p.RootPath, boolToInt(p.Active), int(p.MaxAuthLevel), string(toolsJSON),
+		p.MaxConcurrentTasks, int64(p.DefaultTimeout), string(policiesJSON), boolToInt(p.GitRepo),
+		p.UpdatedAt.UTC().Format(time.RFC3339Nano), p.ID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return fmt.Errorf("%w: %q", project.ErrProjectNotFound, p.ID)
+	}
+	return nil
+}
+
+func (s *SQLiteStore) ListProjects(ctx context.Context) ([]project.Project, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, root_path, active, max_auth_level, allowed_tools_json,
+		       max_concurrent_tasks, default_timeout_ns, policies_json, git_repo,
+		       created_at, updated_at
+		FROM projects ORDER BY id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []project.Project
+	for rows.Next() {
+		p, err := scanProject(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// --- task.Store ---
+
+func (s *SQLiteStore) Create(ctx context.Context, t task.Task) error {
+	if t.State == "" {
+		t.State = task.StatePending
+	}
+	if t.Priority == 0 {
+		t.Priority = task.PriorityNormal
+	}
+	if err := t.Validate(); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	if t.CreatedAt.IsZero() {
+		t.CreatedAt = now
+	}
+	if t.UpdatedAt.IsZero() {
+		t.UpdatedAt = t.CreatedAt
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	allMap, err := loadTaskMapTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if _, exists := allMap[t.ID]; exists {
+		return fmt.Errorf("%w: %q", task.ErrDuplicateTask, t.ID)
+	}
+	if err := task.DetectCycle(allMap, t); err != nil {
+		return err
+	}
+
+	if err := insertTaskTx(ctx, tx, t); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) Get(ctx context.Context, id string) (task.Task, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return task.Task{}, err
+	}
+	defer tx.Rollback()
+
+	t, err := getTaskTx(ctx, tx, id)
+	if err != nil {
+		return task.Task{}, err
+	}
+	return t, nil
+}
+
+func (s *SQLiteStore) Update(ctx context.Context, t task.Task) error {
+	if err := t.Validate(); err != nil {
+		return err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	allMap, err := loadTaskMapTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	existing, ok := allMap[t.ID]
+	if !ok {
+		return fmt.Errorf("%w: %q", task.ErrTaskNotFound, t.ID)
+	}
+	if existing.Kind != t.Kind {
+		return fmt.Errorf("%w: %q -> %q for task %q", task.ErrKindImmutable, existing.Kind, t.Kind, t.ID)
+	}
+	if err := task.DetectCycle(allMap, t); err != nil {
+		return err
+	}
+
+	owner := ""
+	if t.State == task.StateRunning {
+		owner = s.instanceID
+	}
+	if err := updateTaskTx(ctx, tx, t, owner); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) List(ctx context.Context) ([]task.Task, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	allMap, err := loadTaskMapTx(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]task.Task, 0, len(allMap))
+	for _, t := range allMap {
+		out = append(out, t)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out, nil
+}
+
+func (s *SQLiteStore) ClaimForExecution(ctx context.Context, id string, now time.Time) (task.Task, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return task.Task{}, err
+	}
+	defer tx.Rollback()
+
+	t, err := getTaskTx(ctx, tx, id)
+	if err != nil {
+		return task.Task{}, err
+	}
+	if err := task.Transition(&t, task.StateRunning, "", now); err != nil {
+		return task.Task{}, err
+	}
+	if err := updateTaskTx(ctx, tx, t, s.instanceID); err != nil {
+		return task.Task{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return task.Task{}, err
+	}
+	return t, nil
+}
+
+// RecoverInterrupted converte para StateInterrupted apenas tarefas em StateRunning cujo
+// proprietário (owner_instance_id) não seja uma instância ativa com heartbeat válido.
+func (s *SQLiteStore) RecoverInterrupted(ctx context.Context, reason string, now time.Time) ([]string, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if reason == "" {
+		reason = "process restarted while task was running; manual review required"
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT t.id, t.owner_instance_id,
+		       COALESCE(e.active, 0), COALESCE(e.heartbeat_at, '')
+		FROM tasks t
+		LEFT JOIN executor_instances e ON e.instance_id = t.owner_instance_id
+		WHERE t.state = ?
+	`, string(task.StateRunning))
+	if err != nil {
+		return nil, err
+	}
+
+	type candidate struct {
+		id          string
+		ownerID     string
+		ownerActive int
+		heartbeat   string
+	}
+	var cands []candidate
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.id, &c.ownerID, &c.ownerActive, &c.heartbeat); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		cands = append(cands, c)
+	}
+	rows.Close()
+
+	var recovered []string
+	for _, c := range cands {
+		// Proteção contra duas instâncias concorrentes: não interromper tarefa cujo dono está ativo e recente.
+		if c.ownerID != "" && c.ownerID != s.instanceID && c.ownerActive == 1 {
+			if hb, err := time.Parse(time.RFC3339Nano, c.heartbeat); err == nil {
+				if now.Sub(hb) < s.leaseWindow {
+					continue
+				}
+			}
+		}
+
+		t, err := getTaskTx(ctx, tx, c.id)
+		if err != nil {
+			return nil, err
+		}
+		if err := task.Transition(&t, task.StateInterrupted, reason, now); err != nil {
+			return nil, err
+		}
+		if err := updateTaskTx(ctx, tx, t, ""); err != nil {
+			return nil, err
+		}
+		recovered = append(recovered, c.id)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	sort.Strings(recovered)
+	return recovered, nil
+}
+
+// RecordAttempt persiste o histórico factual de uma tentativa executada.
+func (s *SQLiteStore) RecordAttempt(ctx context.Context, rec AttemptRecord) error {
+	if rec.RecordedAt.IsZero() {
+		rec.RecordedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO task_attempts(task_id, attempt, final_state, exit_code, duration_ns, summary, recorded_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, rec.TaskID, rec.Attempt, string(rec.FinalState), rec.ExitCode, int64(rec.Duration), rec.Summary, rec.RecordedAt.UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// ListAttempts retorna as tentativas persistidas de uma tarefa.
+func (s *SQLiteStore) ListAttempts(ctx context.Context, taskID string) ([]AttemptRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, task_id, attempt, final_state, exit_code, duration_ns, summary, recorded_at
+		FROM task_attempts WHERE task_id = ? ORDER BY id ASC
+	`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []AttemptRecord
+	for rows.Next() {
+		var r AttemptRecord
+		var stateStr, tsStr string
+		var durNs int64
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.Attempt, &stateStr, &r.ExitCode, &durNs, &r.Summary, &tsStr); err != nil {
+			return nil, err
+		}
+		r.FinalState = task.State(stateStr)
+		r.Duration = time.Duration(durNs)
+		r.RecordedAt, _ = time.Parse(time.RFC3339Nano, tsStr)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// RecordEvent persiste um evento estruturado associado a uma tarefa.
+func (s *SQLiteStore) RecordEvent(ctx context.Context, taskID, eventType, message string) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO task_events(task_id, event_type, message, recorded_at)
+		VALUES (?, ?, ?, ?)
+	`, taskID, eventType, message, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// ListEvents retorna os eventos persistidos de uma tarefa.
+func (s *SQLiteStore) ListEvents(ctx context.Context, taskID string) ([]EventRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, task_id, event_type, message, recorded_at
+		FROM task_events WHERE task_id = ? ORDER BY id ASC
+	`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []EventRecord
+	for rows.Next() {
+		var r EventRecord
+		var tsStr string
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.EventType, &r.Message, &tsStr); err != nil {
+			return nil, err
+		}
+		r.RecordedAt, _ = time.Parse(time.RFC3339Nano, tsStr)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// --- helpers internos ---
+
+func acquireFileLock(lockPath string) (*os.File, error) {
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open lock file: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("%w: %v", ErrInstanceLockHeld, err)
+	}
+	return f, nil
+}
+
+func releaseFileLock(f *os.File) {
+	if f == nil {
+		return
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	_ = f.Close()
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+func scanProject(sc scanner) (project.Project, error) {
+	var p project.Project
+	var activeInt, authInt, gitInt int
+	var timeoutNs int64
+	var toolsJSON, policiesJSON, createdStr, updatedStr string
+	if err := sc.Scan(
+		&p.ID, &p.Name, &p.RootPath, &activeInt, &authInt, &toolsJSON,
+		&p.MaxConcurrentTasks, &timeoutNs, &policiesJSON, &gitInt,
+		&createdStr, &updatedStr,
+	); err != nil {
+		return project.Project{}, err
+	}
+	p.Active = activeInt != 0
+	p.MaxAuthLevel = task.AuthLevel(authInt)
+	p.DefaultTimeout = time.Duration(timeoutNs)
+	p.GitRepo = gitInt != 0
+	p.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+	p.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedStr)
+	_ = json.Unmarshal([]byte(toolsJSON), &p.AllowedTools)
+	_ = json.Unmarshal([]byte(policiesJSON), &p.Policies)
+	return p, nil
+}
+
+func insertTaskTx(ctx context.Context, tx *sql.Tx, t task.Task) error {
+	toolIn, _ := json.Marshal(t.ToolInput)
+	agentReq, _ := json.Marshal(t.AgentRequest)
+	resJSON, _ := json.Marshal(t.Result)
+	evJSON, _ := json.Marshal(t.EvidenceRefs)
+
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO tasks(
+			id, project_id, title, objective, kind, priority, auth_level, state,
+			attempts, max_attempts, timeout_ns, created_at, updated_at,
+			tool_id, tool_input_json, agent_request_json, result_json,
+			evidence_refs_json, block_reason, owner_instance_id
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
+	`, t.ID, t.ProjectID, t.Title, t.Objective, string(t.Kind), int(t.Priority), int(t.AuthLevel), string(t.State),
+		t.Attempts, t.MaxAttempts, int64(t.Timeout),
+		t.CreatedAt.UTC().Format(time.RFC3339Nano), t.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		t.ToolID, string(toolIn), string(agentReq), string(resJSON), string(evJSON), t.BlockReason)
+	if err != nil {
+		return err
+	}
+	return replaceDepsTx(ctx, tx, t.ID, t.Dependencies)
+}
+
+func updateTaskTx(ctx context.Context, tx *sql.Tx, t task.Task, ownerID string) error {
+	toolIn, _ := json.Marshal(t.ToolInput)
+	agentReq, _ := json.Marshal(t.AgentRequest)
+	resJSON, _ := json.Marshal(t.Result)
+	evJSON, _ := json.Marshal(t.EvidenceRefs)
+
+	_, err := tx.ExecContext(ctx, `
+		UPDATE tasks SET
+			project_id = ?, title = ?, objective = ?, priority = ?, auth_level = ?,
+			state = ?, attempts = ?, max_attempts = ?, timeout_ns = ?, updated_at = ?,
+			tool_id = ?, tool_input_json = ?, agent_request_json = ?, result_json = ?,
+			evidence_refs_json = ?, block_reason = ?, owner_instance_id = ?
+		WHERE id = ?
+	`, t.ProjectID, t.Title, t.Objective, int(t.Priority), int(t.AuthLevel),
+		string(t.State), t.Attempts, t.MaxAttempts, int64(t.Timeout),
+		t.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		t.ToolID, string(toolIn), string(agentReq), string(resJSON),
+		string(evJSON), t.BlockReason, ownerID, t.ID)
+	if err != nil {
+		return err
+	}
+	return replaceDepsTx(ctx, tx, t.ID, t.Dependencies)
+}
+
+func replaceDepsTx(ctx context.Context, tx *sql.Tx, taskID string, deps []string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM task_dependencies WHERE task_id = ?`, taskID); err != nil {
+		return err
+	}
+	for _, dep := range deps {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO task_dependencies(task_id, depends_on_id) VALUES (?, ?)`, taskID, dep); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func getTaskTx(ctx context.Context, tx *sql.Tx, id string) (task.Task, error) {
+	row := tx.QueryRowContext(ctx, `
+		SELECT id, project_id, title, objective, kind, priority, auth_level, state,
+		       attempts, max_attempts, timeout_ns, created_at, updated_at,
+		       tool_id, tool_input_json, agent_request_json, result_json,
+		       evidence_refs_json, block_reason
+		FROM tasks WHERE id = ?
+	`, id)
+	t, err := scanTask(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return task.Task{}, fmt.Errorf("%w: %q", task.ErrTaskNotFound, id)
+	}
+	if err != nil {
+		return task.Task{}, err
+	}
+	deps, err := loadDepsTx(ctx, tx, id)
+	if err != nil {
+		return task.Task{}, err
+	}
+	t.Dependencies = deps
+	return t, nil
+}
+
+func loadTaskMapTx(ctx context.Context, tx *sql.Tx) (map[string]task.Task, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, project_id, title, objective, kind, priority, auth_level, state,
+		       attempts, max_attempts, timeout_ns, created_at, updated_at,
+		       tool_id, tool_input_json, agent_request_json, result_json,
+		       evidence_refs_json, block_reason
+		FROM tasks
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	m := make(map[string]task.Task)
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		m[t.ID] = t
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	depRows, err := tx.QueryContext(ctx, `SELECT task_id, depends_on_id FROM task_dependencies ORDER BY depends_on_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer depRows.Close()
+
+	for depRows.Next() {
+		var tid, dep string
+		if err := depRows.Scan(&tid, &dep); err != nil {
+			return nil, err
+		}
+		if t, ok := m[tid]; ok {
+			t.Dependencies = append(t.Dependencies, dep)
+			m[tid] = t
+		}
+	}
+	return m, depRows.Err()
+}
+
+func loadDepsTx(ctx context.Context, tx *sql.Tx, taskID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT depends_on_id FROM task_dependencies WHERE task_id = ? ORDER BY depends_on_id ASC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var deps []string
+	for rows.Next() {
+		var d string
+		if err := rows.Scan(&d); err != nil {
+			return nil, err
+		}
+		deps = append(deps, d)
+	}
+	return deps, rows.Err()
+}
+
+func scanTask(sc scanner) (task.Task, error) {
+	var t task.Task
+	var kindStr, stateStr, createdStr, updatedStr string
+	var prioInt, authInt int
+	var timeoutNs int64
+	var toolInJSON, agentReqJSON, resJSON, evJSON string
+
+	if err := sc.Scan(
+		&t.ID, &t.ProjectID, &t.Title, &t.Objective, &kindStr, &prioInt, &authInt, &stateStr,
+		&t.Attempts, &t.MaxAttempts, &timeoutNs, &createdStr, &updatedStr,
+		&t.ToolID, &toolInJSON, &agentReqJSON, &resJSON, &evJSON, &t.BlockReason,
+	); err != nil {
+		return task.Task{}, err
+	}
+
+	t.Kind = task.Kind(kindStr)
+	t.State = task.State(stateStr)
+	t.Priority = task.Priority(prioInt)
+	t.AuthLevel = task.AuthLevel(authInt)
+	t.Timeout = time.Duration(timeoutNs)
+	t.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
+	t.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedStr)
+
+	if toolInJSON != "" && toolInJSON != "null" {
+		_ = json.Unmarshal([]byte(toolInJSON), &t.ToolInput)
+	}
+	if agentReqJSON != "" && agentReqJSON != "null" {
+		var req provider.ExecutionRequest
+		if err := json.Unmarshal([]byte(agentReqJSON), &req); err == nil {
+			t.AgentRequest = &req
+		}
+	}
+	if resJSON != "" && resJSON != "null" {
+		var res task.Result
+		if err := json.Unmarshal([]byte(resJSON), &res); err == nil {
+			t.Result = &res
+		}
+	}
+	if evJSON != "" && evJSON != "null" {
+		_ = json.Unmarshal([]byte(evJSON), &t.EvidenceRefs)
+	}
+	return t, nil
+}

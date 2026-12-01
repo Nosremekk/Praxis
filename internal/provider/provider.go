@@ -170,8 +170,9 @@ const (
 )
 
 // FinancialStatus detalha a avaliação financeira atual de um fornecedor ou requisição.
-// O campo não exportado attested garante que estados financeiros confiáveis não possam
-// ser fabricados por deserialização JSON ou literais externos de tarefas/agentes.
+// Campos privados/construtores não comprovam autenticidade isoladamente; para execução
+// real, a autenticidade deve ser verificada criptograficamente por uma FinancialAuthority
+// do supervisor via hmacTag.
 type FinancialStatus struct {
 	State      FinancialState
 	Source     FinancialEvidenceSource
@@ -180,6 +181,7 @@ type FinancialStatus struct {
 	VerifiedAt time.Time
 	ExpiresAt  time.Time
 	attested   bool
+	hmacTag    []byte
 }
 
 // IsAttested informa se o status financeiro foi emitido por um verificador interno confiável.

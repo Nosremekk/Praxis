@@ -6,10 +6,8 @@ Este documento registra as questões arquiteturais, técnicas, operacionais e de
 
 ## 1. Governança e Licenciamento
 
-- **OQ-01 — Licença Open Source Definitiva:**
-  - *Questão:* Qual licença open source será adotada pelo repositório (ex.: Apache-2.0, MIT, MPL-2.0, GPLv3)?
-  - *Impacto:* Define termos de distribuição e compatibilidade futura com bibliotecas de terceiros.
-  - *Resolução necessária:* Decisão e aprovação explícita do proprietário antes da publicação externa ou adição do arquivo `LICENSE`.
+- **OQ-01 — Licença Open Source Definitiva (`[RESOLVIDO — Fase 1.3]`):**
+  - *Resolução:* Licença **MIT** aprovada explicitamente pelo proprietário e registrada em `LICENSE`.
 
 - **OQ-11 — Conformidade Formal com Termos de Uso para Automação via ACP/CLI:**
   - *Questão:* O plano/contrato vigente do Antigravity CLI do proprietário permite automação supervisionada local (Project Self via `agy acp`) e/ou execução noturna desassistida em VPS utilizando autenticação de conta pessoal OAuth, sem risco de violação de ToS?

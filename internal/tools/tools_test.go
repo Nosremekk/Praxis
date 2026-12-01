@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"praxis/internal/isolation"
 	"praxis/internal/provider"
 	"praxis/internal/task"
 )
@@ -172,5 +173,50 @@ func TestCommandExecutorAdversarialGuards(t *testing.T) {
 	reg := NewDefaultRegistry()
 	if _, err := reg.Execute(context.Background(), "unregistered.tool", task.AuthLevelDeploy, dir, 2*time.Second, nil); !errors.Is(err, ErrToolNotRegistered) {
 		t.Fatalf("expected ErrToolNotRegistered, got %v", err)
+	}
+
+	// Adversarial: isolamento sandbox exigido mas indisponível deve bloquear SEM fallback silencioso.
+	unavailProbe := isolation.ProbeReport{SetpgidAvailable: true, BwrapFunctional: false, BwrapDetail: "simulated unavailable"}
+	_, err = execu.Run(context.Background(), CommandRequest{
+		ToolID:            "test-iso",
+		Executable:        "go",
+		Args:              []string{"version"},
+		WorkDir:           dir,
+		Timeout:           2 * time.Second,
+		RequiredIsolation: isolation.LevelSandbox,
+		IsolationProbe:    &unavailProbe,
+	})
+	if !errors.Is(err, isolation.ErrIsolationUnavailable) {
+		t.Fatalf("expected ErrIsolationUnavailable without silent fallback, got %v", err)
+	}
+
+	// Adversarial: executável substituído em diretório local/PATH malicioso não é resolvido fora dos diretórios confiáveis.
+	fakeBinDir := t.TempDir()
+	fakeExec := filepath.Join(fakeBinDir, "praxis-fake-tool")
+	if err := os.WriteFile(fakeExec, []byte("#!/bin/sh\necho PWNED\n"), 0o700); err != nil {
+		t.Fatalf("write fake exec: %v", err)
+	}
+	execWithFake := NewCommandExecutor([]string{"praxis-fake-tool"})
+	execWithFake.hostEnv = func() []string { return []string{"PATH=" + fakeBinDir + ":/usr/bin"} }
+	if _, err := execWithFake.Run(context.Background(), CommandRequest{
+		ToolID:     "test-replaced",
+		Executable: "praxis-fake-tool",
+		WorkDir:    dir,
+		Timeout:    2 * time.Second,
+	}); !errors.Is(err, ErrUntrustedExecutable) {
+		t.Fatalf("expected ErrUntrustedExecutable for shadowed binary in untrusted PATH, got %v", err)
+	}
+
+	// Adversarial: processo com timeout encerra grupo de processos descendentes (sleep).
+	execSleep := NewCommandExecutor([]string{"sleep"})
+	_, err = execSleep.Run(context.Background(), CommandRequest{
+		ToolID:     "test-pgid",
+		Executable: "sleep",
+		Args:       []string{"5"},
+		WorkDir:    dir,
+		Timeout:    80 * time.Millisecond,
+	})
+	if !errors.Is(err, ErrCommandTimeout) {
+		t.Fatalf("expected ErrCommandTimeout for hanging process group, got %v", err)
 	}
 }

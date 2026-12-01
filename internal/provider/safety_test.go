@@ -132,6 +132,30 @@ func TestCheckFinancialSafetyFailClosed(t *testing.T) {
 	if err := CheckFinancialSafety("real-provider", TransportACP, okSim, now); KindOf(err) != ErrKindFinancialBlocked {
 		t.Fatalf("expected attested simulated status to STILL be blocked on real ACP transport, got: %v", err)
 	}
+
+	// Adversarial: status emitido pelo construtor exportado SEM assinatura da FinancialAuthority
+	// do supervisor deve ser rejeitado por authority.Verify.
+	auth, err := NewFinancialAuthority()
+	if err != nil {
+		t.Fatalf("new financial authority: %v", err)
+	}
+	if err := auth.Verify("real-provider", TransportACP, okReal, now); KindOf(err) != ErrKindFinancialBlocked {
+		t.Fatalf("expected unsigned exported constructor status blocked by authority, got: %v", err)
+	}
+
+	signed, err := auth.Issue(EvidenceSourceProviderOfficial, "provider:real-test", "official check", now, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("authority issue: %v", err)
+	}
+	if err := auth.Verify("real-provider", TransportACP, signed, now); err != nil {
+		t.Fatalf("expected authority-signed status to pass, got: %v", err)
+	}
+	// Adulterar qualquer campo após emissão invalida o HMAC.
+	tampered := signed
+	tampered.Scope = "other-provider"
+	if err := auth.Verify("real-provider", TransportACP, tampered, now); KindOf(err) != ErrKindFinancialBlocked {
+		t.Fatalf("expected tampered signed status to be rejected, got: %v", err)
+	}
 }
 
 func TestBuildSafeEnvAdversarialWithFakeCredentials(t *testing.T) {

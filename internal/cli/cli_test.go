@@ -132,6 +132,48 @@ func TestRunDemoTextAndJSON(t *testing.T) {
 	}
 }
 
+func TestRunPersistentCLIFlowAndDemo(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "cli.db")
+	projDir := filepath.Join(tmp, "proj")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatalf("mkdir proj: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "doc.txt"), []byte("hello cli\n"), 0o600); err != nil {
+		t.Fatalf("write doc: %v", err)
+	}
+
+	runStep := func(args ...string) (string, string, int) {
+		var out, errBuf bytes.Buffer
+		code := Run(args, &out, &errBuf, emptyEnv)
+		return out.String(), errBuf.String(), code
+	}
+
+	if _, e, c := runStep("-db", dbPath, "project", "add", "-id", "p1", "-name", "TestProj", "-path", projDir, "-max-auth", "1", "-tools", "hash.sha256"); c != ExitOK {
+		t.Fatalf("project add failed: code=%d err=%s", c, e)
+	}
+	if out, e, c := runStep("-db", dbPath, "project", "list"); c != ExitOK || !strings.Contains(out, "TestProj") {
+		t.Fatalf("project list failed: code=%d out=%s err=%s", c, out, e)
+	}
+	if _, e, c := runStep("-db", dbPath, "task", "create", "-id", "t1", "-project", "p1", "-title", "Hash doc", "-tool", "hash.sha256", "-input", `{"path":"doc.txt"}`); c != ExitOK {
+		t.Fatalf("task create failed: code=%d err=%s", c, e)
+	}
+	if out, e, c := runStep("-db", dbPath, "task", "run", "-id", "t1"); c != ExitOK || !strings.Contains(out, "succeeded") {
+		t.Fatalf("task run failed: code=%d out=%s err=%s", c, out, e)
+	}
+	if out, e, c := runStep("-db", dbPath, "task", "show", "-id", "t1"); c != ExitOK || !strings.Contains(out, `"state": "succeeded"`) {
+		t.Fatalf("task show failed: code=%d out=%s err=%s", c, out, e)
+	}
+	if out, e, c := runStep("-db", dbPath, "recover"); c != ExitOK || !strings.Contains(out, "0 tarefa(s)") {
+		t.Fatalf("recover failed: code=%d out=%s err=%s", c, out, e)
+	}
+	if out, e, c := runStep("demo-persistent"); c != ExitOK || !strings.Contains(out, "task-hash-ok") || !strings.Contains(out, "awaiting_approval") {
+		t.Fatalf("demo-persistent failed: code=%d out=%s err=%s", c, out, e)
+	}
+}
+
 func TestRunErrorCases(t *testing.T) {
 	t.Parallel()
 

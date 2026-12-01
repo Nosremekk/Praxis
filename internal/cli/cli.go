@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"strings"
 
 	"praxis/internal/config"
@@ -35,12 +36,14 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 
 	var (
 		configPath  string
+		dbPath      string
 		logLevel    string
 		logFormat   string
 		showVersion bool
 	)
 
 	fs.StringVar(&configPath, "config", "", "caminho opcional para arquivo JSON de configuração")
+	fs.StringVar(&dbPath, "db", "", "caminho opcional para o banco SQLite (padrão: <data_dir>/praxis.db)")
 	fs.StringVar(&logLevel, "log-level", "", "nível de log (debug, info, warn, error)")
 	fs.StringVar(&logFormat, "log-format", "", "formato de log (text, json)")
 	fs.BoolVar(&showVersion, "version", false, "exibe informações de versão e encerra")
@@ -97,6 +100,10 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 	subcmd := remaining[0]
 	subargs := remaining[1:]
 
+	if strings.TrimSpace(dbPath) == "" {
+		dbPath = filepath.Join(cfg.DataDir, "praxis.db")
+	}
+
 	switch subcmd {
 	case "help":
 		return runHelp(subargs, stdout, stderr, logger)
@@ -104,6 +111,16 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return runVersion(subargs, stdout, stderr, logger)
 	case "demo":
 		return runDemo(subargs, stdout, stderr, logger)
+	case "demo-persistent":
+		return runDemoPersistent(subargs, stdout, stderr)
+	case "project":
+		return runProject(subargs, dbPath, stdout, stderr, logger)
+	case "task":
+		return runTask(subargs, dbPath, stdout, stderr, logger)
+	case "recover":
+		return runRecover(subargs, dbPath, stdout, stderr, logger)
+	case "isolation":
+		return runIsolation(subargs, stdout, stderr)
 	default:
 		logger.Debug("unknown subcommand", "command", subcmd)
 		fmt.Fprintf(stderr, "praxis: comando desconhecido %q\n\nExecute 'praxis help' para listar os comandos disponíveis.\n", subcmd)
@@ -136,6 +153,14 @@ func runHelp(args []string, stdout, stderr io.Writer, logger *slog.Logger) int {
 	case "demo":
 		logger.Debug("displaying topic help", "topic", topic)
 		writeDemoTopicHelp(stdout)
+		return ExitOK
+	case "project":
+		logger.Debug("displaying topic help", "topic", topic)
+		writeProjectTopicHelp(stdout)
+		return ExitOK
+	case "task":
+		logger.Debug("displaying topic help", "topic", topic)
+		writeTaskTopicHelp(stdout)
 		return ExitOK
 	default:
 		logger.Debug("unknown help topic", "topic", topic)
@@ -188,13 +213,19 @@ func writeGeneralHelp(w io.Writer) {
 Uso:
   praxis [opções globais] <comando> [opções do comando]
 
-Comandos disponíveis (Fase 1.2):
+Comandos disponíveis (Fase 1.3):
   help [comando]   Exibe instruções de uso gerais ou de um comando específico
   version          Exibe versão, revisão, runtime Go e plataforma
+  project          Cadastra e lista projetos autorizados (add, list)
+  task             Gerencia tarefas determinísticas (create, list, run, show)
+  recover          Recupera com segurança tarefas interrompidas após reinicialização
+  isolation        Verifica mecanismos reais de isolamento de processos Linux no host
   demo             Executa demonstração híbrida offline (ferramentas + provedor simulado)
+  demo-persistent  Executa demonstração completa em SQLite descartável + worktree + authz
 
 Opções globais:
   -config <arquivo>       Caminho opcional para arquivo JSON de configuração
+  -db <arquivo>           Caminho opcional para banco SQLite (padrão: <data_dir>/praxis.db)
   -log-level <nível>      Nível de log estruturado: debug, info, warn, error (padrão: info)
   -log-format <formato>   Formato de log estruturado: text, json (padrão: text)
   -v, -version            Exibe versão e encerra
