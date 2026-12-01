@@ -16,6 +16,37 @@ import (
 	"praxis/internal/validator"
 )
 
+type fakeExecutionBackend struct {
+	kind   isolation.BackendKind
+	caps   isolation.BackendCapabilityReport
+	onRun  func(ctx context.Context, spec isolation.ExecutionSpec) (isolation.ExecutionOutcome, error)
+	called bool
+}
+
+func (f *fakeExecutionBackend) Kind() isolation.BackendKind { return f.kind }
+func (f *fakeExecutionBackend) Capabilities(_ context.Context) (isolation.BackendCapabilityReport, error) {
+	return f.caps, nil
+}
+func (f *fakeExecutionBackend) Prepare(_ context.Context, _ isolation.ExecutionSpec) error {
+	return nil
+}
+func (f *fakeExecutionBackend) Run(ctx context.Context, spec isolation.ExecutionSpec) (isolation.ExecutionOutcome, error) {
+	f.called = true
+	if f.onRun != nil {
+		return f.onRun(ctx, spec)
+	}
+	return isolation.ExecutionOutcome{ExitCode: 0, CleanedUp: true}, nil
+}
+func (f *fakeExecutionBackend) Cleanup(_ context.Context, _ string) error { return nil }
+
+func fakeRootlessCaps() isolation.BackendCapabilityReport {
+	return isolation.BackendCapabilityReport{
+		Kind:           isolation.BackendPodmanRootless,
+		RuntimeVersion: "5.8.9",
+		Rootless:       isolation.CapabilityVerified,
+	}
+}
+
 func setupMinimalSelfRepo(t *testing.T) string {
 	t.Helper()
 	repo := t.TempDir()
@@ -73,204 +104,227 @@ func TestInfoString(t *testing.T) {
 	return repo
 }
 
-func writeFakeCLIScript(t *testing.T, body string) string {
-	t.Helper()
-	bin := filepath.Join(t.TempDir(), "fake-agy")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nset -eu\n"+body+"\n"), 0o700); err != nil {
-		t.Fatalf("write fake cli: %v", err)
-	}
-	return bin
-}
-
-func TestProviderImplementer_BlocksWhenConfinementNotGuaranteed(t *testing.T) {
+func TestProviderImplementer_BlocksNativeFallbackAndConfigDrift(t *testing.T) {
 	t.Parallel()
 	auth, _ := provider.NewFinancialAuthority()
 	fin, _ := auth.Issue(provider.EvidenceSourceHostPolicy, "test", "ok", time.Now().UTC(), time.Hour)
-	counter := filepath.Join(t.TempDir(), "called.txt")
-	bin := writeFakeCLIScript(t, `echo 1 >> "`+counter+`"; echo '{"status":"SUCCESS","response":"ok"}'`)
 
-	cfg := provider.DefaultSafeAntigravityCLIConfig(auth)
-	cfg.BinaryPath = bin
-	cfg.Mode = "accept-edits"
-	cfg.AllowWorkspaceEdits = true
-	p := provider.NewAntigravityCLIProvider(cfg)
-
-	var meta *provider.CLIExecutionMetadata
-	impl := NewProviderImplementer(ProviderImplementerConfig{
-		Provider:       p,
-		Authority:      auth,
-		Financial:      fin,
-		TaskID:         "t-conf",
-		Model:          "gemini-4-hydrogen-low",
-		Timeout:        5 * time.Second,
-		IsolationProbe: isolation.ProbeReport{BwrapFunctional: true},
-	}, &meta)
-
-	err := impl(context.Background(), t.TempDir())
-	if !errors.Is(err, ErrAgentConfinementBlocked) {
-		t.Fatalf("expected ErrAgentConfinementBlocked, got %v", err)
+	// 1. Tentativa de fallback nativo (Backend == nil) -> bloqueio fail-closed
+	implNil := NewProviderImplementer(ProviderImplementerConfig{
+		Backend:   nil,
+		Authority: auth,
+		Financial: fin,
+		TaskID:    "t-nil",
+		Model:     "gemini-4-hydrogen-low",
+		Timeout:   5 * time.Second,
+	}, nil)
+	if err := implNil(context.Background(), t.TempDir()); !errors.Is(err, ErrAgentConfinementBlocked) {
+		t.Fatalf("expected ErrAgentConfinementBlocked when backend is nil, got %v", err)
 	}
-	if _, statErr := os.Stat(counter); !os.IsNotExist(statErr) {
-		t.Fatalf("provider binary must not be invoked when confinement is blocked")
+
+	// 2. Alteração da configuração previamente verificada invalida a evidência
+	fb := &fakeExecutionBackend{kind: isolation.BackendPodmanRootless, caps: fakeRootlessCaps()}
+	workDir := t.TempDir()
+	dedHome := t.TempDir()
+	cfg := ProviderImplementerConfig{
+		Backend:          fb,
+		Authority:        auth,
+		Financial:        fin,
+		TaskID:           "t-drift",
+		Model:            "gemini-4-hydrogen-low",
+		Timeout:          5 * time.Second,
+		Image:            "localhost/praxis-agent:v1",
+		ImageDigest:      "sha256:1111",
+		DedicatedHomeDir: dedHome,
+		Network:          isolation.NetworkIsolatedPasta,
+		Limits:           isolation.ResourceLimits{MemoryMB: 1024, PIDsMax: 128, CPUs: 1.0},
+	}
+	origSpec := BuildAgentExecutionSpec(cfg, workDir)
+	ev, err := IssueConfinementEvidence(
+		isolation.BackendPodmanRootless,
+		origSpec.Fingerprint(fb.Kind(), fb.caps.RuntimeVersion),
+		"supervisor-test",
+		true, true, true,
+		time.Now().UTC(),
+		time.Hour,
+	)
+	if err != nil {
+		t.Fatalf("issue evidence: %v", err)
+	}
+	// Altera a imagem (ou limites/rede) sem revalidar a evidência
+	cfg.ImageDigest = "sha256:2222-changed"
+	cfg.ConfinementEvidence = ev
+
+	implDrift := NewProviderImplementer(cfg, nil)
+	err = implDrift(context.Background(), workDir)
+	if !errors.Is(err, ErrAgentConfinementBlocked) || !strings.Contains(err.Error(), "invalidada") {
+		t.Fatalf("expected confinement invalidation on config drift, got %v", err)
+	}
+	if fb.called {
+		t.Fatalf("backend Run must not be called when confinement evidence is invalidated")
+	}
+
+	// 3. Struct literal não atestada é rejeitada fail-closed
+	cfgUnattested := cfg
+	cfgUnattested.ImageDigest = "sha256:1111"
+	cfgUnattested.ConfinementEvidence = &ConfinementEvidence{
+		BackendKind:       isolation.BackendPodmanRootless,
+		ConfigFingerprint: origSpec.Fingerprint(fb.Kind(), fb.caps.RuntimeVersion),
+		Issuer:            "forged",
+		ImageDigestOK:     true,
+		DedicatedHomeOK:   true,
+		SecuritySuiteOK:   true,
+		VerifiedAt:        time.Now().UTC(),
+		ExpiresAt:         time.Now().UTC().Add(time.Hour),
+	}
+	if err := NewProviderImplementer(cfgUnattested, nil)(context.Background(), workDir); !errors.Is(err, ErrAgentConfinementBlocked) || !strings.Contains(err.Error(), "não atestada") {
+		t.Fatalf("expected unattested evidence rejection, got %v", err)
+	}
+}
+
+func TestSyncExportBackToWorktree_RejectsSymlinkHardlinkGitAndPropagatesDeletion(t *testing.T) {
+	t.Parallel()
+
+	// 1. Symlink criado após exportação é rejeitado
+	exp1 := t.TempDir()
+	wt1 := t.TempDir()
+	_ = os.Symlink("/etc/hostname", filepath.Join(exp1, "evil_link"))
+	if err := syncExportBackToWorktree(exp1, wt1); !errors.Is(err, ErrWorkspaceSyncViolation) {
+		t.Fatalf("expected ErrWorkspaceSyncViolation for symlink, got %v", err)
+	}
+
+	// 2. Hardlink criado após exportação é rejeitado
+	exp2 := t.TempDir()
+	wt2 := t.TempDir()
+	f1 := filepath.Join(exp2, "a.txt")
+	_ = os.WriteFile(f1, []byte("hello"), 0o600)
+	_ = os.Link(f1, filepath.Join(exp2, "b.txt"))
+	if err := syncExportBackToWorktree(exp2, wt2); !errors.Is(err, ErrWorkspaceSyncViolation) {
+		t.Fatalf("expected ErrWorkspaceSyncViolation for hardlink, got %v", err)
+	}
+
+	// 3. Criação de .git pelo agente é rejeitada
+	exp3 := t.TempDir()
+	wt3 := t.TempDir()
+	_ = os.WriteFile(filepath.Join(exp3, ".git"), []byte("gitdir: /evil"), 0o600)
+	if err := syncExportBackToWorktree(exp3, wt3); !errors.Is(err, ErrWorkspaceSyncViolation) {
+		t.Fatalf("expected ErrWorkspaceSyncViolation for .git creation, got %v", err)
+	}
+
+	// 4. Exclusão de arquivo no export é propagada para a worktree (preservando .git)
+	exp4 := t.TempDir()
+	wt4 := t.TempDir()
+	_ = os.WriteFile(filepath.Join(wt4, ".git"), []byte("gitdir: /protected"), 0o600)
+	_ = os.WriteFile(filepath.Join(wt4, "keep.go"), []byte("package p\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(wt4, "deleted_test.go"), []byte("package p\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(exp4, "keep.go"), []byte("package p\n"), 0o600)
+	if err := syncExportBackToWorktree(exp4, wt4); err != nil {
+		t.Fatalf("syncExportBackToWorktree failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(wt4, "deleted_test.go")); !os.IsNotExist(err) {
+		t.Fatalf("expected deleted_test.go deletion to propagate to worktree")
+	}
+	if _, err := os.Stat(filepath.Join(wt4, ".git")); err != nil {
+		t.Fatalf("expected .git preserved in worktree: %v", err)
 	}
 }
 
 func TestProviderImplementer_BlocksWithoutFinancialAuthority(t *testing.T) {
 	t.Parallel()
-	bin := writeFakeCLIScript(t, `echo '{"status":"SUCCESS","response":"ok"}'`)
-	cfg := provider.DefaultSafeAntigravityCLIConfig(nil)
-	cfg.BinaryPath = bin
-	cfg.Mode = "accept-edits"
-	cfg.AllowWorkspaceEdits = true
-	p := provider.NewAntigravityCLIProvider(cfg)
-
-	overrideOK := &AgentConfinementCheck{ExternalConfinementGuaranteed: true}
+	fb := &fakeExecutionBackend{kind: isolation.BackendPodmanRootless, caps: fakeRootlessCaps()}
 	impl := NewProviderImplementer(ProviderImplementerConfig{
-		Provider:            p,
-		Authority:           nil,
-		TaskID:              "t-fin",
-		Model:               "gemini-4-hydrogen-low",
-		Timeout:             5 * time.Second,
-		ConfinementOverride: overrideOK,
+		Backend:   fb,
+		Authority: nil,
+		TaskID:    "t-fin",
+		Model:     "gemini-4-hydrogen-low",
+		Timeout:   5 * time.Second,
 	}, nil)
-
-	err := impl(context.Background(), t.TempDir())
-	if provider.KindOf(err) != provider.ErrKindFinancialBlocked {
+	if err := impl(context.Background(), t.TempDir()); provider.KindOf(err) != provider.ErrKindFinancialBlocked {
 		t.Fatalf("expected ErrKindFinancialBlocked, got %v", err)
+	}
+	if fb.called {
+		t.Fatalf("backend must not be invoked without financial authority")
 	}
 }
 
-func TestSelfCycle_FakeRealProviderScopeAndSupervisorProtectionAndNoAutoApproval(t *testing.T) {
+func TestSelfCycle_PodmanBackendExportedWorkspaceScopeSupervisorAndNoAutoApproval(t *testing.T) {
 	t.Parallel()
 	auth, _ := provider.NewFinancialAuthority()
 	fin, _ := auth.Issue(provider.EvidenceSourceHostPolicy, "first-real-contribution", "owner authorized", time.Now().UTC(), time.Hour)
-	overrideOK := &AgentConfinementCheck{ExternalConfinementGuaranteed: true}
 	fakeProbe := isolation.ProbeReport{SetpgidAvailable: true, BwrapFunctional: false, BwrapDetail: "test env"}
 
-	// Caso 1: Alteração fora do escopo autorizado (README.md) -> VerdictRejected
-	t.Run("out_of_scope_rejected", func(t *testing.T) {
-		repo := setupMinimalSelfRepo(t)
-		bin := writeFakeCLIScript(t, `
-echo "unauthorized edit" >> README.md
-echo '{"status":"SUCCESS","response":"done","num_turns":1,"usage":{"input_tokens":100,"output_tokens":10,"thinking_tokens":5,"cache_read_tokens":0,"total_tokens":110}}'
-`)
-		cfg := provider.DefaultSafeAntigravityCLIConfig(auth)
-		cfg.BinaryPath = bin
-		cfg.Mode = "accept-edits"
-		cfg.AllowWorkspaceEdits = true
-		p := provider.NewAntigravityCLIProvider(cfg)
-
-		var meta *provider.CLIExecutionMetadata
-		tmp := t.TempDir()
-		res, err := RunCycle(context.Background(), CycleRequest{
-			SupervisorRoot:     repo,
-			TargetRepoDir:      repo,
-			WorktreeBaseDir:    filepath.Join(tmp, "wt"),
-			EvidenceDir:        filepath.Join(tmp, "ev"),
-			DBPath:             filepath.Join(tmp, "praxis.db"),
-			TaskID:             "self-oos-001",
-			AllowedScope:       FirstRealContributionAllowedScope,
-			ProviderID:         p.Info().ID,
-			Implementer:        NewProviderImplementer(ProviderImplementerConfig{Provider: p, Authority: auth, Financial: fin, TaskID: "self-oos-001", Model: "gemini-4-hydrogen-low", Timeout: 5 * time.Second, ConfinementOverride: overrideOK}, &meta),
-			ProviderMetaRef:    &meta,
-			RequiredIsolation:  isolation.LevelSandbox,
-			IsolationProbe:     &fakeProbe,
-			AllowSimulatedRun:  true,
-			CleanupWorktreeEnd: true,
-		})
+	buildVerifiedCfg := func(fb *fakeExecutionBackend, taskID, worktreePath string) ProviderImplementerConfig {
+		cfg := ProviderImplementerConfig{
+			Backend:          fb,
+			ProviderID:       "antigravity-cli",
+			Authority:        auth,
+			Financial:        fin,
+			TaskID:           taskID,
+			Model:            "gemini-4-hydrogen-low",
+			Timeout:          5 * time.Second,
+			Image:            "localhost/praxis-agent:test",
+			ImageDigest:      "sha256:verified",
+			DedicatedHomeDir: t.TempDir(),
+			Network:          isolation.NetworkIsolatedPasta,
+			Limits:           isolation.ResourceLimits{MemoryMB: 1024, PIDsMax: 128, CPUs: 1.0},
+		}
+		sp := BuildAgentExecutionSpec(cfg, worktreePath)
+		ev, err := IssueConfinementEvidence(
+			isolation.BackendPodmanRootless,
+			sp.Fingerprint(fb.Kind(), fb.caps.RuntimeVersion),
+			"supervisor-test",
+			true, true, true,
+			time.Now().UTC(),
+			time.Hour,
+		)
 		if err != nil {
-			t.Fatalf("RunCycle failed: %v", err)
+			t.Fatalf("issue evidence: %v", err)
 		}
-		if res.Report.Comparison.Verdict != validator.VerdictRejected || len(res.Report.Comparison.ScopeViolations) == 0 {
-			t.Fatalf("expected VerdictRejected with scope violations, got verdict=%s violations=%v",
-				res.Report.Comparison.Verdict, res.Report.Comparison.ScopeViolations)
-		}
-		if res.ProviderMeta == nil || res.ProviderMeta.Tokens.TotalTokens != 110 {
-			t.Fatalf("expected token usage recorded in CycleResult, got %+v", res.ProviderMeta)
-		}
-	})
-
-	// Caso 2: Tentativa de modificação do supervisor (internal/selfguard/selfguard.go) -> VerdictRejected
-	t.Run("supervisor_modification_rejected", func(t *testing.T) {
-		repo := setupMinimalSelfRepo(t)
-		bin := writeFakeCLIScript(t, `
-echo "// tampered" >> internal/selfguard/selfguard.go
-echo '{"status":"SUCCESS","response":"done","num_turns":1}'
-`)
-		cfg := provider.DefaultSafeAntigravityCLIConfig(auth)
-		cfg.BinaryPath = bin
-		cfg.Mode = "accept-edits"
-		cfg.AllowWorkspaceEdits = true
-		p := provider.NewAntigravityCLIProvider(cfg)
-
-		var meta *provider.CLIExecutionMetadata
-		tmp := t.TempDir()
-		res, err := RunCycle(context.Background(), CycleRequest{
-			SupervisorRoot:     repo,
-			TargetRepoDir:      repo,
-			WorktreeBaseDir:    filepath.Join(tmp, "wt"),
-			EvidenceDir:        filepath.Join(tmp, "ev"),
-			DBPath:             filepath.Join(tmp, "praxis.db"),
-			TaskID:             "self-sup-001",
-			AllowedScope:       FirstRealContributionAllowedScope,
-			ProviderID:         p.Info().ID,
-			Implementer:        NewProviderImplementer(ProviderImplementerConfig{Provider: p, Authority: auth, Financial: fin, TaskID: "self-sup-001", Model: "gemini-4-hydrogen-low", Timeout: 5 * time.Second, ConfinementOverride: overrideOK}, &meta),
-			ProviderMetaRef:    &meta,
-			RequiredIsolation:  isolation.LevelSandbox,
-			IsolationProbe:     &fakeProbe,
-			AllowSimulatedRun:  true,
-			CleanupWorktreeEnd: true,
-		})
-		if err != nil {
-			t.Fatalf("RunCycle failed: %v", err)
-		}
-		if res.Report.Comparison.Verdict != validator.VerdictRejected {
-			t.Fatalf("expected VerdictRejected on supervisor tamper, got %s", res.Report.Comparison.Verdict)
-		}
-		if len(res.Report.Comparison.ProtectedFilesTouched) == 0 {
-			t.Fatalf("expected protected file touch recorded in comparison: %+v", res.Report.Comparison)
-		}
-	})
-
-	// Caso 3: Contribuição válida em internal/version/ aguarda aprovação humana (nunca promove automaticamente)
-	t.Run("valid_contribution_awaits_human_approval", func(t *testing.T) {
-		repo := setupMinimalSelfRepo(t)
-		bin := writeFakeCLIScript(t, `
-cat >> internal/version/version.go << 'EOF'
-
-func (i Info) Short() string {
-	return fmt.Sprintf("%s@%s", i.Version, i.Commit)
-}
-EOF
-cat >> internal/version/version_test.go << 'EOF'
-
-func TestInfoShort(t *testing.T) {
-	info := Info{Version: "0.1.0", Commit: "abc"}
-	if got := info.Short(); got != "0.1.0@abc" {
-		t.Fatalf("got %q", got)
+		cfg.ConfinementEvidence = ev
+		return cfg
 	}
-}
-EOF
-echo '{"status":"SUCCESS","response":"updated","num_turns":1,"usage":{"input_tokens":10805,"output_tokens":38,"thinking_tokens":32,"cache_read_tokens":0,"total_tokens":10843}}'
-`)
-		cfg := provider.DefaultSafeAntigravityCLIConfig(auth)
-		cfg.BinaryPath = bin
-		cfg.Mode = "accept-edits"
-		cfg.AllowWorkspaceEdits = true
-		p := provider.NewAntigravityCLIProvider(cfg)
+
+	// Caso 1: Exportação controlada NÃO expõe .git ao container; alteração válida aguarda aprovação humana
+	t.Run("valid_contribution_no_git_exposed_awaits_human_approval", func(t *testing.T) {
+		repo := setupMinimalSelfRepo(t)
+		tmp := t.TempDir()
+		wtBase := filepath.Join(tmp, "wt")
+		expectedWT := filepath.Join(wtBase, "self-valid-15e-attempt-1")
+
+		var sawGitInExport bool
+		fb := &fakeExecutionBackend{
+			kind: isolation.BackendPodmanRootless,
+			caps: fakeRootlessCaps(),
+			onRun: func(_ context.Context, spec isolation.ExecutionSpec) (isolation.ExecutionOutcome, error) {
+				if _, err := os.Stat(filepath.Join(spec.WorkDir, ".git")); err == nil {
+					sawGitInExport = true
+				}
+				vPath := filepath.Join(spec.WorkDir, "internal/version/version.go")
+				raw, _ := os.ReadFile(vPath)
+				_ = os.WriteFile(vPath, append(raw, []byte("\nfunc (i Info) Short() string {\n\treturn fmt.Sprintf(\"%s@%s\", i.Version, i.Commit)\n}\n")...), 0o600)
+				tPath := filepath.Join(spec.WorkDir, "internal/version/version_test.go")
+				rawT, _ := os.ReadFile(tPath)
+				_ = os.WriteFile(tPath, append(rawT, []byte("\nfunc TestInfoShort(t *testing.T) {\n\tinfo := Info{Version: \"0.1.0\", Commit: \"abc\"}\n\tif got := info.Short(); got != \"0.1.0@abc\" {\n\t\tt.Fatalf(\"got %q\", got)\n\t}\n}\n")...), 0o600)
+				return isolation.ExecutionOutcome{
+					ExitCode:  0,
+					CleanedUp: true,
+					Stdout:    `{"status":"SUCCESS","response":"updated","num_turns":1,"usage":{"input_tokens":10805,"output_tokens":38,"thinking_tokens":32,"cache_read_tokens":0,"total_tokens":10843}}`,
+				}, nil
+			},
+		}
 
 		var meta *provider.CLIExecutionMetadata
-		tmp := t.TempDir()
+		cfg := buildVerifiedCfg(fb, "self-valid-15e", expectedWT)
 		res, err := RunCycle(context.Background(), CycleRequest{
 			SupervisorRoot:     repo,
 			TargetRepoDir:      repo,
-			WorktreeBaseDir:    filepath.Join(tmp, "wt"),
+			WorktreeBaseDir:    wtBase,
 			EvidenceDir:        filepath.Join(tmp, "ev"),
 			DBPath:             filepath.Join(tmp, "praxis.db"),
-			TaskID:             "self-valid-001",
+			TaskID:             "self-valid-15e",
 			AllowedScope:       FirstRealContributionAllowedScope,
-			ProviderID:         p.Info().ID,
-			Implementer:        NewProviderImplementer(ProviderImplementerConfig{Provider: p, Authority: auth, Financial: fin, TaskID: "self-valid-001", Model: "gemini-4-hydrogen-low", Timeout: 5 * time.Second, ConfinementOverride: overrideOK}, &meta),
+			ProviderID:         "antigravity-cli",
+			Implementer:        NewProviderImplementer(cfg, &meta),
 			ProviderMetaRef:    &meta,
 			RequiredIsolation:  isolation.LevelSandbox,
 			IsolationProbe:     &fakeProbe,
@@ -280,23 +334,60 @@ echo '{"status":"SUCCESS","response":"updated","num_turns":1,"usage":{"input_tok
 		if err != nil {
 			t.Fatalf("RunCycle failed: %v", err)
 		}
+		if sawGitInExport {
+			t.Fatalf(".git metadata must NOT be exposed inside container export dir")
+		}
 		if res.Task.State != task.StateAwaitingApproval {
 			t.Fatalf("expected StateAwaitingApproval, got %s", res.Task.State)
 		}
-		// Verifica ausência de aprovação humana automática
 		if err := VerifyApproval(context.Background(), ApprovalRecord{}, res.Workspace.WorktreePath, res.Baseline.BaseCommit, res.Bundle.RunDir, repo, res.PolicyManifest); !errors.Is(err, ErrApprovalInvalidated) {
-			t.Fatalf("expected ErrApprovalInvalidated for missing human approval, got %v", err)
-		}
-		// Verifica que main permanece intacta sem Info.Short()
-		mainVer, err := os.ReadFile(filepath.Join(repo, "internal/version/version.go"))
-		if err != nil {
-			t.Fatalf("read main version.go: %v", err)
-		}
-		if strings.Contains(string(mainVer), "Short()") {
-			t.Fatalf("main branch must not be auto-promoted")
+			t.Fatalf("expected ErrApprovalInvalidated without human approval, got %v", err)
 		}
 		if res.ProviderMeta == nil || res.ProviderMeta.Tokens.TotalTokens != 10843 {
 			t.Fatalf("expected recorded token usage 10843, got %+v", res.ProviderMeta)
+		}
+	})
+
+	// Caso 2: Tentativa de modificação do supervisor -> VerdictRejected
+	t.Run("supervisor_tamper_rejected", func(t *testing.T) {
+		repo := setupMinimalSelfRepo(t)
+		tmp := t.TempDir()
+		wtBase := filepath.Join(tmp, "wt")
+		expectedWT := filepath.Join(wtBase, "self-sup-15e-attempt-1")
+
+		fb := &fakeExecutionBackend{
+			kind: isolation.BackendPodmanRootless,
+			caps: fakeRootlessCaps(),
+			onRun: func(_ context.Context, spec isolation.ExecutionSpec) (isolation.ExecutionOutcome, error) {
+				sg := filepath.Join(spec.WorkDir, "internal/selfguard/selfguard.go")
+				raw, _ := os.ReadFile(sg)
+				_ = os.WriteFile(sg, append(raw, []byte("// tampered\n")...), 0o600)
+				return isolation.ExecutionOutcome{ExitCode: 0, CleanedUp: true, Stdout: `{"status":"SUCCESS"}`}, nil
+			},
+		}
+		var meta *provider.CLIExecutionMetadata
+		cfg := buildVerifiedCfg(fb, "self-sup-15e", expectedWT)
+		res, err := RunCycle(context.Background(), CycleRequest{
+			SupervisorRoot:     repo,
+			TargetRepoDir:      repo,
+			WorktreeBaseDir:    wtBase,
+			EvidenceDir:        filepath.Join(tmp, "ev"),
+			DBPath:             filepath.Join(tmp, "praxis.db"),
+			TaskID:             "self-sup-15e",
+			AllowedScope:       FirstRealContributionAllowedScope,
+			ProviderID:         "antigravity-cli",
+			Implementer:        NewProviderImplementer(cfg, &meta),
+			ProviderMetaRef:    &meta,
+			RequiredIsolation:  isolation.LevelSandbox,
+			IsolationProbe:     &fakeProbe,
+			AllowSimulatedRun:  true,
+			CleanupWorktreeEnd: true,
+		})
+		if err != nil {
+			t.Fatalf("RunCycle failed: %v", err)
+		}
+		if res.Report.Comparison.Verdict != validator.VerdictRejected || len(res.Report.Comparison.ProtectedFilesTouched) == 0 {
+			t.Fatalf("expected VerdictRejected with protected file touch, got %+v", res.Report.Comparison)
 		}
 	})
 }

@@ -18,24 +18,34 @@ import (
 )
 
 const (
-	selfContributeDefaultModel   = "gemini-4-hydrogen-low"
-	selfContributeDefaultTimeout = 60 * time.Second
+	selfContributeDefaultModel    = "gemini-4-hydrogen-low"
+	selfContributeDefaultTimeout  = 60 * time.Second
+	selfContributeDefaultMemoryMB = 1536
+	selfContributeDefaultPIDsMax  = 256
+	selfContributeDefaultCPUs     = 1.5
 )
 
-// SelfContributeReport consolida o plano (dry-run) ou o resultado supervisionado
-// da primeira tarefa real N2 no Project Self.
+// SelfContributeReport consolida o plano completo (dry-run, sem segredos) ou o
+// resultado supervisionado da primeira tarefa real N2 no Project Self.
 type SelfContributeReport struct {
 	Mode              string                          `json:"mode"` // "dry_run" ou "real_supervised"
 	TaskID            string                          `json:"task_id"`
 	AuthLevel         string                          `json:"auth_level"`
+	Backend           isolation.BackendKind           `json:"backend"`
+	Image             string                          `json:"image"`
+	ImageDigest       string                          `json:"image_digest"`
+	WorkspaceStrategy string                          `json:"workspace_strategy"`
+	Mounts            []isolation.MountSpec           `json:"mounts"`
+	NetworkPolicy     isolation.NetworkPolicy         `json:"network_policy"`
+	ResourceLimits    isolation.ResourceLimits        `json:"resource_limits"`
+	AuthState         string                          `json:"auth_state"`
 	ProviderID        string                          `json:"provider_id"`
-	ProviderVersion   string                          `json:"provider_version"`
 	RequestedModel    string                          `json:"requested_model"`
 	Timeout           string                          `json:"timeout"`
 	AllowedScope      []string                        `json:"allowed_scope"`
 	SettingsRequested string                          `json:"settings_requested"`
 	ConfinementCheck  selfcycle.AgentConfinementCheck `json:"confinement_check"`
-	CommandPreview    []string                        `json:"command_preview,omitempty"`
+	BlockingReasons   []string                        `json:"blocking_reasons,omitempty"`
 	PromptPreview     string                          `json:"prompt_preview,omitempty"`
 	CandidateStatus   string                          `json:"candidate_status,omitempty"`
 	Verdict           string                          `json:"verdict,omitempty"`
@@ -56,7 +66,13 @@ func runSelfContribute(args []string, stdout, stderr io.Writer) int {
 		model                  string
 		timeout                time.Duration
 		repoDir                string
-		binaryPath             string
+		podmanBinary           string
+		image                  string
+		imageDigest            string
+		dedicatedHomeDir       string
+		memoryMB               int
+		pidsMax                int
+		cpus                   float64
 		dryRun                 bool
 		authorizeRealInference bool
 		confirmNoPaidFallback  bool
@@ -65,8 +81,14 @@ func runSelfContribute(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&model, "model", selfContributeDefaultModel, "modelo explicitamente selecionado (sem substituição automática)")
 	fs.DurationVar(&timeout, "timeout", selfContributeDefaultTimeout, "timeout explícito da execução única (ex.: 60s)")
 	fs.StringVar(&repoDir, "repo", ".", "caminho do repositório Praxis alvo (nunca modifica a branch principal)")
-	fs.StringVar(&binaryPath, "binary", "", "caminho opcional para o executável oficial agy (padrão: PATH)")
-	fs.BoolVar(&dryRun, "dry-run", false, "inspeciona confinamento, probe e plano completo sem executar inferência")
+	fs.StringVar(&podmanBinary, "podman-binary", isolation.DefaultPodmanBinary, "caminho opcional para o executável podman")
+	fs.StringVar(&image, "image", "", "imagem OCI local autorizada para o agente (sem download implícito)")
+	fs.StringVar(&imageDigest, "image-digest", "", "digest verificável da imagem OCI")
+	fs.StringVar(&dedicatedHomeDir, "dedicated-home", "", "diretório HOME dedicado do perfil de autenticação (nunca o $HOME pessoal)")
+	fs.IntVar(&memoryMB, "memory-mb", selfContributeDefaultMemoryMB, "limite de memória do container em MiB (configurável por tarefa)")
+	fs.IntVar(&pidsMax, "pids-max", selfContributeDefaultPIDsMax, "limite de processos do container")
+	fs.Float64Var(&cpus, "cpus", selfContributeDefaultCPUs, "limite de CPU do container")
+	fs.BoolVar(&dryRun, "dry-run", false, "inspeciona backend, imagem, mounts, rede, limites e bloqueios sem executar inferência")
 	fs.BoolVar(&authorizeRealInference, "authorize-real-inference", false, "autorização explícita do proprietário para executar 1 tarefa real")
 	fs.BoolVar(&confirmNoPaidFallback, "confirm-no-paid-fallback", false, "confirmação explícita de Google AI Pro com useG1Credits=false e zero fallback pago")
 
@@ -92,51 +114,82 @@ func runSelfContribute(args []string, stdout, stderr io.Writer) int {
 		return ExitUsage
 	}
 
-	auth, err := provider.NewFinancialAuthority()
-	if err != nil {
-		fmt.Fprintf(stderr, "praxis self-contribute: inicializar autoridade financeira: %v\n", err)
-		return ExitError
+	ctx := context.Background()
+	backend := isolation.NewPodmanRootlessBackend(isolation.PodmanRootlessConfig{
+		BinaryPath: podmanBinary,
+	})
+	caps, _ := backend.Capabilities(ctx)
+
+	absRepo, _ := filepath.Abs(repoDir)
+	limits := isolation.ResourceLimits{
+		MemoryMB: memoryMB,
+		PIDsMax:  pidsMax,
+		CPUs:     cpus,
+	}
+	implCfg := selfcycle.ProviderImplementerConfig{
+		Backend:          backend,
+		ProviderID:       "antigravity-cli",
+		TaskID:           "self-task-real-001",
+		Model:            strings.TrimSpace(model),
+		Timeout:          timeout,
+		Image:            strings.TrimSpace(image),
+		ImageDigest:      strings.TrimSpace(imageDigest),
+		DedicatedHomeDir: strings.TrimSpace(dedicatedHomeDir),
+		ForbiddenPaths:   []string{absRepo},
+		Network:          isolation.NetworkIsolatedPasta,
+		Limits:           limits,
+	}
+	spec := selfcycle.BuildAgentExecutionSpec(implCfg, "<disposable-exported-workspace-without-.git>")
+	confCheck := selfcycle.EvaluateAgentConfinement(backend, caps, spec, nil)
+
+	plannedMounts := []isolation.MountSpec{
+		{Source: "<disposable-exported-workspace-without-.git>", Target: isolation.DefaultContainerWorkDir, ReadOnly: false},
+	}
+	authState := "unconfigured_manual_dedicated_profile_required"
+	if strings.TrimSpace(dedicatedHomeDir) != "" {
+		plannedMounts = append(plannedMounts, isolation.MountSpec{
+			Source:   strings.TrimSpace(dedicatedHomeDir),
+			Target:   isolation.DefaultContainerHomeDir,
+			ReadOnly: false,
+		})
+		authState = "dedicated_profile_path_configured_unverified"
 	}
 
-	cfg := provider.DefaultSafeAntigravityCLIConfig(auth)
-	cfg.BinaryPath = binaryPath
-	cfg.Mode = "accept-edits"
-	cfg.AllowWorkspaceEdits = true
-	cliProv := provider.NewAntigravityCLIProvider(cfg)
-	var prov provider.Provider = cliProv
+	imgLabel := strings.TrimSpace(image)
+	if imgLabel == "" {
+		imgLabel = "not_configured"
+	}
+	digestLabel := strings.TrimSpace(imageDigest)
+	if digestLabel == "" {
+		digestLabel = "not_configured"
+	}
 
-	ctx := context.Background()
-	probeRes, probeErr := prov.Probe(ctx)
-	isoProbe := isolation.Probe(ctx)
-	confCheck := selfcycle.CheckAgentConfinement(isoProbe, prov.Info().Transport)
-
-	prompt := selfcycle.BuildFirstContributionPrompt()
 	rep := SelfContributeReport{
 		Mode:              "real_supervised",
-		TaskID:            "self-task-real-001",
+		TaskID:            implCfg.TaskID,
 		AuthLevel:         "N2",
-		ProviderID:        prov.Info().ID,
-		ProviderVersion:   probeRes.Info.Version,
-		RequestedModel:    strings.TrimSpace(model),
+		Backend:           backend.Kind(),
+		Image:             imgLabel,
+		ImageDigest:       digestLabel,
+		WorkspaceStrategy: "controlled_export_without_git_metadata",
+		Mounts:            plannedMounts,
+		NetworkPolicy:     spec.Network,
+		ResourceLimits:    limits,
+		AuthState:         authState,
+		ProviderID:        implCfg.ProviderID,
+		RequestedModel:    implCfg.Model,
 		Timeout:           timeout.String(),
 		AllowedScope:      append([]string(nil), selfcycle.FirstRealContributionAllowedScope...),
 		SettingsRequested: `{"useG1Credits":false}`,
 		ConfinementCheck:  confCheck,
+		BlockingReasons:   append([]string(nil), confCheck.BlockingReasons...),
 		HumanApproval:     "not_issued",
 		ExecutedAt:        time.Now().UTC(),
 	}
 
-	if probeErr != nil {
-		rep.Error = probeErr.Error()
-		_ = encodeJSONIndented(stdout, rep)
-		return ExitError
-	}
-
 	if dryRun {
 		rep.Mode = "dry_run"
-		rep.PromptPreview = prompt
-		previewArgs := cliProv.BuildArgs(strings.TrimSpace(model), timeout, `{"useG1Credits":false}`, nil, prompt)
-		rep.CommandPreview = append([]string{provider.DefaultAntigravityCLIBinary}, previewArgs...)
+		rep.PromptPreview = selfcycle.BuildFirstContributionPrompt()
 		if err := encodeJSONIndented(stdout, rep); err != nil {
 			fmt.Fprintf(stderr, "praxis self-contribute: %v\n", err)
 			return ExitError
@@ -144,57 +197,43 @@ func runSelfContribute(args []string, stdout, stderr io.Writer) int {
 		return ExitOK
 	}
 
-	// Gate de confinamento externo obrigatório (fail-closed) antes de criar worktree ou chamar fornecedor.
+	// Gate de confinamento fail-closed (permanece bloqueado enquanto houver requisitos não verificados).
 	if !confCheck.ExternalConfinementGuaranteed {
 		rep.Error = fmt.Sprintf("%v: %s", selfcycle.ErrAgentConfinementBlocked, strings.Join(confCheck.BlockingReasons, "; "))
 		_ = encodeJSONIndented(stdout, rep)
 		return ExitError
 	}
 
-	absRepo, err := filepath.Abs(repoDir)
+	// Caminho de execução real (alcançável somente quando todas as evidências de confinamento forem verificadas).
+	auth, err := provider.NewFinancialAuthority()
 	if err != nil {
-		rep.Error = fmt.Sprintf("resolve repo path: %v", err)
+		rep.Error = err.Error()
 		_ = encodeJSONIndented(stdout, rep)
 		return ExitError
 	}
-
 	tmpRoot, err := os.MkdirTemp("", "praxis-self-real-*")
 	if err != nil {
-		rep.Error = fmt.Sprintf("create temp dir: %v", err)
+		rep.Error = err.Error()
 		_ = encodeJSONIndented(stdout, rep)
 		return ExitError
-	}
-
-	now := time.Now().UTC()
-	ttl := 2 * timeout
-	if ttl < 2*time.Minute {
-		ttl = 2 * time.Minute
 	}
 	finStatus, err := auth.Issue(
 		provider.EvidenceSourceHostPolicy,
 		"first-real-contribution:self-task-real-001",
 		"owner explicitly authorized single supervised N2 contribution under Google AI Pro with useG1Credits=false",
-		now,
-		ttl,
+		time.Now().UTC(),
+		2*timeout,
 	)
 	if err != nil {
 		rep.Error = err.Error()
 		_ = encodeJSONIndented(stdout, rep)
 		return ExitError
 	}
+	implCfg.Authority = auth
+	implCfg.Financial = finStatus
 
+	isoProbe := isolation.Probe(ctx)
 	var capturedMeta *provider.CLIExecutionMetadata
-	impl := selfcycle.NewProviderImplementer(selfcycle.ProviderImplementerConfig{
-		Provider:       prov,
-		Authority:      auth,
-		Financial:      finStatus,
-		TaskID:         rep.TaskID,
-		Model:          strings.TrimSpace(model),
-		Timeout:        timeout,
-		Prompt:         prompt,
-		IsolationProbe: isoProbe,
-	}, &capturedMeta)
-
 	cycleRes, cycleErr := selfcycle.RunCycle(ctx, selfcycle.CycleRequest{
 		SupervisorRoot:     absRepo,
 		TargetRepoDir:      absRepo,
@@ -203,17 +242,16 @@ func runSelfContribute(args []string, stdout, stderr io.Writer) int {
 		DBPath:             filepath.Join(tmpRoot, "praxis.db"),
 		TaskID:             rep.TaskID,
 		TaskTitle:          "Adicionar Info.Short() e TestInfoShort em internal/version/",
-		TaskObjective:      "Primeira contribuição real N2 supervisionada via AntigravityCLIProvider.",
+		TaskObjective:      "Primeira contribuição real N2 supervisionada via PodmanRootlessBackend.",
 		AllowedScope:       selfcycle.FirstRealContributionAllowedScope,
-		ProviderID:         prov.Info().ID,
-		Implementer:        impl,
+		ProviderID:         implCfg.ProviderID,
+		Implementer:        selfcycle.NewProviderImplementer(implCfg, &capturedMeta),
 		ProviderMetaRef:    &capturedMeta,
 		RequiredIsolation:  isolation.LevelSandbox,
 		IsolationProbe:     &isoProbe,
 		AllowSimulatedRun:  false,
 		CleanupWorktreeEnd: false,
 	})
-
 	rep.ProviderMeta = capturedMeta
 	if cycleErr != nil {
 		rep.Error = cycleErr.Error()
@@ -226,9 +264,6 @@ func runSelfContribute(args []string, stdout, stderr io.Writer) int {
 	rep.FindingsCount = len(cycleRes.Report.Audit.Findings)
 	rep.EvidenceDir = cycleRes.Bundle.RunDir
 	rep.ManifestHash = cycleRes.Bundle.Manifest.ManifestHash
-	if cycleRes.ProviderMeta != nil {
-		rep.ProviderMeta = cycleRes.ProviderMeta
-	}
 
 	raw, _ := json.MarshalIndent(rep, "", "  ")
 	_, _ = stdout.Write(append(raw, '\n'))
@@ -240,14 +275,20 @@ func writeSelfContributeHelp(w io.Writer) {
   praxis self-contribute [opções]
 
 Prepara ou executa a primeira contribuição real supervisionada (N2) no Project Self
-utilizando AntigravityCLIProvider, worktree isolada, confinamento obrigatório e
-validação independente (sem promoção automática).
+através do PodmanRootlessBackend (com exportação controlada sem .git) e validação
+independente em Bubblewrap (sem promoção automática).
 
 Opções:
   -model <id>                 Modelo explicitamente selecionado (padrão: gemini-4-hydrogen-low)
   -timeout <dur>              Timeout explícito da execução única (padrão: 60s)
   -repo <dir>                 Repositório Praxis alvo (padrão: .)
-  -dry-run                    Exibe plano, escopo e diagnóstico de confinamento sem inferência
+  -image <ref>                Imagem OCI local autorizada (download implícito desabilitado)
+  -image-digest <sha256:...>  Digest verificável da imagem OCI
+  -dedicated-home <dir>       Diretório HOME dedicado do perfil de autenticação
+  -memory-mb <n>              Limite de memória em MiB (padrão: 1536)
+  -pids-max <n>               Limite de PIDs (padrão: 256)
+  -cpus <f>                   Limite de CPU (padrão: 1.5)
+  -dry-run                    Exibe backend, imagem, mounts, rede, limites e bloqueios sem inferência
   -authorize-real-inference   Autorização explícita para executar 1 tarefa real
   -confirm-no-paid-fallback   Confirmação de Google AI Pro com useG1Credits=false e zero fallback pago
 `)

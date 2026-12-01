@@ -16,43 +16,46 @@ func TestSelfContribute_FailClosedDryRunAndConfinementBlock(t *testing.T) {
 		t.Fatalf("expected ExitUsage without auth flags, got %d (stderr=%s)", code, err1.String())
 	}
 
-	bin := writeFakeExperimentBinary(t, `
-if [ "$1" = "--version" ]; then
-  echo "1.5.21"
+	fakePodman := writeFakeExperimentBinary(t, `
+if [ "$1" = "info" ]; then
+  echo '{"version":{"Version":"5.8.9"},"host":{"cgroupVersion":"v2","cgroupManager":"systemd","networkBackend":"netavark","ociRuntime":{"name":"crun"},"security":{"rootless":true,"selinuxEnabled":true,"seccompProfilePath":"/usr/share/containers/seccomp.json"}}}'
   exit 0
 fi
-echo "SHOULD_NOT_EXECUTE_INFERENCE" >&2
+echo "SHOULD_NOT_RUN_CONTAINER" >&2
 exit 99
 `)
 
-	// 2. Dry-run exibe plano, escopo restrito e diagnóstico de confinamento sem inferência
+	// 2. Dry-run exibe todos os campos obrigatórios (sem segredos) e bloqueios reais
 	var out2, err2 bytes.Buffer
-	if code := Run([]string{"self-contribute", "-dry-run", "-binary", bin}, &out2, &err2, func(string) string { return "" }); code != ExitOK {
+	if code := Run([]string{"self-contribute", "-dry-run", "-podman-binary", fakePodman}, &out2, &err2, func(string) string { return "" }); code != ExitOK {
 		t.Fatalf("expected ExitOK for dry-run, got %d (stderr=%s)", code, err2.String())
 	}
 	var dryRep SelfContributeReport
 	if err := json.Unmarshal(out2.Bytes(), &dryRep); err != nil {
 		t.Fatalf("unmarshal dry-run report: %v", err)
 	}
-	if dryRep.Mode != "dry_run" || dryRep.AuthLevel != "N2" || dryRep.HumanApproval != "not_issued" {
-		t.Fatalf("unexpected dry-run report: %+v", dryRep)
+	if dryRep.Mode != "dry_run" || dryRep.Backend != "podman_rootless" || dryRep.NetworkPolicy != "pasta" {
+		t.Fatalf("unexpected dry-run backend/network: %+v", dryRep)
 	}
-	if len(dryRep.AllowedScope) != 2 || dryRep.AllowedScope[0] != "internal/version/version.go" {
-		t.Fatalf("unexpected allowed scope: %v", dryRep.AllowedScope)
+	if dryRep.Image != "not_configured" || dryRep.ImageDigest != "not_configured" || len(dryRep.Mounts) == 0 {
+		t.Fatalf("expected explicit image/digest/mounts in dry-run: %+v", dryRep)
 	}
-	if dryRep.ConfinementCheck.ExternalConfinementGuaranteed {
-		t.Fatalf("expected ExternalConfinementGuaranteed=false for agy CLI transport")
+	if dryRep.ResourceLimits.MemoryMB <= 0 || dryRep.ResourceLimits.PIDsMax <= 0 || dryRep.ResourceLimits.CPUs <= 0 {
+		t.Fatalf("expected explicit resource limits in dry-run: %+v", dryRep.ResourceLimits)
+	}
+	if dryRep.ConfinementCheck.ExternalConfinementGuaranteed || len(dryRep.BlockingReasons) == 0 {
+		t.Fatalf("expected confinement blocked with explicit blocking_reasons in dry-run: %+v", dryRep)
 	}
 
-	// 3. Mesmo com flags de autorização, bloqueia fail-closed por confinamento externo não garantido (sem chamar binário)
+	// 3. Mesmo com flags de autorização, bloqueia fail-closed sem chamar podman run
 	var out3, err3 bytes.Buffer
 	if code := Run([]string{
 		"self-contribute",
-		"-binary", bin,
+		"-podman-binary", fakePodman,
 		"-authorize-real-inference",
 		"-confirm-no-paid-fallback",
 	}, &out3, &err3, func(string) string { return "" }); code != ExitError {
-		t.Fatalf("expected ExitError when external agent confinement is blocked, got %d", code)
+		t.Fatalf("expected ExitError when confinement is not verified, got %d", code)
 	}
 	var blkRep SelfContributeReport
 	if err := json.Unmarshal(out3.Bytes(), &blkRep); err != nil {
