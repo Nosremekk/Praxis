@@ -1,0 +1,181 @@
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"praxis/internal/version"
+)
+
+func emptyEnv(string) string { return "" }
+
+func TestRunHelpVariants(t *testing.T) {
+	t.Parallel()
+
+	cases := [][]string{
+		{},
+		{"help"},
+		{"-h"},
+		{"--help"},
+		{"help", "help"},
+		{"help", "-h"},
+		{"help", "--help"},
+		{"help", "version"},
+		{"version", "-h"},
+	}
+
+	for _, args := range cases {
+		args := args
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			t.Parallel()
+			var stdout, stderr bytes.Buffer
+			code := Run(args, &stdout, &stderr, emptyEnv)
+			if code != ExitOK {
+				t.Fatalf("args %v: expected exit %d, got %d (stderr: %s)", args, ExitOK, code, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), "Uso:") {
+				t.Fatalf("args %v: expected usage text in stdout, got %q", args, stdout.String())
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("args %v: expected empty stderr at default info level, got %q", args, stderr.String())
+			}
+		})
+	}
+}
+
+func TestRunVersionTextAndJSON(t *testing.T) {
+	t.Parallel()
+
+	for _, args := range [][]string{{"version"}, {"-v"}, {"--version"}} {
+		var stdout, stderr bytes.Buffer
+		code := Run(args, &stdout, &stderr, emptyEnv)
+		if code != ExitOK {
+			t.Fatalf("args %v: expected exit %d, got %d (stderr: %s)", args, ExitOK, code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "praxis ") {
+			t.Fatalf("args %v: unexpected version output %q", args, stdout.String())
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"-log-level", "debug", "-log-format", "json", "version", "--json"}, &stdout, &stderr, emptyEnv)
+	if code != ExitOK {
+		t.Fatalf("expected exit %d, got %d (stderr: %s)", ExitOK, code, stderr.String())
+	}
+
+	var gotInfo version.Info
+	if err := json.Unmarshal(stdout.Bytes(), &gotInfo); err != nil {
+		t.Fatalf("stdout is not clean JSON (%v): %q", err, stdout.String())
+	}
+	if gotInfo.Name != "praxis" {
+		t.Fatalf("expected Name=praxis, got %q", gotInfo.Name)
+	}
+
+	// Em nível debug e formato json, o log estruturado deve ir apenas para stderr.
+	if !strings.Contains(stderr.String(), `"msg":"executing version command"`) {
+		t.Fatalf("expected structured debug log in stderr, got %q", stderr.String())
+	}
+}
+
+func TestRunWithConfigFile(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgFile, []byte(`{"log_level":"debug","log_format":"text"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"-config", cfgFile, "help"}, &stdout, &stderr, emptyEnv)
+	if code != ExitOK {
+		t.Fatalf("expected exit %d, got %d (stderr: %s)", ExitOK, code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "displaying general help") {
+		t.Fatalf("expected debug log from config file on stderr, got %q", stderr.String())
+	}
+}
+
+func TestRunErrorCases(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		args    []string
+		env     map[string]string
+		wantSub string
+	}{
+		{
+			name:    "unknown command",
+			args:    []string{"orchestrate"},
+			wantSub: "comando desconhecido",
+		},
+		{
+			name:    "unknown global flag",
+			args:    []string{"--unknown-flag"},
+			wantSub: "flag provided but not defined",
+		},
+		{
+			name:    "unknown help topic",
+			args:    []string{"help", "deploy"},
+			wantSub: "tópico desconhecido",
+		},
+		{
+			name:    "too many help args",
+			args:    []string{"help", "version", "extra"},
+			wantSub: "no máximo um comando",
+		},
+		{
+			name:    "extra args to version",
+			args:    []string{"version", "unexpected"},
+			wantSub: "argumentos inesperados",
+		},
+		{
+			name:    "extra args to -version flag",
+			args:    []string{"-version", "extra"},
+			wantSub: "argumentos inesperados",
+		},
+		{
+			name:    "invalid log level flag",
+			args:    []string{"-log-level", "loud", "version"},
+			wantSub: "invalid log level",
+		},
+		{
+			name:    "invalid log format env",
+			args:    []string{"version"},
+			env:     map[string]string{"PRAXIS_LOG_FORMAT": "binary"},
+			wantSub: "invalid log format",
+		},
+		{
+			name:    "missing config file",
+			args:    []string{"-config", "/nonexistent/praxis-config.json", "version"},
+			wantSub: "open config file",
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var stdout, stderr bytes.Buffer
+			getenv := func(k string) string {
+				if tc.env == nil {
+					return ""
+				}
+				return tc.env[k]
+			}
+
+			code := Run(tc.args, &stdout, &stderr, getenv)
+			if code != ExitUsage {
+				t.Fatalf("expected exit code %d, got %d (stderr: %s)", ExitUsage, code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tc.wantSub) {
+				t.Fatalf("expected stderr to contain %q, got %q", tc.wantSub, stderr.String())
+			}
+		})
+	}
+}

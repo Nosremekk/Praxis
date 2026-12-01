@@ -1,0 +1,24 @@
+# Binários compilados
+/bin/
+/praxis
+*.exe
+*.test
+
+# Artefatos de cobertura e profiling Go
+*.out
+coverage.html
+
+# Diretório local futuro de estado/evidências em tempo de execução
+/.praxis/
+
+# Variáveis de ambiente locais e segredos acidentais (defesa adicional)
+.env
+.env.*
+*.pem
+*.key
+
+# Arquivos temporários de editores e sistema operacional
+*~
+*.swp
+*.swo
+.DS_Store
