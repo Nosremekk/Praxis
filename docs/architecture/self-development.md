@@ -41,7 +41,19 @@ flowchart LR
 
 ---
 
-## 3. Portões Obrigatórios Antes do Primeiro Ciclo Real (Fase 1.5) `[CONFIRMADO]`
+## 3. Evolução Supervisionada de Ferramentas Determinísticas `[PROPOSTO]`
+
+Em alinhamento ao princípio *Deterministic First*, o ciclo Project Self também poderá evoluir o catálogo de ferramentas determinísticas para reduzir progressivamente o uso de inferência:
+
+1. **Identificação de Operações Repetitivas:** Métricas factuais identificam tarefas recorrentes hoje atendidas por agentes ou comandos manuais.
+2. **Proposição e Desenvolvimento Supervisionado:** Uma tarefa explícita propõe uma ferramenta determinística reutilizável, implementada em workspace isolado com contrato claro de entrada/saída, timeout e limites.
+3. **Validação Independente e Proveniência:** A ferramenta passa por testes unitários e adversariais externos ao agente implementador, registrando versão, hash/commit e origem da implementação.
+4. **Aprovação Humana Obrigatória:** **Ferramentas geradas ou modificadas por IA nunca recebem confiança automática** e só entram no catálogo confiável após revisão e aprovação explícita do humano.
+5. **Reutilização Sem Inferência:** Uma vez aprovada e registrada, execuções futuras utilizam a ferramenta determinística diretamente, sem acionar LLM.
+
+---
+
+## 4. Portões Obrigatórios Antes do Primeiro Ciclo Real (Fase 1.5) `[CONFIRMADO]`
 
 O primeiro ciclo real supervisionado de Project Self **só pode ser habilitado** após implementação e validação de:
 1. Contrato de provedor e proteção financeira *fail-closed* validada (Fases 1.1 e 1.3).

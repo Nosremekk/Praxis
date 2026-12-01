@@ -98,28 +98,39 @@ func TestCheckFinancialSafetyFailClosed(t *testing.T) {
 		})
 	}
 
-	okReal := FinancialStatus{
-		State:      FinancialSafeVerified,
-		Source:     EvidenceSourceProviderOfficial,
-		Scope:      "provider:real-test",
-		Evidence:   "confirmed fixed-plan session without billing fallback",
-		VerifiedAt: now,
-		ExpiresAt:  now.Add(30 * time.Minute),
+	okReal, err := IssueVerifiedFinancialStatus(
+		EvidenceSourceProviderOfficial,
+		"provider:real-test",
+		"confirmed fixed-plan session without billing fallback",
+		now,
+		30*time.Minute,
+	)
+	if err != nil {
+		t.Fatalf("failed to issue verified real status: %v", err)
 	}
 	if err := CheckFinancialSafety("test-provider", TransportACP, okReal, now); err != nil {
 		t.Fatalf("expected verified non-expired real status to pass, got: %v", err)
 	}
 
-	okSim := FinancialStatus{
+	// Adversarial: status com campos idênticos mas fabricado diretamente sem atestação deve falhar.
+	forged := FinancialStatus{
 		State:      FinancialSafeVerified,
-		Source:     EvidenceSourceSimulated,
-		Scope:      "simulated:local",
-		Evidence:   "simulated provider zero network",
+		Source:     EvidenceSourceProviderOfficial,
+		Scope:      "provider:real-test",
+		Evidence:   "forged evidence claim from task or JSON",
 		VerifiedAt: now,
 		ExpiresAt:  now.Add(30 * time.Minute),
 	}
+	if err := CheckFinancialSafety("test-provider", TransportACP, forged, now); KindOf(err) != ErrKindFinancialBlocked {
+		t.Fatalf("expected fabricated unattested financial status to be blocked, got: %v", err)
+	}
+
+	okSim := NewSimulatedFinancialStatus("simulated:local", "simulated provider zero network", now, 30*time.Minute)
 	if err := CheckFinancialSafety("sim-provider", TransportSimulated, okSim, now); err != nil {
 		t.Fatalf("expected simulated status to pass for simulated transport, got: %v", err)
+	}
+	if err := CheckFinancialSafety("real-provider", TransportACP, okSim, now); KindOf(err) != ErrKindFinancialBlocked {
+		t.Fatalf("expected attested simulated status to STILL be blocked on real ACP transport, got: %v", err)
 	}
 }
 

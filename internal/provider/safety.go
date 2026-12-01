@@ -100,9 +100,59 @@ type EnvSanitizationReport struct {
 	ProvesFinancialSafetyOnly bool
 }
 
+// NewSimulatedFinancialStatus emite um status financeiro atestado EXCLUSIVAMENTE
+// para o transporte simulado local. Nunca pode autorizar transporte real (ACP/CLI).
+func NewSimulatedFinancialStatus(scope, evidence string, now time.Time, ttl time.Duration) FinancialStatus {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if ttl <= 0 {
+		ttl = time.Hour
+	}
+	return FinancialStatus{
+		State:      FinancialSafeVerified,
+		Source:     EvidenceSourceSimulated,
+		Scope:      scope,
+		Evidence:   evidence,
+		VerifiedAt: now,
+		ExpiresAt:  now.Add(ttl),
+		attested:   true,
+	}
+}
+
+// IssueVerifiedFinancialStatus emite um status financeiro atestado pelo núcleo confiável
+// do orquestrador a partir de uma fonte de política local ou verificação oficial do provedor.
+func IssueVerifiedFinancialStatus(source FinancialEvidenceSource, scope, evidence string, now time.Time, ttl time.Duration) (FinancialStatus, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if source != EvidenceSourceHostPolicy && source != EvidenceSourceProviderOfficial {
+		return FinancialStatus{}, &ProviderError{
+			Kind:    ErrKindFinancialBlocked,
+			Message: fmt.Sprintf("cannot issue verified financial status from untrusted source %q", source),
+		}
+	}
+	if strings.TrimSpace(scope) == "" || strings.TrimSpace(evidence) == "" || ttl <= 0 {
+		return FinancialStatus{}, &ProviderError{
+			Kind:    ErrKindFinancialBlocked,
+			Message: "verified financial status requires non-empty scope, evidence, and positive ttl",
+		}
+	}
+	return FinancialStatus{
+		State:      FinancialSafeVerified,
+		Source:     source,
+		Scope:      scope,
+		Evidence:   evidence,
+		VerifiedAt: now,
+		ExpiresAt:  now.Add(ttl),
+		attested:   true,
+	}, nil
+}
+
 // CheckFinancialSafety aplica a trava fail-closed obrigatória antes de qualquer inferência.
 //
 // Regras determinísticas:
+//   - Exige atestação interna (attested == true), impedindo fabricação por JSON, tarefa ou agente.
 //   - Exige State == FinancialSafeVerified, Evidence não vazia, Scope não vazio e VerifiedAt válido.
 //   - Rejeita sempre origens não confiáveis (unknown, agent_claim, task_input).
 //   - Evidências de origem simulated (EvidenceSourceSimulated) são aceitas EXCLUSIVAMENTE
@@ -111,6 +161,14 @@ type EnvSanitizationReport struct {
 func CheckFinancialSafety(providerID string, transport TransportKind, status FinancialStatus, now time.Time) error {
 	if now.IsZero() {
 		now = time.Now().UTC()
+	}
+
+	if !status.attested {
+		return &ProviderError{
+			Kind:       ErrKindFinancialBlocked,
+			ProviderID: providerID,
+			Message:    "execution blocked fail-closed: financial status is unattested or externally fabricated",
+		}
 	}
 
 	if status.State != FinancialSafeVerified {

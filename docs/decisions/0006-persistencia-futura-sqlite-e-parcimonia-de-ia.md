@@ -16,7 +16,10 @@ Ao mesmo tempo, cada invocação de LLM consome cota preciosa do usuário e adic
 ### Confirmado
 1. **SQLite como Persistência Futura:** O armazenamento estruturado do Praxis será implementado sobre **SQLite** em arquivo local, dispensando processos externos como PostgreSQL/MySQL/Redis.
 2. **Não-Introdução Prematura na Fase 1.0:** Nenhum pacote ou dependência de SQLite será adicionado ao `go.mod` na Fase 1.0 (evitando dependências ociosas antes da modelagem do schema na Fase 1.2).
-3. **Operações Determinísticas em Código Nativo:** Toda lógica que puder ser expressa por algoritmos determinísticos em Go (parsing, agendamento, diffs, execução e comparação de testes, controle de cotas, montagem de templates e relatórios factuais) **não utilizará IA**.
+3. **Princípio *Deterministic First* (`[CONFIRMADO]`):** O Praxis não utiliza inteligência artificial para operações resolvíveis por algoritmos, ferramentas convencionais ou regras determinísticas.
+   - O núcleo permanece em **Go**. Ferramentas especializadas podem usar Python, C, Bash, SQL ou utilitários Linux apenas quando houver justificativa técnica real, sem introduzir runtimes obrigatórios sem necessidade comprovada.
+   - Operações estritamente determinísticas (sem inferência): manipulação de arquivos, operações Git, comparação de diffs, hashes/integridade, execução de testes, compilação, análise estática, agendamento, consultas SQL, geração de relatórios factuais, coleta de métricas, processamento de JSON, montagem de prompts por templates, aplicação de políticas e controle de processos.
+   - A IA é reservada exclusivamente para interpretação semântica, planejamento não trivial, investigação complexa ou geração de soluções inéditas — e nunca para decidir regras determinísticas nem para converter automaticamente falhas determinísticas em chamadas de IA.
 
 ### Proposto
 - Combinar SQLite (para metadados transacionais, estados, filas e métricas de cota) com arquivos imutáveis organizados no diretório local de dados (`.praxis/`) para logs extensos de `stdout`/`stderr` e patches de evidência, evitando inflar páginas do banco.

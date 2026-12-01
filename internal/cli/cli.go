@@ -102,6 +102,8 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return runHelp(subargs, stdout, stderr, logger)
 	case "version":
 		return runVersion(subargs, stdout, stderr, logger)
+	case "demo":
+		return runDemo(subargs, stdout, stderr, logger)
 	default:
 		logger.Debug("unknown subcommand", "command", subcmd)
 		fmt.Fprintf(stderr, "praxis: comando desconhecido %q\n\nExecute 'praxis help' para listar os comandos disponíveis.\n", subcmd)
@@ -130,6 +132,10 @@ func runHelp(args []string, stdout, stderr io.Writer, logger *slog.Logger) int {
 	case "version":
 		logger.Debug("displaying topic help", "topic", topic)
 		writeVersionTopicHelp(stdout)
+		return ExitOK
+	case "demo":
+		logger.Debug("displaying topic help", "topic", topic)
+		writeDemoTopicHelp(stdout)
 		return ExitOK
 	default:
 		logger.Debug("unknown help topic", "topic", topic)
@@ -182,9 +188,10 @@ func writeGeneralHelp(w io.Writer) {
 Uso:
   praxis [opções globais] <comando> [opções do comando]
 
-Comandos disponíveis (Fase 1.0):
+Comandos disponíveis (Fase 1.2):
   help [comando]   Exibe instruções de uso gerais ou de um comando específico
   version          Exibe versão, revisão, runtime Go e plataforma
+  demo             Executa demonstração híbrida offline (ferramentas + provedor simulado)
 
 Opções globais:
   -config <arquivo>       Caminho opcional para arquivo JSON de configuração

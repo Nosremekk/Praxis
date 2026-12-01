@@ -83,15 +83,12 @@ func NewSimulatedProvider(cfg SimulatedConfig) *SimulatedProvider {
 				Source: EvidenceSourceUnknown,
 			}
 		} else {
-			now := time.Now().UTC()
-			cfg.Financial = FinancialStatus{
-				State:      FinancialSafeVerified,
-				Source:     EvidenceSourceSimulated,
-				Scope:      "simulated:" + cfg.ID,
-				Evidence:   "simulated provider performs zero network calls and zero billing",
-				VerifiedAt: now,
-				ExpiresAt:  now.Add(1 * time.Hour),
-			}
+			cfg.Financial = NewSimulatedFinancialStatus(
+				"simulated:"+cfg.ID,
+				"simulated provider performs zero network calls and zero billing",
+				time.Now().UTC(),
+				1*time.Hour,
+			)
 		}
 	}
 	if len(cfg.Capabilities) == 0 {

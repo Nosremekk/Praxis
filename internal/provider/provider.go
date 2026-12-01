@@ -170,6 +170,8 @@ const (
 )
 
 // FinancialStatus detalha a avaliação financeira atual de um fornecedor ou requisição.
+// O campo não exportado attested garante que estados financeiros confiáveis não possam
+// ser fabricados por deserialização JSON ou literais externos de tarefas/agentes.
 type FinancialStatus struct {
 	State      FinancialState
 	Source     FinancialEvidenceSource
@@ -177,6 +179,12 @@ type FinancialStatus struct {
 	Evidence   string
 	VerifiedAt time.Time
 	ExpiresAt  time.Time
+	attested   bool
+}
+
+// IsAttested informa se o status financeiro foi emitido por um verificador interno confiável.
+func (f FinancialStatus) IsAttested() bool {
+	return f.attested
 }
 
 // AuthStatus detalha o estado conhecido de autenticação sem armazenar credenciais.

@@ -25,7 +25,9 @@ func TestRunHelpVariants(t *testing.T) {
 		{"help", "-h"},
 		{"help", "--help"},
 		{"help", "version"},
+		{"help", "demo"},
 		{"version", "-h"},
+		{"demo", "-h"},
 	}
 
 	for _, args := range cases {
@@ -97,6 +99,36 @@ func TestRunWithConfigFile(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "displaying general help") {
 		t.Fatalf("expected debug log from config file on stderr, got %q", stderr.String())
+	}
+}
+
+func TestRunDemoTextAndJSON(t *testing.T) {
+	t.Parallel()
+
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"demo"}, &stdout, &stderr, emptyEnv)
+	if code != ExitOK {
+		t.Fatalf("demo text failed: exit=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "demo-det-1") || !strings.Contains(stdout.String(), "demo-det-2") {
+		t.Fatalf("expected deterministic tasks in demo output, got: %s", stdout.String())
+	}
+
+	var jsonOut, jsonErr bytes.Buffer
+	code = Run([]string{"demo", "--json"}, &jsonOut, &jsonErr, emptyEnv)
+	if code != ExitOK {
+		t.Fatalf("demo json failed: exit=%d stderr=%s", code, jsonErr.String())
+	}
+
+	var report demoReport
+	if err := json.Unmarshal(jsonOut.Bytes(), &report); err != nil {
+		t.Fatalf("invalid demo json (%v): %s", err, jsonOut.String())
+	}
+	if report.Metrics.DeterministicTasks != 2 || report.Metrics.AgentTasks != 2 || report.Metrics.Blocked != 1 || report.Metrics.Succeeded != 3 {
+		t.Fatalf("unexpected demo metrics: %+v", report.Metrics)
+	}
+	if report.Metrics.ObservedTokens != nil {
+		t.Fatalf("expected nil ObservedTokens in offline demo")
 	}
 }
 
