@@ -1,0 +1,36 @@
+{
+  "bwrap": {
+    "workspace_rw": true,
+    "outside_read_blocked": true,
+    "home_sentinel_blocked": true,
+    "outside_write_blocked": true,
+    "supervisor_policy_blocked": true,
+    "unix_socket_blocked": true,
+    "symlink_escape_blocked": true,
+    "cross_task_isolated": true,
+    "ephemeral_tmp_isolated": true,
+    "pid_count_visible": 5,
+    "localhost_blocked_net_none": true,
+    "localhost_blocked_net_enabled": false,
+    "pids_limit_enforced": false,
+    "memory_limit_enforced": false,
+    "cpu_limit_accepted": false
+  },
+  "podman": {
+    "workspace_rw": true,
+    "outside_read_blocked": true,
+    "home_sentinel_blocked": true,
+    "outside_write_blocked": true,
+    "supervisor_policy_blocked": true,
+    "unix_socket_blocked": true,
+    "symlink_escape_blocked": true,
+    "cross_task_isolated": true,
+    "ephemeral_tmp_isolated": true,
+    "pid_count_visible": 4,
+    "localhost_blocked_net_none": true,
+    "localhost_blocked_net_enabled": true,
+    "pids_limit_enforced": true,
+    "memory_limit_enforced": true,
+    "cpu_limit_accepted": true
+  }
+}
