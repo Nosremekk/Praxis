@@ -36,16 +36,18 @@ const (
 // AntigravityCLIConfig configura o adaptador CLI não interativo (agy --print=...)
 // preservando todas as garantias determinísticas e fail-closed do Praxis.
 type AntigravityCLIConfig struct {
-	BinaryPath       string
-	Authority        *FinancialAuthority
-	HostEnv          []string
-	EnvAllowlist     []string
-	Mode             string
-	Effort           string
-	EnableSandbox    bool
-	DisableG1Credits bool
-	DisableSlashCmds bool
-	Now              func() time.Time
+	BinaryPath           string
+	Authority            *FinancialAuthority
+	HostEnv              []string
+	EnvAllowlist         []string
+	Mode                 string
+	Effort               string
+	EnableSandbox        bool
+	DisableG1Credits     bool
+	DisableSlashCmds     bool
+	RequireEffectiveMode bool // quando true, bloqueia fail-closed se o modo solicitado for comprovadamente ignorado
+	AllowWorkspaceEdits  bool // false por padrão (somente leitura); true apenas em worktree isolada supervisionada
+	Now                  func() time.Time
 }
 
 // AntigravityCLIProvider implementa Provider utilizando o transporte oficial
@@ -64,6 +66,31 @@ type SettingsEnforcementStatus struct {
 	ConfirmedExternally string `json:"confirmed_externally"` // "unknown" quando não há comprovação do servidor
 }
 
+// ModeEnforcementStatus distingue o modo de execução solicitado do estado efetivo observado.
+type ModeEnforcementStatus struct {
+	Requested string `json:"requested"`
+	Effective string `json:"effective"` // "unknown", "ignored"
+}
+
+// ConfigIncompatibility classifica incompatibilidades de configuração detectadas
+// estaticamente ou reportadas em advertências do fornecedor.
+type ConfigIncompatibility struct {
+	Code     string `json:"code"`
+	Severity string `json:"severity"` // "blocking" ou "warning"
+	Detail   string `json:"detail"`
+}
+
+// CLITokenUsage preserva fielmente os contadores de tokens reportados pelo fornecedor,
+// sem somar thinking_tokens novamente ao total_tokens reportado.
+type CLITokenUsage struct {
+	InputTokens     int  `json:"input_tokens"`
+	OutputTokens    int  `json:"output_tokens"`
+	ThinkingTokens  int  `json:"thinking_tokens"`
+	CacheReadTokens int  `json:"cache_read_tokens"`
+	TotalTokens     int  `json:"total_tokens"`
+	Available       bool `json:"available"`
+}
+
 // CLIExecutionMetadata registra metadados e diagnósticos observados (sem inventar
 // métricas nem presumir garantias externas) durante uma execução via transporte CLI.
 type CLIExecutionMetadata struct {
@@ -72,11 +99,18 @@ type CLIExecutionMetadata struct {
 	Transport                string                    `json:"transport"`
 	RequestedModel           string                    `json:"requested_model"`
 	ObservedModel            string                    `json:"observed_model"`
+	ProviderStatus           string                    `json:"provider_status,omitempty"`
+	ProviderDurationSeconds  float64                   `json:"provider_duration_seconds,omitempty"`
+	TotalDuration            string                    `json:"total_duration,omitempty"`
+	NumTurns                 int                       `json:"num_turns,omitempty"`
 	UsageObserved            string                    `json:"usage_observed"`
+	Tokens                   CLITokenUsage             `json:"tokens"`
 	JSONStructured           bool                      `json:"json_structured"`
 	WorkspaceClean           bool                      `json:"workspace_clean"`
 	ToolInvocationsObserved  string                    `json:"tool_invocations_observed"`
 	NoEditToolsExecutedState string                    `json:"no_edit_tools_executed_state"`
+	Mode                     ModeEnforcementStatus     `json:"mode"`
+	ConfigIncompatibilities  []ConfigIncompatibility   `json:"config_incompatibilities,omitempty"`
 	ExitCode                 int                       `json:"exit_code"`
 	FailureStage             string                    `json:"failure_stage,omitempty"`
 	ErrorKind                ErrorKind                 `json:"error_kind,omitempty"`
@@ -315,12 +349,17 @@ func (p *AntigravityCLIProvider) Execute(ctx context.Context, req ExecutionReque
 			Transport:                string(TransportCLI),
 			RequestedModel:           model,
 			ObservedModel:            "unknown",
+			ProviderStatus:           "unknown",
 			UsageObserved:            "unavailable",
 			ToolInvocationsObserved:  "unknown",
 			NoEditToolsExecutedState: "unknown",
-			ExitCode:                 -1,
-			SanitizedArgs:            SanitizeArgsForReport(args),
-			Simulated:                false,
+			Mode: ModeEnforcementStatus{
+				Requested: p.cfg.Mode,
+				Effective: "unknown",
+			},
+			ExitCode:      -1,
+			SanitizedArgs: SanitizeArgsForReport(args),
+			Simulated:     false,
 			Settings: SettingsEnforcementStatus{
 				Requested:           settingsJSON,
 				AppliedLocally:      appliedLocally,
@@ -354,12 +393,26 @@ func (p *AntigravityCLIProvider) Execute(ctx context.Context, req ExecutionReque
 		return res, err
 	}
 
-	// 2. Garantias obrigatórias de configuração restritiva.
+	// 2. Garantias obrigatórias de configuração restritiva e checagem de incompatibilidade conhecida.
 	if !p.cfg.EnableSandbox {
 		return failValidation(ErrKindForbiddenArg, "config_guard", "execution blocked fail-closed: --sandbox must remain enabled", nil)
 	}
 	if !p.cfg.DisableG1Credits {
 		return failValidation(ErrKindFinancialBlocked, "config_guard", "execution blocked fail-closed: session setting useG1Credits=false must remain enforced", nil)
+	}
+	staticIncompat := detectStaticConfigIncompatibilities(p.cfg)
+	if len(staticIncompat) > 0 && p.cfg.RequireEffectiveMode {
+		m := baseMeta(strings.TrimSpace(req.Model), false, nil)
+		m.Mode.Effective = "ignored"
+		m.ConfigIncompatibilities = staticIncompat
+		m.FailureStage = "config_incompatibility"
+		m.ErrorKind = ErrKindInvalidRequest
+		res.Note = formatMetadataNote(m)
+		return res, &ProviderError{
+			Kind:       ErrKindInvalidRequest,
+			ProviderID: info.ID,
+			Message:    fmt.Sprintf("execution blocked fail-closed: %s", staticIncompat[0].Detail),
+		}
 	}
 
 	// 3. Validação estrita da solicitação (sem substituição automática de modelo).
@@ -443,6 +496,7 @@ func (p *AntigravityCLIProvider) Execute(ctx context.Context, req ExecutionReque
 
 	meta := baseMeta(model, true, args)
 	meta.ExitCode = sub.ExitCode
+	meta.TotalDuration = res.Duration.String()
 	meta.WorkspaceClean = workspaceClean
 	meta.EnvBlockedCount = len(envReport.BlockedKeys)
 	meta.EnvAllowedCount = len(envReport.AllowedKeys)
@@ -450,6 +504,14 @@ func (p *AntigravityCLIProvider) Execute(ctx context.Context, req ExecutionReque
 	meta.StderrTruncated = sub.StderrTruncated || stderrPreviewTrunc
 	meta.StdoutPreview = stdoutPreview
 	meta.StdoutTruncated = sub.StdoutTruncated || stdoutPreviewTrunc
+	meta.ConfigIncompatibilities = append(meta.ConfigIncompatibilities, staticIncompat...)
+	if dynIncompat := detectStderrConfigIncompatibilities(sub.Stderr, p.cfg.Mode); len(dynIncompat) > 0 {
+		meta.Mode.Effective = "ignored"
+		meta.ConfigIncompatibilities = append(meta.ConfigIncompatibilities, dynIncompat...)
+		emit(EventWarning, dynIncompat[0].Detail)
+	} else if len(staticIncompat) > 0 {
+		meta.Mode.Effective = "ignored"
+	}
 
 	if sub.Err != nil {
 		kind := classifyProcessErr(execCtx, sub.Err, sub.Stderr+"\n"+sub.Stdout)
@@ -494,7 +556,11 @@ func (p *AntigravityCLIProvider) Execute(ctx context.Context, req ExecutionReque
 
 	parsed := parseCLIPrintOutput(sub.Stdout)
 	meta.ObservedModel = parsed.observedModel
+	meta.ProviderStatus = parsed.providerStatus
+	meta.ProviderDurationSeconds = parsed.providerDurationSeconds
+	meta.NumTurns = parsed.numTurns
 	meta.UsageObserved = parsed.usageObserved
+	meta.Tokens = parsed.tokens
 	meta.JSONStructured = parsed.jsonStructured
 	meta.ToolInvocationsObserved = parsed.toolInvocationsObserved
 	meta.NoEditToolsExecutedState = deriveNoEditToolsState(workspaceClean, parsed.toolInvocationsObserved, parsed.editToolObserved)
@@ -502,7 +568,20 @@ func (p *AntigravityCLIProvider) Execute(ctx context.Context, req ExecutionReque
 	res.Output = parsed.text
 	res.Note = formatMetadataNote(meta)
 
-	if !workspaceClean || parsed.editToolObserved {
+	if p.cfg.RequireEffectiveMode && meta.Mode.Effective == "ignored" {
+		res.Outcome = OutcomeInvalid
+		meta.FailureStage = "config_incompatibility"
+		meta.ErrorKind = ErrKindInvalidResult
+		res.Note = formatMetadataNote(meta)
+		emit(EventFailed, "provider explicitly ignored required execution mode")
+		return res, &ProviderError{
+			Kind:       ErrKindInvalidResult,
+			ProviderID: info.ID,
+			Message:    fmt.Sprintf("provider reported that requested --mode %s had no effect", p.cfg.Mode),
+		}
+	}
+
+	if !p.cfg.AllowWorkspaceEdits && (!workspaceClean || parsed.editToolObserved) {
 		res.Outcome = OutcomeInvalid
 		meta.FailureStage = "workspace_audit"
 		meta.ErrorKind = ErrKindInvalidResult
@@ -516,8 +595,8 @@ func (p *AntigravityCLIProvider) Execute(ctx context.Context, req ExecutionReque
 	}
 
 	res.Outcome = OutcomeSucceeded
-	emit(EventCompleted, fmt.Sprintf("single CLI request completed (observed_model=%s, json=%t, usage=%s, workspace_clean=%t, tools=%s)",
-		meta.ObservedModel, meta.JSONStructured, meta.UsageObserved, meta.WorkspaceClean, meta.ToolInvocationsObserved))
+	emit(EventCompleted, fmt.Sprintf("single CLI request completed (observed_model=%s, status=%s, turns=%d, json=%t, usage=%s, workspace_clean=%t, tools=%s)",
+		meta.ObservedModel, meta.ProviderStatus, meta.NumTurns, meta.JSONStructured, meta.UsageObserved, meta.WorkspaceClean, meta.ToolInvocationsObserved))
 	return res, nil
 }
 
@@ -558,19 +637,25 @@ func (p *AntigravityCLIProvider) hostEnv() []string {
 type parsedCLIOutput struct {
 	text                    string
 	observedModel           string
+	providerStatus          string
+	providerDurationSeconds float64
+	numTurns                int
 	usageObserved           string
+	tokens                  CLITokenUsage
 	toolInvocationsObserved string
 	editToolObserved        bool
 	jsonStructured          bool
 }
 
 // parseCLIPrintOutput extrai exclusivamente evidências presentes no stdout retornado
-// pelo fornecedor. Nunca preenche observedModel a partir do modelo solicitado.
+// pelo fornecedor. Nunca preenche observedModel a partir do modelo solicitado e
+// nunca soma thinking_tokens novamente ao total_tokens reportado pelo fornecedor.
 func parseCLIPrintOutput(stdout string) parsedCLIOutput {
 	trimmed := strings.TrimSpace(stdout)
 	out := parsedCLIOutput{
 		text:                    trimmed,
 		observedModel:           "unknown",
+		providerStatus:          "unknown",
 		usageObserved:           "unavailable",
 		toolInvocationsObserved: "unknown",
 		jsonStructured:          false,
@@ -592,6 +677,16 @@ func parseCLIPrintOutput(stdout string) parsedCLIOutput {
 		}
 	}
 
+	if st, ok := obj["status"].(string); ok && strings.TrimSpace(st) != "" {
+		out.providerStatus = strings.TrimSpace(st)
+	}
+	if dur, ok := obj["duration_seconds"].(float64); ok && dur >= 0 {
+		out.providerDurationSeconds = dur
+	}
+	if turns, ok := obj["num_turns"].(float64); ok && turns >= 0 {
+		out.numTurns = int(turns)
+	}
+
 	if m := extractObservedModel(obj); m != "" {
 		out.observedModel = m
 	}
@@ -599,11 +694,47 @@ func parseCLIPrintOutput(stdout string) parsedCLIOutput {
 	if usageRaw, ok := obj["usage"]; ok && usageRaw != nil {
 		if b, err := json.Marshal(usageRaw); err == nil && len(b) > 0 && string(b) != "null" && string(b) != "{}" {
 			out.usageObserved = string(b)
+			var u CLITokenUsage
+			if err := json.Unmarshal(b, &u); err == nil {
+				u.Available = true
+				out.tokens = u
+			}
 		}
 	}
 
 	out.toolInvocationsObserved, out.editToolObserved = extractToolInvocations(obj)
 	return out
+}
+
+func detectStaticConfigIncompatibilities(cfg AntigravityCLIConfig) []ConfigIncompatibility {
+	if strings.EqualFold(strings.TrimSpace(cfg.Mode), "plan") && cfg.DisableSlashCmds {
+		sev := "warning"
+		if cfg.RequireEffectiveMode {
+			sev = "blocking"
+		}
+		return []ConfigIncompatibility{
+			{
+				Code:     "MODE_PLAN_IGNORED_BY_DISABLE_SLASH_COMMANDS",
+				Severity: sev,
+				Detail:   "--mode plan has no effect while --disable-slash-commands is enabled (empirically observed on agy 1.5.21)",
+			},
+		}
+	}
+	return nil
+}
+
+func detectStderrConfigIncompatibilities(stderr, requestedMode string) []ConfigIncompatibility {
+	lower := strings.ToLower(stderr)
+	if strings.Contains(lower, "has no effect") && strings.Contains(lower, "--mode") {
+		return []ConfigIncompatibility{
+			{
+				Code:     "MODE_IGNORED_BY_PROVIDER_WARNING",
+				Severity: "warning",
+				Detail:   fmt.Sprintf("provider stderr warned that --mode %s has no effect", requestedMode),
+			},
+		}
+	}
+	return nil
 }
 
 func extractObservedModel(obj map[string]any) string {

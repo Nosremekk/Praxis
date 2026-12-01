@@ -20,6 +20,7 @@ import (
 	"praxis/internal/authz"
 	"praxis/internal/isolation"
 	"praxis/internal/project"
+	"praxis/internal/provider"
 	"praxis/internal/selfguard"
 	"praxis/internal/storage"
 	"praxis/internal/task"
@@ -76,7 +77,9 @@ type CycleRequest struct {
 	TaskObjective      string
 	AllowedScope       []string
 	AuthorizedTools    []string
+	ProviderID         string
 	Implementer        ImplementerFunc
+	ProviderMetaRef    **provider.CLIExecutionMetadata
 	RequiredIsolation  isolation.Level
 	IsolationProbe     *isolation.ProbeReport
 	AllowSimulatedRun  bool // permite avaliação com execução claramente marcada Simulated:true quando sandbox indisponível
@@ -85,18 +88,19 @@ type CycleRequest struct {
 
 // CycleResult consolida todas as evidências e estados resultantes do ciclo supervisionado.
 type CycleResult struct {
-	Supervisor           SupervisorIdentity         `json:"supervisor"`
-	PolicyManifest       selfguard.Manifest         `json:"-"`
-	Task                 task.Task                  `json:"task"`
-	Workspace            workspace.Workspace        `json:"workspace"`
-	Baseline             validator.Baseline         `json:"baseline"`
-	Report               validator.ValidationReport `json:"report"`
-	ReportMarkdown       string                     `json:"-"`
-	ReportHash           string                     `json:"report_hash"`
-	Bundle               validator.SavedBundle      `json:"bundle"`
-	Diff                 string                     `json:"diff"`
-	PromotionInstruction string                     `json:"promotion_instruction"`
-	RollbackInstruction  string                     `json:"rollback_instruction"`
+	Supervisor           SupervisorIdentity             `json:"supervisor"`
+	PolicyManifest       selfguard.Manifest             `json:"-"`
+	Task                 task.Task                      `json:"task"`
+	Workspace            workspace.Workspace            `json:"workspace"`
+	Baseline             validator.Baseline             `json:"baseline"`
+	ProviderMeta         *provider.CLIExecutionMetadata `json:"provider_meta,omitempty"`
+	Report               validator.ValidationReport     `json:"report"`
+	ReportMarkdown       string                         `json:"-"`
+	ReportHash           string                         `json:"report_hash"`
+	Bundle               validator.SavedBundle          `json:"bundle"`
+	Diff                 string                         `json:"diff"`
+	PromotionInstruction string                         `json:"promotion_instruction"`
+	RollbackInstruction  string                         `json:"rollback_instruction"`
 }
 
 // FreezeSupervisor captura a identidade congelada do binário e políticas ativas do supervisor.
@@ -287,11 +291,16 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 		defer func() { _ = wsMgr.Cleanup(ctx, ws, true) }()
 	}
 
-	// 6. Implementação simulada produzindo alteração concreta na worktree.
+	// 6. Execução do implementador (simulado ou fornecedor real) na worktree isolada.
 	if err := req.Implementer(ctx, ws.WorktreePath); err != nil {
 		_ = task.Transition(&claimed, task.StateFailed, err.Error(), time.Now().UTC())
 		_ = store.Update(ctx, claimed)
-		return CycleResult{}, fmt.Errorf("simulated implementer: %w", err)
+		return CycleResult{}, fmt.Errorf("implementer: %w", err)
+	}
+
+	var capturedMeta *provider.CLIExecutionMetadata
+	if req.ProviderMetaRef != nil && *req.ProviderMetaRef != nil {
+		capturedMeta = *req.ProviderMetaRef
 	}
 
 	diffBytes, _ := runGitDiff(ctx, ws.WorktreePath, baseline.BaseCommit)
@@ -332,12 +341,16 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 	comp := validator.Evaluate(baseline, auditRep, candRun, runErr)
 
 	// 10 & 11. Armazenamento de evidências + relatório factual JSON/Markdown + SQLite.
+	providerID := strings.TrimSpace(req.ProviderID)
+	if providerID == "" {
+		providerID = "simulated-implementer"
+	}
 	runID := fmt.Sprintf("val-%s-%d", claimed.ID, time.Now().UTC().UnixNano())
 	report := validator.ValidationReport{
 		RunID:        runID,
 		TaskID:       claimed.ID,
 		Objective:    claimed.Objective,
-		ProviderID:   "simulated-implementer",
+		ProviderID:   providerID,
 		ToolsUsed:    req.AuthorizedTools,
 		BaseCommit:   baseline.BaseCommit,
 		GeneratedAt:  time.Now().UTC(),
@@ -402,6 +415,7 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 		Task:                 claimed,
 		Workspace:            ws,
 		Baseline:             baseline,
+		ProviderMeta:         capturedMeta,
 		Report:               report,
 		ReportMarkdown:       mdReport,
 		ReportHash:           repHash,

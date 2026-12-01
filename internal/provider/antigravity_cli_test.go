@@ -531,3 +531,142 @@ fi
 		t.Fatalf("unexpected parsed models: %+v", models)
 	}
 }
+
+func TestAntigravityCLI_RealFixtureSchemaAndTokenAccounting(t *testing.T) {
+	t.Parallel()
+	fixturePath := filepath.Join("testdata", "agy_print_success.json")
+	fixtureBytes, err := os.ReadFile(fixturePath)
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", fixturePath, err)
+	}
+
+	now := time.Now().UTC()
+	auth, _ := NewFinancialAuthority()
+	fin := mustSignedFinancialStatus(t, auth, now)
+	workDir := t.TempDir()
+
+	script := writeFakeAgyScript(t, `cat "`+fixturePath+`"`)
+	// Garante caminho absoluto da fixture para o script rodando em workDir
+	absFixture, err := filepath.Abs(fixturePath)
+	if err != nil {
+		t.Fatalf("abs fixture: %v", err)
+	}
+	_ = fixtureBytes
+	script = writeFakeAgyScript(t, `cat "`+absFixture+`"`)
+
+	cfg := DefaultSafeAntigravityCLIConfig(auth)
+	cfg.BinaryPath = script
+	cfg.DisableSlashCmds = false // testa parsing limpo sem advertência de modo
+	cfg.Now = func() time.Time { return now }
+	p := NewAntigravityCLIProvider(cfg)
+
+	res, err := p.Execute(context.Background(), ExecutionRequest{
+		TaskID:       "fixture-real-schema",
+		Prompt:       "Responda exatamente com: PRAXIS_OK",
+		Model:        "gemini-4-hydrogen-low",
+		WorkspaceDir: workDir,
+		Timeout:      5 * time.Second,
+		Financial:    fin,
+	}, nil)
+	if err != nil {
+		t.Fatalf("execute with real fixture failed: %v", err)
+	}
+	if res.Output != "PRAXIS_OK" {
+		t.Fatalf("expected trimmed PRAXIS_OK, got %q", res.Output)
+	}
+
+	var meta CLIExecutionMetadata
+	if err := json.Unmarshal([]byte(res.Note), &meta); err != nil {
+		t.Fatalf("unmarshal meta: %v", err)
+	}
+	if meta.ProviderStatus != "SUCCESS" || meta.NumTurns != 1 {
+		t.Fatalf("expected status=SUCCESS and num_turns=1, got status=%q turns=%d", meta.ProviderStatus, meta.NumTurns)
+	}
+	if meta.ProviderDurationSeconds < 1.65 || meta.ProviderDurationSeconds > 1.66 {
+		t.Fatalf("expected provider_duration_seconds ~1.651, got %v", meta.ProviderDurationSeconds)
+	}
+	if meta.TotalDuration == "" {
+		t.Fatalf("expected non-empty total_duration observed by Praxis")
+	}
+	if !meta.Tokens.Available || meta.Tokens.InputTokens != 10805 || meta.Tokens.OutputTokens != 38 ||
+		meta.Tokens.ThinkingTokens != 32 || meta.Tokens.CacheReadTokens != 0 || meta.Tokens.TotalTokens != 10843 {
+		t.Fatalf("unexpected token accounting (must not double-count thinking_tokens): %+v", meta.Tokens)
+	}
+	if meta.ObservedModel != "unknown" {
+		t.Fatalf("expected observed_model=unknown for real agy schema, got %q", meta.ObservedModel)
+	}
+	if meta.ToolInvocationsObserved != "unknown" || meta.NoEditToolsExecutedState != "unknown" {
+		t.Fatalf("expected unknown tool telemetry for real agy schema, got tools=%q state=%q",
+			meta.ToolInvocationsObserved, meta.NoEditToolsExecutedState)
+	}
+}
+
+func TestAntigravityCLI_ModeIgnoredWarningAndBlocking(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	auth, _ := NewFinancialAuthority()
+	fin := mustSignedFinancialStatus(t, auth, now)
+	workDir := t.TempDir()
+
+	// 1. Bloqueio estático pré-execução quando RequireEffectiveMode=true e --mode plan + --disable-slash-commands
+	counterFile := filepath.Join(t.TempDir(), "calls.txt")
+	script := writeFakeAgyScript(t, `
+echo "1" >> "`+counterFile+`"
+echo 'warning: --mode plan has no effect while slash command expansion is disabled.' >&2
+echo '{"status":"SUCCESS","response":"PRAXIS_OK\n","num_turns":1}'
+`)
+	cfgBlock := DefaultSafeAntigravityCLIConfig(auth)
+	cfgBlock.BinaryPath = script
+	cfgBlock.RequireEffectiveMode = true
+	cfgBlock.Now = func() time.Time { return now }
+	pBlock := NewAntigravityCLIProvider(cfgBlock)
+
+	resBlock, err := pBlock.Execute(context.Background(), ExecutionRequest{
+		TaskID:       "mode-blocked",
+		Prompt:       "Responda exatamente com: PRAXIS_OK",
+		Model:        "gemini-4-hydrogen-low",
+		WorkspaceDir: workDir,
+		Timeout:      5 * time.Second,
+		Financial:    fin,
+	}, nil)
+	if KindOf(err) != ErrKindInvalidRequest {
+		t.Fatalf("expected ErrKindInvalidRequest when required mode is known to be ignored, got %v", err)
+	}
+	var metaBlock CLIExecutionMetadata
+	if uErr := json.Unmarshal([]byte(resBlock.Note), &metaBlock); uErr != nil {
+		t.Fatalf("unmarshal blocked meta: %v", uErr)
+	}
+	if metaBlock.Mode.Requested != "plan" || metaBlock.Mode.Effective != "ignored" || len(metaBlock.ConfigIncompatibilities) == 0 {
+		t.Fatalf("expected mode ignored classification, got mode=%+v incompat=%+v", metaBlock.Mode, metaBlock.ConfigIncompatibilities)
+	}
+	if _, statErr := os.Stat(counterFile); !os.IsNotExist(statErr) {
+		t.Fatalf("subprocess should not have been invoked when statically blocked")
+	}
+
+	// 2. Detecção dinâmica em stderr quando DisableSlashCmds=false mas o fornecedor ainda adverte que --mode foi ignorado
+	cfgDyn := DefaultSafeAntigravityCLIConfig(auth)
+	cfgDyn.BinaryPath = script
+	cfgDyn.DisableSlashCmds = false
+	cfgDyn.RequireEffectiveMode = true
+	cfgDyn.Now = func() time.Time { return now }
+	pDyn := NewAntigravityCLIProvider(cfgDyn)
+
+	resDyn, err := pDyn.Execute(context.Background(), ExecutionRequest{
+		TaskID:       "mode-dyn-blocked",
+		Prompt:       "Responda exatamente com: PRAXIS_OK",
+		Model:        "gemini-4-hydrogen-low",
+		WorkspaceDir: workDir,
+		Timeout:      5 * time.Second,
+		Financial:    fin,
+	}, nil)
+	if KindOf(err) != ErrKindInvalidResult || resDyn.Outcome != OutcomeInvalid {
+		t.Fatalf("expected OutcomeInvalid/ErrKindInvalidResult on dynamic mode-ignored warning, got outcome=%s err=%v", resDyn.Outcome, err)
+	}
+	var metaDyn CLIExecutionMetadata
+	if uErr := json.Unmarshal([]byte(resDyn.Note), &metaDyn); uErr != nil {
+		t.Fatalf("unmarshal dyn meta: %v", uErr)
+	}
+	if metaDyn.Mode.Effective != "ignored" || len(metaDyn.ConfigIncompatibilities) == 0 {
+		t.Fatalf("expected dynamic mode ignored classification, got mode=%+v incompat=%+v", metaDyn.Mode, metaDyn.ConfigIncompatibilities)
+	}
+}

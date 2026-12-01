@@ -129,6 +129,8 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return runIsolation(subargs, stdout, stderr)
 	case "provider-experiment":
 		return runProviderExperiment(subargs, stdout, stderr)
+	case "self-contribute":
+		return runSelfContribute(subargs, stdout, stderr)
 	default:
 		logger.Debug("unknown subcommand", "command", subcmd)
 		fmt.Fprintf(stderr, "praxis: comando desconhecido %q\n\nExecute 'praxis help' para listar os comandos disponíveis.\n", subcmd)
@@ -221,7 +223,7 @@ func writeGeneralHelp(w io.Writer) {
 Uso:
   praxis [opções globais] <comando> [opções do comando]
 
-Comandos disponíveis (Fase 1.5B.2):
+Comandos disponíveis (Fase 1.5C):
   help [comando]       Exibe instruções de uso gerais ou de um comando específico
   version              Exibe versão, revisão, runtime Go e plataforma
   project              Cadastra e lista projetos autorizados (add, list)
@@ -230,6 +232,7 @@ Comandos disponíveis (Fase 1.5B.2):
   isolation            Verifica mecanismos reais de isolamento de processos Linux no host
   confinement-test     Executa suíte adversarial de confinamento com recursos artificiais
   provider-experiment  Executa experimento mínimo supervisionado via transporte CLI real
+  self-contribute      Executa primeira contribuição real N2 no Project Self (com dry-run)
   demo                 Executa demonstração híbrida offline (ferramentas + provedor simulado)
   demo-persistent      Executa demonstração completa em SQLite descartável + worktree + authz
   demo-validate        Executa demonstração de validação independente, AST e evidências
