@@ -37,25 +37,31 @@ O orquestrador autônomo é um assistente secundário ao trabalho humano, nunca 
 - Se o estado real da cota for `Desconhecido`, aplica-se o **teto conservador de turnos/tempo** definido pelo usuário.
 
 ### 2.4. Consumo Proporcional ao Custo Relativo de Tokens e Esforço
-Mesmo sem valores monetários exatos da API interna do provedor, sabe-se que:
-- Prompts extensos, contextos acumulados em sessões longas e níveis elevados de raciocínio (`--effort high|xhigh|max` ou modelos topo de linha) consomem significativamente mais franquia do que modelos leves (`flash` / `low`).
+O **custo relativo real entre modelos e níveis de esforço deverá ser avaliado empiricamente** conforme evidências forem coletadas em uso autorizado — sem adotar tabelas arbitrárias ou multiplicadores inventados.
 - **Políticas de contenção planejadas:**
-  - Preferir modelos mais leves para triagem, formatação de planos simples ou tarefas localizadas, reservando modelos mais pesados apenas para arquitetura complexa ou depuração difícil.
+  - Preferir modelos mais leves quando validados empiricamente para triagem, formatação de planos simples ou tarefas localizadas, reservando modelos mais pesados apenas para arquitetura complexa ou depuração difícil.
   - Compactar/encerrar sessões extensas em vez de reenviar histórico irrelevante a cada turno.
   - Executar 100% das verificações determinísticas fora do LLM.
 
 ---
 
-## 3. Estados Epistemológicos da Cota `[PROPOSTO]`
+## 3. Separação entre Condição Financeira e Estado de Cota `[CONFIRMADO]`
 
-Para evitar decisões baseadas em falsas certezas, cada Pool de Cota manterá um estado explícito de confiabilidade da informação:
+**Condição financeira desconhecida** e **cota desconhecida** são estados distintos e nunca devem ser fundidos:
+
+- **Condição financeira desconhecida / não verificada:** Significa que não há garantia confiável de que a execução ocorrerá sem cobrança adicional ou API paga. **Ação obrigatória:** bloquear qualquer inferência real (*fail-closed*).
+- **Cota desconhecida / indisponível (com condição financeira comprovadamente segura):** Significa que está confirmado que não há risco de faturamento extra, mas o saldo restante na franquia (5h/semanal) não é reportado pelo provedor. **Ação obrigatória:** operar apenas sob orçamento conservador local autorizado pelo usuário e pausar ao primeiro sinal de limite.
+
+### Estados Epistemológicos da Cota `[PROPOSTO]`
+
+Para evitar decisões baseadas em falsas certezas, cada Pool de Cota manterá um estado explícito de confiabilidade da informação (sempre subordinado à verificação prévia da condição financeira):
 
 | Estado | Definição | Comportamento do Orquestrador |
 | :--- | :--- | :--- |
 | **`OBSERVADO`** | O protocolo/CLI forneceu dado estruturado recente e validado sobre uso/disponibilidade ou bloqueio explícito. | Opera respeitando o limite real menos a reserva manual. |
 | **`ESTIMADO_LOCALMENTE`** | Sem leitura direta de saldo no provedor; o Praxis contabiliza localmente turnos, duração e tokens reportados/estimados dentro das janelas de 5h e 7 dias. | Aplica tetos conservadores definidos pelo usuário na configuração local. |
 | **`DESATUALIZADO` (*Stale*)** | Houve uso externo manual pelo usuário fora do Praxis ou decorreu tempo sem telemetria confiável. | Reduz concorrência a 1, aplica cautela extra e trata qualquer erro de limite como atualização imediata de bloqueio. |
-| **`DESCONHECIDO` / `INDISPONÍVEL`** | Não há histórico local suficiente nem informação do provedor, ou há ambiguidade sobre o método/plano ativo. | Se a segurança financeira for ambígua: **suspende (`fail-closed`)**. Se o método gratuito/fixo estiver confirmado mas o saldo for desconhecido: permite apenas execução estritamente limitada pelo orçamento mínimo seguro autorizado pelo usuário. |
+| **`DESCONHECIDO` / `INDISPONÍVEL`** | Sem histórico local suficiente nem saldo reportado pelo provedor, assumindo condição financeira já comprovada. | Permite execução apenas dentro do orçamento mínimo conservador autorizado pelo usuário; se a condição financeira também for desconhecida, a inferência é bloqueada. |
 
 ---
 

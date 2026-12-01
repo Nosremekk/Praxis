@@ -45,6 +45,7 @@ Após o término do turno do agente e antes de aprovar qualquer resultado, códi
    - Inserção de instruções de evasão como `t.Skip`, `t.SkipNow`, `.skip`, `@pytest.mark.skip`, `#[ignore]` ou tags de build que excluam testes da execução padrão.
    - Redução na contagem total de casos de teste efetivamente executados no relatório JSON do executor de testes (ex.: `go test -json ./...`) em comparação ao baseline.
    - Sinais heurísticos determinísticos de enfraquecimento (ex.: remoção líquida de asserções/verificações de erro em testes existentes sem adição equivalente, ou substituição de testes reais por blocos vazios).
+   - **Limite epistemológico (`[CONFIRMADO]`):** Heurísticas de detecção de adulteração de testes reduzem significativamente o risco de *reward hacking*, mas **não constituem prova absoluta de correção** nem substituem revisão humana em mudanças críticas ou alterações no próprio núcleo de segurança e validação.
 
 ### Etapa 3 — Execução Independente de Testes e Verificadores
 O próprio binário `praxis` executa os comandos de verificação configurados para o projeto (por exemplo, em projetos Go: `gofmt -l .`, `go vet ./...`, `go test -json ./...`, `go test -race ./...`, `go build ./...`):

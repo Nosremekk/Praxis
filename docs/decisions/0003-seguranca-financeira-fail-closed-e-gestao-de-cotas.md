@@ -21,7 +21,7 @@ Inventar endpoints não oficiais violaria tanto o rigor técnico quanto potencia
 3. **Ausência de Invenção:** Nenhuma URL não documentada, fórmula fictícia ou scraping será criado para simular leitura de saldo. Estados não verificáveis serão representados explicitamente como `desconhecido`, `indisponível` ou `desatualizado`.
 
 ### Proposto
-1. **Sanitização Determinística de Ambiente:** Subprocessos de agentes serão iniciados com ambiente limpo (`env` explícito), removendo chaves de API pagas ou credenciais ADC não autorizadas.
+1. **Sanitização Determinística de Ambiente:** Subprocessos de agentes serão iniciados com ambiente mínimo construído por allowlist, excluindo chaves de API pagas ou credenciais ADC não autorizadas — reconhecendo explicitamente que a sanitização de variáveis **não comprova, isoladamente, ausência de cobrança adicional** (ex.: arquivos locais de credenciais ou plano ativo no provedor).
 2. **Modelo Multidimensional de Cotas:** Estruturar o gestor futuro de cotas considerando:
    - Limites de janela curta (**5 horas**) e janela longa (**semanal**);
    - **Pools compartilhados de modelos** configuráveis pelo usuário;

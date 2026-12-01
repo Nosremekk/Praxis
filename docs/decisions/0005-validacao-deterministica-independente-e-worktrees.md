@@ -17,7 +17,7 @@ Agentes de código podem declarar sucesso incorretamente ou contornar falhas rem
 3. **Revisão Humana Obrigatória na Falta de Automação:** Sempre que não houver suíte automatizada suficiente para comprovar a correção da mudança, o sistema bloqueará integração autônoma e solicitará revisão humana.
 
 ### Proposto
-1. **Isolamento via `git worktree`:** Toda tarefa de nível N2 ou superior operará em uma `git worktree` dedicada, facilitando descarte limpo, inspeção forense e comparação exata com o commit base.
+1. **Separação Operacional via `git worktree`:** Toda tarefa de nível N2 ou superior operará em uma `git worktree` dedicada para separação operacional, descarte limpo, inspeção forense e comparação exata com o commit base — reconhecendo explicitamente que `git worktree` **não é um sandbox de segurança** e deve ser combinado a confinamento real de processo/SO.
 2. **Verificação Pré/Pós e Anti-Adulteração:** O validador registrará o baseline antes das alterações, executará independentemente os testes após a mudança preservando `exit codes` e logs completos, comparará contagens/resultados pré e pós, e sinalizará qualquer remoção/skip/enfraquecimento de testes ou modificação não autorizada em configurações de teste.
 
 ### Pendente

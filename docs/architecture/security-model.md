@@ -31,11 +31,12 @@ Isso comprova um risco concreto: se o ambiente do host possuir variáveis como `
 
 ### 2.2. Controles Mandatórios
 1. **Lista de Permissão Explícita de Autenticação (`Allowlist`):** O usuário declara explicitamente qual modalidade está autorizada (ex.: apenas assinatura pré-paga/plano fixo via `oauth-personal`). Métodos não listados são bloqueados.
-2. **Higienização de Ambiente de Subprocessos (`[PROPOSTO]`):** Ao iniciar subprocessos de agentes (`agy`, `codex`, etc.), o Praxis construirá um vetor explícito e mínimo de variáveis de ambiente (`cmd.Env`), removendo por padrão variáveis associadas a chaves pagas ou credenciais de nuvem (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`, etc.), salvo autorização específica documentada pelo usuário.
+2. **Higienização de Ambiente de Subprocessos (`[PROPOSTO]`):** Ao iniciar subprocessos de agentes (`agy`, `codex`, etc.), o Praxis construirá um vetor explícito e mínimo de variáveis de ambiente (`cmd.Env`) a partir de uma allowlist, excluindo variáveis associadas a chaves pagas ou credenciais de nuvem (`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`, etc.). **Ressalva crítica:** sanitizar variáveis de ambiente reduz vazamento acidental, mas **não comprova, isoladamente, ausência de cobrança adicional** (por exemplo, arquivos de configuração/ADC em disco ou perfil autenticado no fornecedor podem ainda acionar faturamento).
 3. **Proibição de Fallback Pago:** Se a cota do método autorizado se esgotar ou falhar, o Praxis **pausa a fila**. Jamais alterna para chave de API paga ou outro provedor faturado por token.
 4. **Proibição de Compra ou Expansão de Créditos:** O Praxis não interagirá com fluxos de billing, upgrade de plano ou aquisição automática de créditos adicionais.
-5. **Suspensão Preventiva (*Fail-Closed*):** Sempre que o estado de autenticação, o método ativo ou a condição financeira não puder ser confirmado com segurança antes do despacho de uma tarefa, a execução é bloqueada e marcada para verificação humana.
-6. **Conformidade com Termos de Uso:** É vedado qualquer mecanismo de contorno artificial de limites (como rotação automatizada não autorizada de contas pessoais ou scraping abusivo).
+5. **Suspensão Preventiva (*Fail-Closed*):** A **ausência de informações financeiras confiáveis bloqueia obrigatoriamente qualquer inferência real**. Sempre que o estado financeiro não estiver comprovadamente seguro antes do despacho, a execução é bloqueada e marcada para verificação humana.
+6. **Proteção do Núcleo Crítico contra Automodificação (`[CONFIRMADO]`):** O núcleo de segurança/políticas, o validador independente e quaisquer mecanismos futuros de atualização/promoção **não poderão ser modificados e promovidos autonomamente sem aprovação humana explícita**.
+7. **Conformidade com Termos de Uso:** É vedado qualquer mecanismo de contorno artificial de limites (como rotação automatizada não autorizada de contas pessoais ou scraping abusivo).
 
 ---
 
@@ -79,7 +80,7 @@ Além do nível padrão do projeto (por exemplo, operar rotineiramente em **Nív
 
 ## 6. Isolamento Operacional e Proteção do Host `[PROPOSTO]`
 
-1. **Isolamento de Workspace (`git worktree`):** Agentes em Nível 2+ nunca trabalharão diretamente na árvore de trabalho principal onde o usuário ou outras tarefas operam. Cada tarefa ativa receberá uma `worktree` dedicada em diretório controlado.
+1. **Separação Operacional de Workspace (`git worktree`):** Agentes em Nível 2+ nunca trabalharão diretamente na árvore de trabalho principal onde o usuário ou outras tarefas operam. Cada tarefa ativa receberá uma `worktree` dedicada em diretório controlado. **Importante:** `git worktree` oferece apenas **separação operacional** de arquivos/branches — **não constitui sandbox de segurança** (um processo filho ainda pode acessar outros caminhos do host se não houver confinamento em nível de SO/sandbox).
 2. **Defesa em Profundidade para Subprocessos:**
    - Uso do modo `--sandbox` nativo do provedor (quando disponível e validado no `agy`), combinado a controles impostos pelo próprio Praxis fora do agente.
    - Nunca utilizar `--dangerously-skip-permissions`.

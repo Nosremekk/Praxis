@@ -11,14 +11,20 @@ Este documento registra as questões arquiteturais, técnicas, operacionais e de
   - *Impacto:* Define termos de distribuição e compatibilidade futura com bibliotecas de terceiros.
   - *Resolução necessária:* Decisão e aprovação explícita do proprietário antes da publicação externa ou adição do arquivo `LICENSE`.
 
+- **OQ-11 — Conformidade Formal com Termos de Uso para Automação via ACP/CLI:**
+  - *Questão:* O plano/contrato vigente do Antigravity CLI do proprietário permite automação supervisionada local (Project Self via `agy acp`) e/ou execução noturna desassistida em VPS utilizando autenticação de conta pessoal OAuth, sem risco de violação de ToS?
+  - *Impacto:* Bloqueia habilitação de execução real contínua em conta OAuth (ver levantamento em `experiments/acp/phase-1.1/README.md`).
+  - *Resolução necessária:* Revisão direta pelo proprietário dos Termos de Uso oficiais vigentes do plano contratado.
+
 ---
 
 ## 2. Protocolo ACP e Integração com Antigravity CLI
 
 - **OQ-02 — Especificação Completa dos Métodos ACP Pós-`initialize`:**
-  - *Questão:* Quais são os nomes exatos de métodos JSON-RPC, schemas de parâmetros e notificações do `agy acp` (`1.5.20`) para criar sessão, enviar prompt, receber eventos de streaming, aprovar/negar ferramentas (*tool calls*) e encerrar sessão?
+  - *Status parcial (Fase 1.1):* Validados offline no `agy 1.5.21`: framing NDJSON, downgrade negociado de `protocolVersion`, fechamento limpo por EOF, erro `-32601` para método desconhecido e **respostas concorrentes fora de ordem** (exige correlação por `id`).
+  - *Questão remanescente:* Quais são os schemas reais no `agy` para `session/new`, `session/prompt`, `session/update`, aprovação de ferramentas (*tool calls*), `session/cancel` e `session/close`?
   - *Impacto:* Bloqueia a implementação real do adaptador ACP.
-  - *Plano de resolução:* Experimentos mínimos controlados e documentados na Fase 1.1.
+  - *Plano de resolução:* Experimentos preparados (`EXP-P1` a `EXP-P5` em `experiments/acp/phase-1.1/README.md`), aguardando aprovação explícita do proprietário.
 
 - **OQ-03 — Mediação de Permissões de Ferramentas via ACP vs. `--mode` na CLI:**
   - *Questão:* O servidor `agy acp` delega pedidos de permissão de escrita/execução de comandos ao cliente JSON-RPC (permitindo que o Praxis aplique determinísticamente os níveis N0–N5 por chamada), ou depende apenas das políticas internas/`--sandbox`? E como os modos `--mode plan|accept-edits|auto` da CLI interagem com `--sandbox`?
