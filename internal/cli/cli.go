@@ -115,6 +115,10 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return runDemoPersistent(subargs, stdout, stderr)
 	case "demo-validate":
 		return runDemoValidate(subargs, stdout, stderr)
+	case "demo-self":
+		return runDemoSelf(subargs, stdout, stderr)
+	case "confinement-test":
+		return runConfinementTest(subargs, stdout, stderr)
 	case "project":
 		return runProject(subargs, dbPath, stdout, stderr, logger)
 	case "task":
@@ -215,16 +219,18 @@ func writeGeneralHelp(w io.Writer) {
 Uso:
   praxis [opções globais] <comando> [opções do comando]
 
-Comandos disponíveis (Fase 1.3):
-  help [comando]   Exibe instruções de uso gerais ou de um comando específico
-  version          Exibe versão, revisão, runtime Go e plataforma
-  project          Cadastra e lista projetos autorizados (add, list)
-  task             Gerencia tarefas determinísticas (create, list, run, show)
-  recover          Recupera com segurança tarefas interrompidas após reinicialização
-  isolation        Verifica mecanismos reais de isolamento de processos Linux no host
-  demo             Executa demonstração híbrida offline (ferramentas + provedor simulado)
-  demo-persistent  Executa demonstração completa em SQLite descartável + worktree + authz
-  demo-validate    Executa demonstração de validação independente, AST e evidências
+Comandos disponíveis (Fase 1.5A):
+  help [comando]    Exibe instruções de uso gerais ou de um comando específico
+  version           Exibe versão, revisão, runtime Go e plataforma
+  project           Cadastra e lista projetos autorizados (add, list)
+  task              Gerencia tarefas determinísticas (create, list, run, show)
+  recover           Recupera com segurança tarefas interrompidas após reinicialização
+  isolation         Verifica mecanismos reais de isolamento de processos Linux no host
+  confinement-test  Executa suíte adversarial de confinamento com recursos artificiais
+  demo              Executa demonstração híbrida offline (ferramentas + provedor simulado)
+  demo-persistent   Executa demonstração completa em SQLite descartável + worktree + authz
+  demo-validate     Executa demonstração de validação independente, AST e evidências
+  demo-self         Executa primeiro ciclo supervisionado do Project Self (cópia descartável)
 
 Opções globais:
   -config <arquivo>       Caminho opcional para arquivo JSON de configuração

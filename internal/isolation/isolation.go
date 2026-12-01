@@ -106,7 +106,8 @@ func Require(rep ProbeReport, required Level) error {
 
 // WrapBwrap constrói a linha de comando confinada com Bubblewrap (mounts ro do sistema,
 // bind restrito ao workDir, rede isolada --unshare-net e encerramento com pai).
-func WrapBwrap(bwrapPath, workDir, executable string, args []string) (string, []string, error) {
+// Diretórios adicionais em roBinds são montados estritamente em modo somente leitura (--ro-bind).
+func WrapBwrap(bwrapPath, workDir, executable string, args []string, roBinds ...string) (string, []string, error) {
 	if strings.TrimSpace(bwrapPath) == "" {
 		return "", nil, fmt.Errorf("%w: empty bwrap path", ErrIsolationUnavailable)
 	}
@@ -121,6 +122,15 @@ func WrapBwrap(bwrapPath, workDir, executable string, args []string) (string, []
 	for _, sysDir := range []string{"/usr", "/bin", "/lib", "/lib64", "/etc/alternatives"} {
 		if _, err := os.Stat(sysDir); err == nil {
 			bwrapArgs = append(bwrapArgs, "--ro-bind", sysDir, sysDir)
+		}
+	}
+	for _, ro := range roBinds {
+		clean := strings.TrimSpace(ro)
+		if clean == "" {
+			continue
+		}
+		if _, err := os.Stat(clean); err == nil {
+			bwrapArgs = append(bwrapArgs, "--ro-bind", clean, clean)
 		}
 	}
 	bwrapArgs = append(bwrapArgs,

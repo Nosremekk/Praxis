@@ -44,3 +44,18 @@ func TestProbeRunsDeterministically(t *testing.T) {
 		t.Fatalf("expected diagnostic details populated in ProbeReport: %+v", rep)
 	}
 }
+
+func TestConfinementSuiteReportsTruthfully(t *testing.T) {
+	t.Parallel()
+
+	rep, err := RunConfinementSuite(context.Background())
+	if err != nil {
+		t.Fatalf("RunConfinementSuite error: %v", err)
+	}
+	if len(rep.Checks) != 11 {
+		t.Fatalf("expected 11 confinement checks, got %d", len(rep.Checks))
+	}
+	if !rep.AllExecutedOK {
+		t.Fatalf("expected all executed confinement checks to pass, got %+v", rep.Checks)
+	}
+}

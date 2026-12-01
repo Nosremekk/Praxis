@@ -175,6 +175,9 @@ func TestRunPersistentCLIFlowAndDemo(t *testing.T) {
 	if out, e, c := runStep("demo-validate"); c != ExitOK || !strings.Contains(out, "verdict=rejected") || !strings.Contains(out, "rejected_tampered=true") {
 		t.Fatalf("demo-validate failed: code=%d out=%s err=%s", c, out, e)
 	}
+	if out, e, c := runStep("confinement-test"); c != ExitOK || !strings.Contains(out, "descendant_process_termination") {
+		t.Fatalf("confinement-test failed: code=%d out=%s err=%s", c, out, e)
+	}
 }
 
 func TestRunErrorCases(t *testing.T) {
