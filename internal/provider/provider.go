@@ -91,6 +91,9 @@ const (
 	ErrKindExecutionFailed        ErrorKind = "execution_failed"
 	ErrKindInvalidResult          ErrorKind = "invalid_result"
 	ErrKindUnavailable            ErrorKind = "unavailable"
+	ErrKindModelUnavailable       ErrorKind = "model_unavailable"
+	ErrKindInvalidArgument        ErrorKind = "invalid_argument"
+	ErrKindSandboxInitFailed      ErrorKind = "sandbox_init_failed"
 )
 
 // ProviderError encapsula um erro classificado originado da camada de fornecedores.

@@ -531,6 +531,7 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 	}
 	implCfg.Authority = auth
 	implCfg.Financial = finStatus
+	implCfg.EvidenceDir = filepath.Join(tmpRoot, "evidence")
 
 	var docPolVal validator.DocValidationPolicy
 	if docPolicy != nil {
@@ -580,6 +581,9 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 		rep.StageTimings = timings
 		rep.FailureClass = selfcycle.ClassifyCycleFailure(cycleErr, nil, capturedMeta)
 		rep.Error = cycleErr.Error()
+		if capturedMeta != nil && capturedMeta.DiagnosticEvidencePath != "" {
+			rep.EvidenceDir = filepath.Dir(capturedMeta.DiagnosticEvidencePath)
+		}
 		_ = encodeJSONIndented(stdout, rep)
 		return ExitError
 	}

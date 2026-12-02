@@ -197,6 +197,7 @@ type ProviderImplementerConfig struct {
 	Limits              isolation.ResourceLimits
 	DisableSELinux      bool
 	ConfinementEvidence *ConfinementEvidence
+	EvidenceDir         string                // opcional: persiste diagnóstico sanitizado em caso de falha do provedor
 	TelemetryOut        *ImplementerTelemetry // opcional: recebe métricas/limpeza do container e durações de etapa
 }
 
@@ -343,28 +344,51 @@ func NewProviderImplementer(cfg ProviderImplementerConfig, outMeta **provider.CL
 		if provVer == "" {
 			provVer = "unknown"
 		}
-		if outMeta != nil {
-			meta := buildMetaFromOutcome(provID, provVer, execMode, cfg.Model, outcome)
-			*outMeta = &meta
-		}
+
 		if runErr != nil {
-			return fmt.Errorf("backend run failed (exit=%d cleaned=%t): %w", outcome.ExitCode, outcome.CleanedUp, runErr)
+			wsState := checkWorktreeCleanState(worktreeDir)
+			meta := buildMetaFromOutcome(provID, provVer, execMode, cfg.Model, outcome, runErr, wsState)
+			if strings.TrimSpace(cfg.EvidenceDir) != "" {
+				if diagPath, wErr := saveProviderFailureDiagnostic(cfg.EvidenceDir, cfg.TaskID, meta); wErr == nil {
+					meta.DiagnosticEvidencePath = diagPath
+				}
+			}
+			if outMeta != nil {
+				*outMeta = &meta
+			}
+			if meta.ProviderErrorMessage != "" {
+				return fmt.Errorf("backend run failed (exit=%d kind=%s cleaned=%t): %s", outcome.ExitCode, meta.ErrorKind, outcome.CleanedUp, meta.ProviderErrorMessage)
+			}
+			return fmt.Errorf("backend run failed (exit=%d kind=%s cleaned=%t): %w", outcome.ExitCode, meta.ErrorKind, outcome.CleanedUp, runErr)
 		}
 
 		// 6. Sincroniza alterações (incluindo exclusões) da cópia exportada de volta para
 		// a worktree candidata com validação estrita contra symlinks, hardlinks, especiais e limites.
 		syncStart := time.Now()
 		if err := syncExportBackToWorktree(exportDir, worktreeDir); err != nil {
+			if outMeta != nil {
+				meta := buildMetaFromOutcome(provID, provVer, execMode, cfg.Model, outcome, err, "unknown")
+				meta.FailureStage = "workspace_sync"
+				*outMeta = &meta
+			}
 			return fmt.Errorf("sync exported workspace back to candidate worktree: %w", err)
 		}
 		if cfg.TelemetryOut != nil {
 			cfg.TelemetryOut.SyncDur = time.Since(syncStart)
 		}
+		if outMeta != nil {
+			wsState := checkWorktreeCleanState(worktreeDir)
+			meta := buildMetaFromOutcome(provID, provVer, execMode, cfg.Model, outcome, nil, wsState)
+			*outMeta = &meta
+		}
 		return nil
 	}
 }
 
-func buildMetaFromOutcome(providerID, providerVersion, requestedMode, requestedModel string, outcome isolation.ExecutionOutcome) provider.CLIExecutionMetadata {
+func buildMetaFromOutcome(providerID, providerVersion, requestedMode, requestedModel string, outcome isolation.ExecutionOutcome, runErr error, workspaceState string) provider.CLIExecutionMetadata {
+	if workspaceState == "" {
+		workspaceState = "unknown"
+	}
 	effectiveMode := "unknown"
 	lowerErr := strings.ToLower(outcome.Stderr)
 	if strings.Contains(lowerErr, "has no effect") && strings.Contains(lowerErr, "--mode") {
@@ -378,6 +402,9 @@ func buildMetaFromOutcome(providerID, providerVersion, requestedMode, requestedM
 		ObservedModel:            "unknown",
 		ProviderStatus:           "unknown",
 		UsageObserved:            "unavailable",
+		TokenUsageState:          "not_observed",
+		WorkspaceState:           workspaceState,
+		WorkspaceClean:           workspaceState == "clean",
 		ToolInvocationsObserved:  "unknown",
 		NoEditToolsExecutedState: "unknown",
 		Mode: provider.ModeEnforcementStatus{
@@ -413,11 +440,66 @@ func buildMetaFromOutcome(providerID, providerVersion, requestedMode, requestedM
 				if json.Unmarshal(b, &u) == nil {
 					u.Available = true
 					meta.Tokens = u
+					if u.InputTokens == 0 && u.OutputTokens == 0 && u.ThinkingTokens == 0 && u.CacheReadTokens == 0 && u.TotalTokens == 0 {
+						meta.TokenUsageState = "reported_zero"
+					} else {
+						meta.TokenUsageState = "reported"
+					}
 				}
 			}
 		}
 	}
+
+	if runErr != nil || outcome.ExitCode != 0 || strings.EqualFold(meta.ProviderStatus, "ERROR") {
+		provMsg, errFields, stderrPrev, stderrTrunc := provider.ExtractStructuredErrorDiagnostics(outcome.Stdout, outcome.Stderr)
+		meta.FailureStage = "backend_run"
+		meta.ErrorKind = provider.ClassifyProviderDiagnosticError(runErr, outcome.Stdout, outcome.Stderr)
+		meta.ProviderErrorMessage = provMsg
+		meta.ProviderErrorFields = errFields
+		meta.StderrPreview = stderrPrev
+		meta.StderrTruncated = stderrTrunc
+		if !meta.JSONStructured && strings.TrimSpace(outcome.Stdout) != "" {
+			stdoutPrev, stdoutTrunc := provider.SanitizeDiagnosticText(outcome.Stdout, 1024)
+			meta.StdoutPreview = stdoutPrev
+			meta.StdoutTruncated = stdoutTrunc
+		}
+	}
 	return meta
+}
+
+func checkWorktreeCleanState(worktreeDir string) string {
+	if strings.TrimSpace(worktreeDir) == "" {
+		return "unknown"
+	}
+	cmd := exec.Command("git", "status", "--porcelain")
+	cmd.Dir = worktreeDir
+	out, err := cmd.Output()
+	if err != nil {
+		return "unknown"
+	}
+	if strings.TrimSpace(string(out)) == "" {
+		return "clean"
+	}
+	return "modified"
+}
+
+func saveProviderFailureDiagnostic(evidenceDir, taskID string, meta provider.CLIExecutionMetadata) (string, error) {
+	if err := os.MkdirAll(evidenceDir, 0o700); err != nil {
+		return "", err
+	}
+	safeTask := strings.NewReplacer("/", "_", "\\", "_", "..", "_").Replace(strings.TrimSpace(taskID))
+	if safeTask == "" {
+		safeTask = "task"
+	}
+	path := filepath.Join(evidenceDir, fmt.Sprintf("provider-failure-%s.json", safeTask))
+	raw, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
 // exportWorkspaceWithoutGit exporta a cópia descartável do workspace sem metadados .git.

@@ -493,7 +493,7 @@ func TestClassifyCycleFailure_AndTelemetryFields(t *testing.T) {
 		ExitCode:  0,
 		CleanedUp: true,
 		Stdout:    `{"status":"SUCCESS","num_turns":1,"usage":{"input_tokens":18288,"output_tokens":605,"thinking_tokens":140,"cache_read_tokens":21482,"total_tokens":18893}}`,
-	})
+	}, nil, "modified")
 	if meta.ProviderVersion != "1.5.22" || meta.Mode.Requested != "accept-edits" || meta.Mode.Effective != "unknown" {
 		t.Fatalf("unexpected telemetry meta: ver=%q mode=%+v", meta.ProviderVersion, meta.Mode)
 	}

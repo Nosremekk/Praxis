@@ -105,9 +105,11 @@ type CLIExecutionMetadata struct {
 	TotalDuration            string                    `json:"total_duration,omitempty"`
 	NumTurns                 int                       `json:"num_turns,omitempty"`
 	UsageObserved            string                    `json:"usage_observed"`
+	TokenUsageState          string                    `json:"token_usage_state,omitempty"` // "reported", "reported_zero", "not_observed"
 	Tokens                   CLITokenUsage             `json:"tokens"`
 	JSONStructured           bool                      `json:"json_structured"`
 	WorkspaceClean           bool                      `json:"workspace_clean"`
+	WorkspaceState           string                    `json:"workspace_state,omitempty"` // "clean", "modified", "unknown"
 	ToolInvocationsObserved  string                    `json:"tool_invocations_observed"`
 	NoEditToolsExecutedState string                    `json:"no_edit_tools_executed_state"`
 	Mode                     ModeEnforcementStatus     `json:"mode"`
@@ -115,6 +117,9 @@ type CLIExecutionMetadata struct {
 	ExitCode                 int                       `json:"exit_code"`
 	FailureStage             string                    `json:"failure_stage,omitempty"`
 	ErrorKind                ErrorKind                 `json:"error_kind,omitempty"`
+	ProviderErrorMessage     string                    `json:"provider_error_message,omitempty"`
+	ProviderErrorFields      map[string]string         `json:"provider_error_fields,omitempty"`
+	DiagnosticEvidencePath   string                    `json:"diagnostic_evidence_path,omitempty"`
 	StderrPreview            string                    `json:"stderr_preview,omitempty"`
 	StderrTruncated          bool                      `json:"stderr_truncated"`
 	StdoutPreview            string                    `json:"stdout_preview,omitempty"`
@@ -987,6 +992,112 @@ func withBoundedTimeout(ctx context.Context, d time.Duration) (context.Context, 
 		}
 	}
 	return context.WithTimeout(ctx, d)
+}
+
+// ClassifyProviderDiagnosticError classifica deterministicamente falhas de execução do provedor
+// em categorias canônicas a partir do erro de processo e das mensagens sanitizadas de stdout/stderr.
+func ClassifyProviderDiagnosticError(runErr error, stdout, stderr string) ErrorKind {
+	if errors.Is(runErr, context.DeadlineExceeded) {
+		return ErrKindTimeout
+	}
+	if errors.Is(runErr, context.Canceled) {
+		return ErrKindCanceled
+	}
+	combined := strings.ToLower(stderr + "\n" + stdout)
+	switch {
+	case strings.Contains(combined, "quota") || strings.Contains(combined, "rate limit") ||
+		strings.Contains(combined, "resource_exhausted") || strings.Contains(combined, "too many requests") ||
+		strings.Contains(combined, "limit exceeded") || strings.Contains(combined, "429"):
+		return ErrKindQuotaExhausted
+	case strings.Contains(combined, "billing") || strings.Contains(combined, "ai credits") ||
+		strings.Contains(combined, "payment required") || strings.Contains(combined, "402"):
+		return ErrKindFinancialBlocked
+	case strings.Contains(combined, "unauthenticated") || strings.Contains(combined, "login required") ||
+		strings.Contains(combined, "not authenticated") || strings.Contains(combined, "invalid credentials") ||
+		strings.Contains(combined, "unauthorized") || strings.Contains(combined, "api key"):
+		return ErrKindAuthRequired
+	case strings.Contains(combined, "model not found") || strings.Contains(combined, "unknown model") ||
+		strings.Contains(combined, "model unavailable") || strings.Contains(combined, "unsupported model") ||
+		strings.Contains(combined, "invalid model"):
+		return ErrKindModelUnavailable
+	case strings.Contains(combined, "unknown flag") || strings.Contains(combined, "flag provided but not defined") ||
+		strings.Contains(combined, "invalid flag") || strings.Contains(combined, "invalid argument") ||
+		strings.Contains(combined, "bad flag"):
+		return ErrKindInvalidArgument
+	case strings.Contains(combined, "sandbox") && (strings.Contains(combined, "init") ||
+		strings.Contains(combined, "failed") || strings.Contains(combined, "namespace") ||
+		strings.Contains(combined, "bwrap") || strings.Contains(combined, "seccomp") ||
+		strings.Contains(combined, "permission denied")):
+		return ErrKindSandboxInitFailed
+	default:
+		return ErrKindExecutionFailed
+	}
+}
+
+// ExtractStructuredErrorDiagnostics extrai de forma determinística e sanitizada apenas campos
+// diagnósticos seguros do JSON de erro do provedor e a prévia do stderr, sem expor prompts,
+// respostas completas, conteúdo do projeto ou credenciais.
+func ExtractStructuredErrorDiagnostics(stdout, stderr string) (providerMsg string, errorFields map[string]string, stderrPreview string, stderrTruncated bool) {
+	stderrPreview, stderrTruncated = SanitizeDiagnosticText(stderr, DefaultDiagnosticPreviewMax)
+
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &raw); err == nil && len(raw) > 0 {
+		fields := make(map[string]string)
+		allowKeys := []string{
+			"status", "error", "message", "reason", "detail", "details",
+			"code", "type", "error_code", "error_type", "subtype", "stop_reason",
+		}
+		for _, k := range allowKeys {
+			v, ok := raw[k]
+			if !ok || v == nil {
+				continue
+			}
+			switch tv := v.(type) {
+			case string:
+				if s, _ := SanitizeDiagnosticText(tv, 512); s != "" {
+					fields[k] = s
+				}
+			case float64:
+				fields[k] = fmt.Sprintf("%g", tv)
+			case bool:
+				fields[k] = fmt.Sprintf("%t", tv)
+			case map[string]any:
+				for _, nk := range []string{"message", "code", "status", "type", "reason", "detail"} {
+					if nv, nok := tv[nk]; nok && nv != nil {
+						var ns string
+						switch ntv := nv.(type) {
+						case string:
+							ns, _ = SanitizeDiagnosticText(ntv, 512)
+						case float64:
+							ns = fmt.Sprintf("%g", ntv)
+						}
+						if ns != "" {
+							fields[k+"."+nk] = ns
+						}
+					}
+				}
+			}
+		}
+		if len(fields) > 0 {
+			errorFields = fields
+		}
+		for _, primary := range []string{"error.message", "error", "message", "reason", "detail", "details", "error.reason"} {
+			if msg := strings.TrimSpace(fields[primary]); msg != "" {
+				providerMsg = msg
+				break
+			}
+		}
+	}
+
+	if providerMsg == "" && stderrPreview != "" {
+		for _, line := range strings.Split(stderrPreview, "\n") {
+			if t := strings.TrimSpace(line); t != "" {
+				providerMsg, _ = SanitizeDiagnosticText(t, 512)
+				break
+			}
+		}
+	}
+	return providerMsg, errorFields, stderrPreview, stderrTruncated
 }
 
 func classifyProcessErr(ctx context.Context, runErr error, combined string) ErrorKind {
