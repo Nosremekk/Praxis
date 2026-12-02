@@ -106,6 +106,20 @@ Evidências reais inspecionadas diretamente em `/tmp/praxis-self-real-1206288287
   - **Não assumir** que `cache_read_tokens` deva ser subtraído de `total_tokens` (preservar integralmente os valores brutos reportados pelo fornecedor).
   - **Não assumir** que o cache foi necessariamente causado pela reutilização de uma sessão específica.
 
+### Fase 1.5G.6 / 1.5G.7 — Recuperação Determinística e Aprovação Técnica do Primeiro Candidato Real
+Histórico completo do primeiro ciclo real de desenvolvimento supervisionado (`self-task-real-001` → `self-task-real-001-reval`, **aguardando promoção humana; ainda não integrado à `main`**):
+- **Implementação original:** produzida uma única vez por agente real (`antigravity-cli` `1.5.22`, `podman_rootless`, modelo solicitado `gemini-4-hydrogen-low`, modelo efetivamente observado `unknown`), alterando exclusivamente `internal/version/version.go` (`Info.Short()`) e `internal/version/version_test.go` (`TestInfoShort`), SHA-256 do diff `332a7ecbbed9cbe17b35e6355e03d825fcabcebea84905a27138f3d75e4cc39b`.
+- **Rejeição histórica 1 (baseline `349e93d`, manifesto `356cb619805b...`):** `verdict: rejected`, `failure_class: validation_failure` — falha no teste pré-existente `internal/cli/provider_experiment_test.go:159` em `go test -race` (`1m30.8s`). Corrigida estabilidade de testes em `internal/cli` no commit `99c18b9`.
+- **Rejeição histórica 2 (baseline `0baeb5a`, revalidação determinística 1, `0` novas inferências):** `verdict: rejected` — `185/186` testes aprovados (`TestInfoShort`, `gofmt`, `go vet`, `race` e `build` aprovados), 1 falha em `internal/provider::TestAntigravityCLI_ModeIgnoredWarningAndBlocking` (`1m39.3s`). Causa comprovada por reprodução direta dentro do Bubblewrap: corrida Linux `ETXTBSY` (`fork/exec .../fake-agy: text file busy`) em testes `t.Parallel()` que escrevem scripts temporários. Corrigida em `internal/provider` e `internal/isolation`, com preservação sanitizada de diagnósticos de falhas no parser incremental (commit `72c9fbc`).
+- **Aprovação técnica final (baseline `72c9fbcc74ef6c5df58dbf16dfc1a0a453cc665a`, revalidação determinística 2, `0` novas inferências, `0` novos tokens):**
+  - Evidências: `/tmp/praxis-self-reval-3150157939/evidence/val-self-task-real-001-reval-1796223794542748138`
+  - Manifesto: `2d37063005ddb52f14122ea77394aa972e7f16e32431ec2c9be9b6d38adcec90`
+  - Candidato: `2cf4e3e4518161b74646654ee8585038ad20e63c6fdd6812a4e206233ab909be`
+  - **Veredito:** `approved_technical` | `candidate_status: awaiting_approval` | `human_approval: not_issued` | `simulated: false` | `historical_evidence_intact: true`
+  - **Validação independente (`bwrap`):** `187/187` testes aprovados (87 raiz + 100 subtestes), 5/5 etapas aprovadas (`Format=passed | Vet=passed | Test=passed | Race=passed | Build=passed`), `0` findings.
+  - **Desempenho observado (reportado pelo proprietário + relatório):** duração total `101.395s` (`1m41.277723568s` de validação), RSS máximo reportado `925236 KiB`.
+  - **Estado de integração:** **não integrado à `main`** (aguardando autorização explícita do proprietário para promoção supervisionada).
+
 ---
 
 ## 2. Como Reproduzir Benchmarks Go (Fase 1.4)
