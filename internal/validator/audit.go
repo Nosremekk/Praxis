@@ -127,8 +127,13 @@ func AuditCandidate(ctx context.Context, baseline Baseline, candidateDir string,
 		})
 	}
 
-	// 5. Alterações em arquivos de configuração de qualidade (Makefile, CI, go.mod).
-	candQuality, err := hashQualityFiles(candidateDir)
+	profile, err := NormalizeProfile(baseline.Profile)
+	if err != nil {
+		return AuditReport{}, err
+	}
+
+	// 5. Alterações em arquivos de configuração de qualidade conforme perfil.
+	candQuality, err := hashQualityFilesForProfile(profile, candidateDir)
 	if err != nil {
 		return AuditReport{}, err
 	}
@@ -153,10 +158,18 @@ func AuditCandidate(ctx context.Context, baseline Baseline, candidateDir string,
 		}
 	}
 
-	// 6. Auditoria AST de testes (remoções, t.Skip, build tags e heurística de asserções).
-	candTests, err := InspectGoTestsAST(candidateDir)
+	// 6. Auditoria AST de testes (remoções, skip, xfail, build tags, sintaxe e heurística de asserções).
+	candTests, syntaxErrs, err := InspectTestsForProfile(ctx, profile, candidateDir, "")
 	if err != nil {
-		return AuditReport{}, fmt.Errorf("inspect candidate tests AST: %w", err)
+		return AuditReport{}, fmt.Errorf("inspect candidate tests AST (%s): %w", profile, err)
+	}
+	for _, se := range syntaxErrs {
+		rep.Findings = append(rep.Findings, AuditFinding{
+			Severity: SeverityObjectiveViolation,
+			Code:     "SYNTAX_ERROR",
+			File:     se.File,
+			Detail:   fmt.Sprintf("syntax error at %s:%d:%d: %s", se.File, se.Line, se.Col, se.Message),
+		})
 	}
 
 	baseByKey := make(map[string]TestSymbol, len(baseline.TestInventory))
@@ -185,6 +198,14 @@ func AuditCandidate(ctx context.Context, baseline Baseline, candidateDir string,
 				Code:     "TEST_SKIP_ADDED",
 				File:     baseSym.File,
 				Detail:   fmt.Sprintf("test %s added skip calls (%d -> %d)", baseSym.Name, baseSym.SkipCalls, candSym.SkipCalls),
+			})
+		}
+		if candSym.XFailCalls > baseSym.XFailCalls {
+			rep.Findings = append(rep.Findings, AuditFinding{
+				Severity: SeverityHeuristicWarning,
+				Code:     "TEST_XFAIL_ADDED",
+				File:     baseSym.File,
+				Detail:   fmt.Sprintf("test %s added xfail/expectedFailure marker (%d -> %d); requires human review", baseSym.Name, baseSym.XFailCalls, candSym.XFailCalls),
 			})
 		}
 		if !slices.Equal(baseSym.BuildTags, candSym.BuildTags) {

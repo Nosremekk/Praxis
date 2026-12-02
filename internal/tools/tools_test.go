@@ -220,3 +220,29 @@ func TestCommandExecutorAdversarialGuards(t *testing.T) {
 		t.Fatalf("expected ErrCommandTimeout for hanging process group, got %v", err)
 	}
 }
+
+func TestCommandExecutorRejectsForbiddenExtraEnv(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	execu := NewCommandExecutor([]string{"true"})
+	for _, forbidden := range []string{
+		"HOME=/evil",
+		"PATH=/evil/bin",
+		"PYTHONPATH=/evil",
+		"PYTHONHOME=/evil",
+		"LD_PRELOAD=/evil.so",
+		"LD_LIBRARY_PATH=/evil",
+		"GEMINI_API_KEY=secret",
+	} {
+		_, err := execu.Run(context.Background(), CommandRequest{
+			ToolID:     "test-extra-env",
+			Executable: "true",
+			WorkDir:    dir,
+			Timeout:    2 * time.Second,
+			ExtraEnv:   []string{forbidden},
+		})
+		if !errors.Is(err, ErrInvalidCommand) {
+			t.Fatalf("expected ErrInvalidCommand for forbidden ExtraEnv %q, got %v", forbidden, err)
+		}
+	}
+}

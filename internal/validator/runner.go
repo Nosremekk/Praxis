@@ -76,12 +76,15 @@ type TestRunSummary struct {
 
 // RunOptions configura a execução independente de comandos oficiais no candidato.
 type RunOptions struct {
+	Profile           ValidationProfile // padrão: ProfileGo
 	RequiredIsolation isolation.Level
 	IsolationProbe    *isolation.ProbeReport
 	Timeout           time.Duration
 	MaxOutputBytes    int
 	MaxStreamLine     int
 	RunRace           bool
+	PythonVenvDir     string              // opcional (perfil Python): virtualenv autorizado montado :ro
+	PythonFramework   PythonTestFramework // opcional (perfil Python): unittest ou pytest (auto via config se vazio)
 }
 
 // RunOfficialValidation executa comandos oficiais definidos pela política do supervisor
@@ -114,6 +117,21 @@ func RunOfficialValidation(ctx context.Context, candidateDir string, opts RunOpt
 			BuildStatus:  CheckNotExecuted,
 			ExitCode:     -1,
 		}, err
+	}
+
+	profile, err := NormalizeProfile(opts.Profile)
+	if err != nil {
+		return TestRunSummary{
+			FormatStatus: CheckNotExecuted,
+			VetStatus:    CheckNotExecuted,
+			TestStatus:   CheckNotExecuted,
+			RaceStatus:   CheckNotExecuted,
+			BuildStatus:  CheckNotExecuted,
+			ExitCode:     -1,
+		}, err
+	}
+	if profile == ProfilePython {
+		return runPythonValidation(ctx, candidateDir, opts, probe)
 	}
 
 	execu := tools.NewCommandExecutor([]string{"go", "gofmt"})

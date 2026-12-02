@@ -18,6 +18,7 @@ const DefaultMaxEvidenceLogBytes = 128 * 1024 // 128 KiB
 type EvidenceManifest struct {
 	RunID         string            `json:"run_id"`
 	TaskID        string            `json:"task_id"`
+	Profile       ValidationProfile `json:"profile,omitempty"`
 	BaseCommit    string            `json:"base_commit"`
 	CandidateHash string            `json:"candidate_hash"`
 	Verdict       Verdict           `json:"verdict"`
@@ -103,6 +104,7 @@ func SaveEvidenceBundle(evidenceRoot string, report ValidationReport, baseline B
 	manifest := EvidenceManifest{
 		RunID:         report.RunID,
 		TaskID:        report.TaskID,
+		Profile:       baseline.Profile,
 		BaseCommit:    report.BaseCommit,
 		CandidateHash: report.Audit.CandidateHash,
 		Verdict:       report.Comparison.Verdict,
@@ -168,6 +170,9 @@ func VerifyEvidenceBundleAgainst(runDir, expectedManifestHash string) (EvidenceM
 func computeManifestHash(m EvidenceManifest) string {
 	h := sha256.New()
 	_, _ = h.Write([]byte(m.RunID + "|" + m.TaskID + "|" + m.BaseCommit + "|" + m.CandidateHash + "|" + string(m.Verdict) + "\n"))
+	if m.Profile != "" {
+		_, _ = h.Write([]byte("profile=" + string(m.Profile) + "\n"))
+	}
 	keys := make([]string, 0, len(m.Files))
 	for k := range m.Files {
 		keys = append(keys, k)

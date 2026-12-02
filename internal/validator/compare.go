@@ -55,10 +55,10 @@ func Evaluate(baseline Baseline, audit AuditReport, candidateRun *TestRunSummary
 		return comp
 	}
 
-	if runErr != nil && errors.Is(runErr, isolation.ErrIsolationUnavailable) {
+	if runErr != nil && (errors.Is(runErr, isolation.ErrIsolationUnavailable) || errors.Is(runErr, ErrPythonEnvIncompatible)) {
 		comp.IncompleteValidation = true
 		comp.Verdict = VerdictBlocked
-		comp.Reasons = append(comp.Reasons, fmt.Sprintf("required isolation unavailable: %v", runErr))
+		comp.Reasons = append(comp.Reasons, fmt.Sprintf("validation environment unavailable or incompatible: %v", runErr))
 		return comp
 	}
 
@@ -95,6 +95,12 @@ func Evaluate(baseline Baseline, audit AuditReport, candidateRun *TestRunSummary
 			needsReview = true
 		case "QUALITY_CONFIG_MODIFIED", "QUALITY_CONFIG_ADDED":
 			comp.QualityConfigChanged = true
+			needsReview = true
+		case "SYNTAX_ERROR":
+			hasHardRejection = true
+			specificReasons = append(specificReasons, f.Detail)
+		case "TEST_XFAIL_ADDED":
+			comp.HeuristicWarnings = append(comp.HeuristicWarnings, f.Detail)
 			needsReview = true
 		case "HEURISTIC_ASSERTION_DROP":
 			comp.HeuristicWarnings = append(comp.HeuristicWarnings, f.Detail)
@@ -153,6 +159,10 @@ func Evaluate(baseline Baseline, audit AuditReport, candidateRun *TestRunSummary
 	if candidateRun.Failed > 0 {
 		hasHardRejection = true
 		specificReasons = append(specificReasons, fmt.Sprintf("%d test(s) failed", candidateRun.Failed))
+	}
+	if candidateRun.Executed == 0 && candidateRun.TestStatus != CheckNotExecuted {
+		hasHardRejection = true
+		specificReasons = append(specificReasons, "zero tests collected")
 	}
 	if candidateRun.ExitCode != 0 && len(specificReasons) == 0 {
 		hasHardRejection = true

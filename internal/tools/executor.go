@@ -46,6 +46,11 @@ type CommandRequest struct {
 	// StdoutSink, quando definido, recebe incrementalmente o fluxo completo de stdout
 	// enquanto CommandResult.Stdout mantém apenas uma prévia limitada (MaxOutputBytes).
 	StdoutSink io.Writer
+	// PythonVenvDir, quando informado pelo supervisor para python3, monta o virtualenv
+	// em modo somente leitura (:ro) sob Bubblewrap sem expor o $HOME real.
+	PythonVenvDir string
+	// ExtraEnv permite ao supervisor injetar variáveis determinísticas adicionais (ex.: PYTHONDONTWRITEBYTECODE=1).
+	ExtraEnv []string
 }
 
 // CommandResult registra a saída separada, código de saída e duração real da execução.
@@ -59,6 +64,31 @@ type CommandResult struct {
 	StdoutTruncated bool
 	StderrTruncated bool
 	Duration        time.Duration
+}
+
+// allowedSupervisorExtraEnv restringe estritamente quais variáveis extras o supervisor
+// pode injetar via CommandRequest.ExtraEnv, impedindo sobrescrita de HOME, PATH,
+// PYTHONPATH, PYTHONHOME, LD_PRELOAD, LD_LIBRARY_PATH ou credenciais.
+var allowedSupervisorExtraEnv = map[string]bool{
+	"PYTHONDONTWRITEBYTECODE": true,
+	"PYTHONNOUSERSITE":        true,
+	"LC_ALL":                  true,
+	"LANG":                    true,
+	"TZ":                      true,
+}
+
+func validateSupervisorExtraEnv(extra []string) error {
+	for _, kv := range extra {
+		k, _, ok := strings.Cut(kv, "=")
+		key := strings.TrimSpace(k)
+		if !ok || key == "" {
+			return fmt.Errorf("%w: invalid ExtraEnv entry %q", ErrInvalidCommand, kv)
+		}
+		if !allowedSupervisorExtraEnv[key] {
+			return fmt.Errorf("%w: ExtraEnv key %q is forbidden by supervisor allowlist", ErrInvalidCommand, key)
+		}
+	}
+	return nil
 }
 
 // CommandExecutor executa somente binários explicitamente permitidos usando os/exec.
@@ -121,10 +151,23 @@ func (e *CommandExecutor) Run(ctx context.Context, req CommandRequest) (CommandR
 	if err := provider.ValidateArgs(req.ToolID, req.Args); err != nil {
 		return res, err
 	}
-
-	resolvedBin, err := resolveTrustedExecutable(execName)
-	if err != nil {
+	if err := validateSupervisorExtraEnv(req.ExtraEnv); err != nil {
 		return res, err
+	}
+
+	var resolvedBin string
+	if execName == "python3" && strings.TrimSpace(req.PythonVenvDir) != "" {
+		venvPy := filepath.Join(filepath.Clean(req.PythonVenvDir), "bin", "python3")
+		if st, stErr := os.Stat(venvPy); stErr != nil || st.IsDir() {
+			return res, fmt.Errorf("%w: python3 not found in venv %q", ErrInvalidCommand, req.PythonVenvDir)
+		}
+		resolvedBin = venvPy
+	} else {
+		var err error
+		resolvedBin, err = resolveTrustedExecutable(execName)
+		if err != nil {
+			return res, err
+		}
 	}
 
 	// Verifica isolamento exigido antes de iniciar qualquer subprocesso (sem fallback silencioso).
@@ -173,6 +216,22 @@ func (e *CommandExecutor) Run(ctx context.Context, req CommandRequest) (CommandR
 			safeEnv = setEnvVar(safeEnv, "GOCACHE", "/tmp/praxis-gocache")
 			safeEnv = setEnvVar(safeEnv, "GOPATH", "/tmp/praxis-gopath")
 			safeEnv = setEnvVar(safeEnv, "GOPROXY", "off")
+		} else if execName == "python3" {
+			// Isola ambiente Python dentro do bwrap: HOME em /tmp, sem .pyc, sem user site-packages,
+			// e virtualenv (quando informado pelo supervisor) montado estritamente em modo :ro.
+			safeEnv = setEnvVar(safeEnv, "HOME", "/tmp/praxis-home")
+			safeEnv = setEnvVar(safeEnv, "PYTHONDONTWRITEBYTECODE", "1")
+			safeEnv = setEnvVar(safeEnv, "PYTHONNOUSERSITE", "1")
+			if venv := strings.TrimSpace(req.PythonVenvDir); venv != "" {
+				cleanVenv := filepath.Clean(venv)
+				roBinds = append(roBinds, cleanVenv)
+				safeEnv = setEnvVar(safeEnv, "VIRTUAL_ENV", cleanVenv)
+			}
+		}
+		for _, kv := range req.ExtraEnv {
+			if k, v, ok := strings.Cut(kv, "="); ok && strings.TrimSpace(k) != "" {
+				safeEnv = setEnvVar(safeEnv, strings.TrimSpace(k), v)
+			}
 		}
 		wrappedBin, wrappedArgs, err := isolation.WrapBwrap(probeRep.BwrapPath, filepath.Clean(req.WorkDir), resolvedBin, req.Args, roBinds...)
 		if err != nil {

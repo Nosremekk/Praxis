@@ -32,11 +32,12 @@ var (
 	ErrEvidenceCorrupted = errors.New("evidence bundle integrity mismatch")
 )
 
-// TestSymbol descreve uma função de teste Go extraída deterministicamente via AST.
+// TestSymbol descreve uma função ou método de teste extraído deterministicamente via AST.
 type TestSymbol struct {
 	File           string   `json:"file"`
 	Name           string   `json:"name"`
 	SkipCalls      int      `json:"skip_calls"`
+	XFailCalls     int      `json:"xfail_calls,omitempty"`
 	AssertionCalls int      `json:"assertion_calls"`
 	BuildTags      []string `json:"build_tags,omitempty"`
 }
@@ -47,6 +48,7 @@ type Baseline struct {
 	ID                string             `json:"id"`
 	TaskID            string             `json:"task_id"`
 	ProjectID         string             `json:"project_id"`
+	Profile           ValidationProfile  `json:"profile,omitempty"`
 	BaseCommit        string             `json:"base_commit"`
 	RepoClean         bool               `json:"repo_clean"`
 	ProtectedManifest selfguard.Manifest `json:"protected_manifest"`
@@ -62,11 +64,15 @@ type Baseline struct {
 
 // BaselineOptions configura a captura de baseline pré-tarefa.
 type BaselineOptions struct {
-	TaskID           string
-	ProjectID        string
-	RepoDir          string
-	OfficialCommands []string
-	BaselineSummary  *TestRunSummary // opcional quando já executado sob isolamento validado
+	TaskID            string
+	ProjectID         string
+	Profile           ValidationProfile // padrão: ProfileGo
+	RepoDir           string
+	PythonInterpreter string
+	PythonVenvDir     string
+	PythonFramework   PythonTestFramework
+	OfficialCommands  []string
+	BaselineSummary   *TestRunSummary // opcional quando já executado sob isolamento validado
 }
 
 // CaptureBaseline captura commit base, inventário AST de testes, hashes protegidos
@@ -86,28 +92,41 @@ func CaptureBaseline(ctx context.Context, opts BaselineOptions) (Baseline, error
 		return Baseline{}, fmt.Errorf("capture git status: %w", err)
 	}
 
+	profile, err := NormalizeProfile(opts.Profile)
+	if err != nil {
+		return Baseline{}, err
+	}
+
 	manifest, err := selfguard.Snapshot(opts.RepoDir)
 	if err != nil {
 		return Baseline{}, fmt.Errorf("capture protected manifest: %w", err)
 	}
 
-	inventory, err := InspectGoTestsAST(opts.RepoDir)
+	inventory, _, err := InspectTestsForProfile(ctx, profile, opts.RepoDir, opts.PythonInterpreter)
 	if err != nil {
-		return Baseline{}, fmt.Errorf("inspect go tests AST: %w", err)
+		return Baseline{}, fmt.Errorf("inspect tests AST (%s): %w", profile, err)
 	}
 
-	qualityFiles, err := hashQualityFiles(opts.RepoDir)
+	qualityFiles, err := hashQualityFilesForProfile(profile, opts.RepoDir)
 	if err != nil {
 		return Baseline{}, fmt.Errorf("hash quality files: %w", err)
 	}
 
 	cmds := opts.OfficialCommands
 	if len(cmds) == 0 {
-		cmds = []string{
-			"gofmt -l .",
-			"go vet ./...",
-			"go test -json -count=1 ./...",
-			"go test -race -count=1 ./...",
+		if profile == ProfilePython {
+			fw := DetectPythonFramework(opts.RepoDir)
+			cmds = []string{
+				"python3 [syntax_ast]",
+				fmt.Sprintf("python3 [%s]", fw),
+			}
+		} else {
+			cmds = []string{
+				"gofmt -l .",
+				"go vet ./...",
+				"go test -json -count=1 ./...",
+				"go test -race -count=1 ./...",
+			}
 		}
 	}
 
@@ -116,12 +135,30 @@ func CaptureBaseline(ctx context.Context, opts BaselineOptions) (Baseline, error
 		"go":  runtime.Version(),
 		"git": strings.TrimSpace(gitVer),
 	}
+	if profile == ProfilePython {
+		fw := opts.PythonFramework
+		if fw == PythonFrameworkAuto {
+			fw = DetectPythonFramework(opts.RepoDir)
+		}
+		versions["python_framework"] = string(fw)
+		if pyRes, pyErr := InspectPythonAST(ctx, opts.PythonInterpreter, opts.RepoDir); pyErr == nil && pyRes.PythonVersion != "" {
+			versions["python"] = pyRes.PythonVersion
+		}
+		if strings.TrimSpace(opts.PythonVenvDir) != "" {
+			hostHome, _ := os.UserHomeDir()
+			if vInfo, vErr := VerifyPythonVenv(opts.PythonVenvDir, hostHome); vErr == nil {
+				versions["python_venv"] = vInfo.VenvDir
+				versions["pyvenv_cfg_sha256"] = vInfo.PyvenvCfgSHA256
+			}
+		}
+	}
 
 	now := time.Now().UTC()
 	b := Baseline{
 		ID:                fmt.Sprintf("base-%s-%d", opts.TaskID, now.UnixNano()),
 		TaskID:            opts.TaskID,
 		ProjectID:         opts.ProjectID,
+		Profile:           profile,
 		BaseCommit:        strings.TrimSpace(commit),
 		RepoClean:         strings.TrimSpace(statusOut) == "",
 		ProtectedManifest: manifest,
@@ -283,13 +320,21 @@ func inspectFuncBody(body *ast.BlockStmt) (skipCalls int, assertionCalls int) {
 	return skipCalls, assertionCalls
 }
 
-func hashQualityFiles(rootDir string) (map[string]string, error) {
+func hashQualityFilesForProfile(profile ValidationProfile, rootDir string) (map[string]string, error) {
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return nil, err
 	}
 	out := make(map[string]string)
 	candidates := []string{"Makefile", "go.mod", "go.sum", "AGENTS.md"}
+	if profile == ProfilePython {
+		candidates = []string{
+			"Makefile", "AGENTS.md",
+			"pyproject.toml", "pytest.ini", "setup.cfg", "setup.py", "tox.ini",
+			"conftest.py", "requirements.txt", "requirements-dev.txt", "requirements-test.txt",
+			"poetry.lock", "uv.lock", ".flake8", "ruff.toml", ".ruff.toml",
+		}
+	}
 	for _, rel := range candidates {
 		full := filepath.Join(absRoot, rel)
 		if h, err := sha256File(full); err == nil {
