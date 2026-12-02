@@ -354,8 +354,8 @@ func TestPhase20_AcceptanceSuite(t *testing.T) {
 		defer store.Close()
 
 		ver, err := store.SchemaVersion(ctx)
-		if err != nil || ver != 3 {
-			t.Fatalf("expected schema version 3 after migration, got ver=%d err=%v", ver, err)
+		if err != nil || ver < 3 {
+			t.Fatalf("expected schema version >= 3 after migration, got ver=%d err=%v", ver, err)
 		}
 		p, err := store.GetProject(ctx, "legacy-p")
 		if err != nil || p.TargetBranch != "main" || p.PromotionPolicy != "human_approval_required" {

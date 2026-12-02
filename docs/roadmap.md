@@ -40,8 +40,8 @@ flowchart LR
 ### Fase 2.1 — Ferramentas Determinísticas Reutilizáveis e Preparação de Contexto `[CONCLUÍDA — AGUARDANDO REVISÃO]`
 - Catálogo fechado e auditável de ferramentas determinísticas em Go (`internal/tools`: `git.repo.inventory`, `git.history`, `git.diff.summary`, `fs.search`, `fs.read_range`, `go.symbols`, `python.symbols` via AST isolado sem executar código-alvo, `doc.references`, `gamemaker.inspect`), cache determinístico persistente isolado por projeto (`ToolCache` sob `0700`/`0600`), `ContextBuilder` agnóstico de fornecedor com orçamento explícito, redação de segredos e `BundleHash` canônico, CLI `praxis tool list|show|run|context` e integração pré-inferência em `praxis queue run`.
 
-### Fase 2.2 — Descoberta Dinâmica de Modelos e Observação de Cotas `[PLANEJADA]`
-- Descoberta dinâmica de modelos via catálogo do provedor (`agy models`), observação somente leitura de cotas (`agy usage`) e preparação para novos fornecedores (como Codex) sem quebrar o contrato `internal/provider`.
+### Fase 2.2 — Descoberta Dinâmica de Modelos, Observação de Cotas e Seleção Determinística `[CONCLUÍDA — AGUARDANDO REVISÃO]`
+- Descoberta dinâmica somente de metadados (`ModelDiscoverer`, `QuotaObserver`, parsers reais para `agy models` e `agy usage --json`), catálogo SQLite v4 (`provider_snapshots`, `model_catalog`, `quota_observations`, `model_performance`, `selection_decisions`) preservando histórico de modelos removidos e eficiência por contribuição tecnicamente aprovada, classificação determinística `T0`–`T4`, perfis operacionais (`economy`, `balanced`, `performance`, `maximum_quality`, `overnight`), motor de seleção *fail-closed* (`internal/selector`), invalidação de `ToolCache` em working trees modificados, entrega verificável do `ContextBundle` ao implementador e CLI (`praxis provider|model|quota`).
 
 ### Fase 2.3 — Planejamento, Decomposição e Roteamento Automático `[PLANEJADA]`
 - Decomposição supervisionada de tarefas em subtarefas verificáveis e seleção orientada a evidências empíricas de modelo/esforço, mantendo bloqueio financeiro *fail-closed* e zero fallback pago.

@@ -127,6 +127,12 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return runQueue(subargs, appPaths, dbPath, stdout, stderr)
 	case "tool":
 		return runTool(subargs, appPaths, stdout, stderr)
+	case "provider":
+		return runProvider(subargs, dbPath, stdout, stderr)
+	case "model":
+		return runModel(subargs, dbPath, stdout, stderr)
+	case "quota":
+		return runQuota(subargs, dbPath, stdout, stderr)
 	case "recover":
 		return runRecover(subargs, dbPath, stdout, stderr, logger)
 	case "isolation":

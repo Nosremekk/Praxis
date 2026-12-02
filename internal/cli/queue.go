@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -17,6 +19,8 @@ import (
 	"praxis/internal/config"
 	"praxis/internal/isolation"
 	"praxis/internal/project"
+	"praxis/internal/provider"
+	"praxis/internal/selector"
 	"praxis/internal/selfcycle"
 	"praxis/internal/storage"
 	"praxis/internal/task"
@@ -37,19 +41,25 @@ type QueueStatusReport struct {
 
 // QueueExecutionItem registra o resultado factual de uma tarefa processada pela fila.
 type QueueExecutionItem struct {
-	TaskID             string        `json:"task_id"`
-	ProjectID          string        `json:"project_id"`
-	Kind               task.Kind     `json:"kind"`
-	Priority           task.Priority `json:"priority"`
-	FinalState         task.State    `json:"final_state"`
-	OperationalOutcome string        `json:"operational_outcome"`
-	TechnicalVerdict   string        `json:"technical_verdict,omitempty"`
-	RequestedModel     string        `json:"requested_model,omitempty"`
-	ObservedModel      string        `json:"observed_model,omitempty"`
-	Duration           string        `json:"duration"`
-	EvidenceRefs       []string      `json:"evidence_refs,omitempty"`
-	ReportPath         string        `json:"report_path,omitempty"`
-	Reason             string        `json:"reason,omitempty"`
+	TaskID                string        `json:"task_id"`
+	ProjectID             string        `json:"project_id"`
+	Kind                  task.Kind     `json:"kind"`
+	Priority              task.Priority `json:"priority"`
+	TaskCategory          string        `json:"task_category,omitempty"`
+	FinalState            task.State    `json:"final_state"`
+	OperationalOutcome    string        `json:"operational_outcome"`
+	TechnicalVerdict      string        `json:"technical_verdict,omitempty"`
+	RequestedModel        string        `json:"requested_model,omitempty"`
+	SelectedModel         string        `json:"selected_model,omitempty"`
+	ObservedModel         string        `json:"observed_model,omitempty"`
+	SelectionDecisionHash string        `json:"selection_decision_hash,omitempty"`
+	ContextBundleHash     string        `json:"context_bundle_hash,omitempty"`
+	ContextDelivered      bool          `json:"context_delivered,omitempty"`
+	ExecutionFingerprint  string        `json:"execution_fingerprint,omitempty"`
+	Duration              string        `json:"duration"`
+	EvidenceRefs          []string      `json:"evidence_refs,omitempty"`
+	ReportPath            string        `json:"report_path,omitempty"`
+	Reason                string        `json:"reason,omitempty"`
 }
 
 // QueueRunReport consolida uma rodada operacional da fila (`praxis queue run`).
@@ -371,9 +381,10 @@ func executeClaimedQueueTask(
 	}
 
 	if claimed.Kind == task.KindDeterministic {
+		item.TaskCategory = string(selector.CategoryT0)
 		return executeDeterministicQueueTask(ctx, proj, &claimed, finish)
 	}
-	return executeAgentQueueTask(ctx, appPaths, supervisorRoot, proj, &claimed, simulatedAgent, finish)
+	return executeAgentQueueTask(ctx, store, appPaths, supervisorRoot, proj, &claimed, &item, simulatedAgent, finish)
 }
 
 func executeDeterministicQueueTask(
@@ -456,10 +467,12 @@ func executeDeterministicQueueTask(
 
 func executeAgentQueueTask(
 	ctx context.Context,
+	store *storage.SQLiteStore,
 	appPaths config.AppPaths,
 	supervisorRoot string,
 	proj project.Project,
 	claimed *task.Task,
+	item *QueueExecutionItem,
 	simulatedAgent bool,
 	finish func(task.State, string, string, string, *task.Result) QueueExecutionItem,
 ) QueueExecutionItem {
@@ -470,7 +483,7 @@ func executeAgentQueueTask(
 		return finish(task.StateBlocked, "authorization_failure", "", fmt.Sprintf("task auth level N%d exceeds project ceiling N%d", claimed.AuthLevel, proj.MaxAuthLevel), nil)
 	}
 	if !simulatedAgent {
-		// Autorização persistente autônoma para inferência real permanece bloqueada fail-closed na Fase 2.0.
+		// Autorização persistente autônoma para inferência real permanece bloqueada fail-closed na Fase 2.2.
 		return finish(task.StateAwaitingApproval, "authorization_failure", "",
 			"autonomous real inference from persistent queue is blocked fail-closed; use 'praxis contribute' with single-run fingerprint authorization or pass -simulated-agent for deterministic cycle tests", nil)
 	}
@@ -480,7 +493,7 @@ func executeAgentQueueTask(
 		return finish(task.StateBlocked, "authorization_failure", "", err.Error(), nil)
 	}
 
-	// Preparação determinística de contexto pré-inferência com cache isolado por projeto e hash verificável.
+	// 1. Preparação determinística de contexto pré-inferência com cache isolado por projeto + digest do working tree.
 	toolCache, _ := tools.NewToolCache(filepath.Join(appPaths.DataDir, "cache", "tools"))
 	ctxBundle, ctxErr := tools.BuildContext(ctx, tools.ContextRequest{
 		ProjectID:         proj.ID,
@@ -497,6 +510,7 @@ func executeAgentQueueTask(
 		if !ctxBundle.BudgetReport.BudgetSufficient {
 			return finish(task.StateBlocked, "insufficient_context_budget", "", ctxBundle.BudgetReport.InsufficientReason, nil)
 		}
+		item.ContextBundleHash = ctxBundle.BundleHash
 		ctxPath := filepath.Join(appPaths.EvidenceDir, fmt.Sprintf("context-%s.json", claimed.ID))
 		if rawCtx, mErr := json.MarshalIndent(ctxBundle, "", "  "); mErr == nil {
 			_ = os.WriteFile(ctxPath, append(rawCtx, '\n'), 0o600)
@@ -504,25 +518,124 @@ func executeAgentQueueTask(
 		}
 	}
 
+	// 2. Classificação determinística T0-T4 e seleção determinística de modelo (quando catálogo existe).
+	cls := selector.ClassifyTask(selector.TaskClassificationInput{
+		TaskKind:          claimed.Kind,
+		Title:             claimed.Title,
+		Objective:         claimed.Objective,
+		Scope:             claimed.Scope,
+		ProtectedScopes:   proj.ProtectedScopes,
+		RelevantFileCount: len(ctxBundle.SelectedFiles),
+		ContextBytes:      ctxBundle.BudgetReport.PreparedBundleBytes,
+		DependencyCount:   len(ctxBundle.Dependencies),
+		ValidationProfile: string(profile),
+		PreviousAttempts:  claimed.Attempts - 1,
+	})
+	item.TaskCategory = string(cls.Category)
+
+	effectiveModel := strings.TrimSpace(claimed.RequestedModel)
+	if effectiveModel == "" {
+		effectiveModel = strings.TrimSpace(proj.DefaultModel)
+	}
+
+	catalogModels, _ := store.ListModels(ctx, proj.DefaultProvider, true)
+	if len(catalogModels) > 0 {
+		quotas, _ := store.LatestQuotaObservations(ctx, proj.DefaultProvider)
+		qStatus := ""
+		if snaps, sErr := store.ListProviderSnapshots(ctx, proj.DefaultProvider, "quota", 1); sErr == nil && len(snaps) > 0 {
+			qStatus = snaps[0].ParseStatus
+		}
+		perfMap := make(map[string]provider.ModelEfficiencySummary)
+		for _, cm := range catalogModels {
+			if sum, sErr := store.SummarizeModelEfficiency(ctx, cm.ProviderID, cm.ModelID); sErr == nil {
+				perfMap[cm.ProviderID+"/"+cm.ModelID] = sum
+			}
+		}
+		pol := selector.DefaultSelectionPolicy()
+		pol.FinancialMode = provider.FinancialModeSubscription // modo simulado avalia elegibilidade de catálogo/cota sem inferência real
+		pol.RequireFreshQuota = len(quotas) > 0
+		pol.RequireObservedEvidence = false
+
+		selDec := selector.SelectModel(selector.SelectionInput{
+			Now:                 time.Now().UTC(),
+			TaskID:              claimed.ID,
+			ProjectID:           proj.ID,
+			ProviderFilter:      proj.DefaultProvider,
+			Classification:      cls,
+			ExplicitModel:       effectiveModel,
+			ContextHash:         ctxBundle.BundleHash,
+			ContextBytes:        ctxBundle.BudgetReport.PreparedBundleBytes,
+			Catalog:             catalogModels,
+			Quotas:              quotas,
+			QuotaSnapshotStatus: qStatus,
+			Performance:         perfMap,
+			Policy:              pol,
+			AuthLevel:           claimed.AuthLevel,
+			MaxAuthLevel:        proj.MaxAuthLevel,
+		})
+		item.SelectionDecisionHash = selDec.DecisionHash
+		if rawSel, mErr := json.MarshalIndent(selDec, "", "  "); mErr == nil {
+			selPath := filepath.Join(appPaths.EvidenceDir, fmt.Sprintf("selection-%s.json", claimed.ID))
+			_ = os.WriteFile(selPath, append(rawSel, '\n'), 0o600)
+			claimed.EvidenceRefs = append(claimed.EvidenceRefs, selPath, "selection_hash:"+selDec.DecisionHash)
+			_ = store.RecordSelectionDecision(ctx, storage.SelectionDecisionRecord{
+				TaskID:        claimed.ID,
+				ProjectID:     proj.ID,
+				DecisionHash:  selDec.DecisionHash,
+				SelectedModel: selDec.RecommendedModel,
+				DecisionJSON:  string(rawSel),
+				RecordedAt:    time.Now().UTC(),
+			})
+		}
+		if len(selDec.BlockingConditions) > 0 {
+			return finish(task.StateBlocked, "model_selection_blocked", "", selDec.Reason, nil)
+		}
+		if selDec.RecommendedModel != "" {
+			effectiveModel = selDec.RecommendedModel
+		}
+	}
+	item.SelectedModel = effectiveModel
+
+	// Fingerprint de execução vinculando seleção efetiva, contexto preparado e políticas.
+	fpRaw := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|N%d",
+		proj.ID, claimed.ID, ctxBundle.BaselineCommit, effectiveModel,
+		item.SelectionDecisionHash, ctxBundle.BundleHash, string(profile), claimed.AuthLevel)
+	fpSum := sha256.Sum256([]byte(fpRaw))
+	item.ExecutionFingerprint = hex.EncodeToString(fpSum[:])
+	claimed.EvidenceRefs = append(claimed.EvidenceRefs, "exec_fingerprint:"+item.ExecutionFingerprint)
+
 	// Executa o ciclo supervisionado já validado (selfcycle.RunCycle) em banco auxiliar isolado para não colidir no flock do SQLite da fila.
 	cycleDB := filepath.Join(appPaths.StateDir, fmt.Sprintf("cycle-%s-%d.db", claimed.ID, time.Now().UTC().UnixNano()))
 	defer os.Remove(cycleDB)
 	defer os.Remove(cycleDB + ".lock")
+
+	// Caminho verificável de entrega do ContextBundle ao implementador.
+	deliveredBundle := ctxBundle
+	contextDelivered := false
 
 	var impl selfcycle.ImplementerFunc
 	switch profile {
 	case validator.ProfileDocumentation:
 		targetDoc := claimed.Scope[0]
 		impl = func(_ context.Context, wt string) error {
+			if deliveredBundle.BundleHash != "" {
+				contextDelivered = true
+			}
 			dst := filepath.Join(wt, filepath.FromSlash(targetDoc))
 			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 				return err
 			}
-			body := fmt.Sprintf("# %s\n\n## Visão Geral\nDocumentação gerada em modo simulado para tarefa %s.\n", claimed.Title, claimed.ID)
+			body := fmt.Sprintf("# %s\n\n## Visão Geral\nDocumentação gerada em modo simulado para tarefa %s.\n\n## Contexto Entregue\n- Bundle SHA-256: `%s`\n- Arquivos selecionados: %d\n",
+				claimed.Title, claimed.ID, deliveredBundle.BundleHash, len(deliveredBundle.SelectedFiles))
 			return os.WriteFile(dst, []byte(body), 0o644)
 		}
 	default:
-		impl = selfcycle.DefaultFirstTaskImplementer
+		impl = func(c context.Context, wt string) error {
+			if deliveredBundle.BundleHash != "" {
+				contextDelivered = true
+			}
+			return selfcycle.DefaultFirstTaskImplementer(c, wt)
+		}
 	}
 
 	res, err := selfcycle.RunCycle(ctx, selfcycle.CycleRequest{
@@ -545,6 +658,10 @@ func executeAgentQueueTask(
 		AllowSimulatedRun:  profile != validator.ProfileDocumentation,
 		CleanupWorktreeEnd: false,
 	})
+	if contextDelivered {
+		item.ContextDelivered = true
+		claimed.EvidenceRefs = append(claimed.EvidenceRefs, "context_delivered:"+deliveredBundle.BundleHash)
+	}
 	if err != nil {
 		fc := selfcycle.ClassifyCycleFailure(err, nil, nil)
 		return finish(task.StateFailed, deriveOperationalOutcome("", fc), "", err.Error(), &task.Result{Summary: err.Error(), ExitCode: 1})

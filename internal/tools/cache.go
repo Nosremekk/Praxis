@@ -16,13 +16,14 @@ const ToolCacheSchemaVersion = "praxis.tool_cache.v1"
 // ToolCacheKeyInputs reúne todos os componentes determinísticos que determinam a validade de uma entrada em cache.
 // Qualquer mudança de projeto, baseline/hashes, ferramenta, versão, parâmetros ou schema invalida a chave automaticamente.
 type ToolCacheKeyInputs struct {
-	ProjectID      string `json:"project_id"`
-	BaselineCommit string `json:"baseline_commit"`
-	ToolID         string `json:"tool_id"`
-	ToolVersion    string `json:"tool_version"`
-	ParamsJSON     string `json:"params_json"`
-	ConfigHash     string `json:"config_hash,omitempty"`
-	SchemaVersion  string `json:"schema_version"`
+	ProjectID         string `json:"project_id"`
+	BaselineCommit    string `json:"baseline_commit"`
+	WorkingTreeDigest string `json:"working_tree_digest,omitempty"`
+	ToolID            string `json:"tool_id"`
+	ToolVersion       string `json:"tool_version"`
+	ParamsJSON        string `json:"params_json"`
+	ConfigHash        string `json:"config_hash,omitempty"`
+	SchemaVersion     string `json:"schema_version"`
 }
 
 // ToolCacheEntry representa um resultado determinístico persistido em disco,
@@ -91,6 +92,7 @@ func (c *ToolCache) Get(in ToolCacheKeyInputs, dst any) (bool, error) {
 		entry.Key != key ||
 		entry.Inputs.ProjectID != in.ProjectID ||
 		entry.Inputs.BaselineCommit != in.BaselineCommit ||
+		entry.Inputs.WorkingTreeDigest != in.WorkingTreeDigest ||
 		entry.Inputs.ToolID != in.ToolID ||
 		entry.Inputs.ToolVersion != in.ToolVersion ||
 		entry.Inputs.SchemaVersion != in.SchemaVersion {

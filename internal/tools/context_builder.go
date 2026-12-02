@@ -158,16 +158,18 @@ func BuildContext(ctx context.Context, req ContextRequest) (ContextBundle, error
 	prepCtx, cancel := context.WithTimeout(ctx, budget.MaxPrepDuration)
 	defer cancel()
 
+	wtDigest := ComputeWorkingTreeDigest(prepCtx, req.RepoDir)
 	var cacheHits, cacheMisses int
 
-	// 1. Inventário Git (com cache determinístico por projeto+baseline quando disponível).
+	// 1. Inventário Git (com cache determinístico por projeto+baseline+working_tree quando disponível).
 	var inv RepoInventory
 	invKey := ToolCacheKeyInputs{
-		ProjectID:      req.ProjectID,
-		BaselineCommit: req.BaselineCommit,
-		ToolID:         "git.repo.inventory",
-		ToolVersion:    "1.1.0",
-		ParamsJSON:     `{"include_files":true}`,
+		ProjectID:         req.ProjectID,
+		BaselineCommit:    req.BaselineCommit,
+		WorkingTreeDigest: wtDigest,
+		ToolID:            "git.repo.inventory",
+		ToolVersion:       "1.1.0",
+		ParamsJSON:        `{"include_files":true}`,
 	}
 	hit, _ := req.Cache.Get(invKey, &inv)
 	if hit {
@@ -223,7 +225,7 @@ func BuildContext(ctx context.Context, req ContextRequest) (ContextBundle, error
 	// 2. Análise estrutural determinística conforme tipo de projeto detectado (com cache).
 	if inv.ByExtension[".go"] > 0 {
 		var goData map[string]any
-		k := ToolCacheKeyInputs{ProjectID: req.ProjectID, BaselineCommit: baseCommit, ToolID: "go.symbols", ToolVersion: "1.0.0", ParamsJSON: "{}"}
+		k := ToolCacheKeyInputs{ProjectID: req.ProjectID, BaselineCommit: baseCommit, WorkingTreeDigest: wtDigest, ToolID: "go.symbols", ToolVersion: "1.0.0", ParamsJSON: "{}"}
 		if ok, _ := req.Cache.Get(k, &goData); ok {
 			cacheHits++
 		} else {
@@ -250,7 +252,7 @@ func BuildContext(ctx context.Context, req ContextRequest) (ContextBundle, error
 	}
 	if inv.ByExtension[".py"] > 0 {
 		var pyData map[string]any
-		k := ToolCacheKeyInputs{ProjectID: req.ProjectID, BaselineCommit: baseCommit, ToolID: "python.symbols", ToolVersion: "1.0.0", ParamsJSON: "{}"}
+		k := ToolCacheKeyInputs{ProjectID: req.ProjectID, BaselineCommit: baseCommit, WorkingTreeDigest: wtDigest, ToolID: "python.symbols", ToolVersion: "1.0.0", ParamsJSON: "{}"}
 		if ok, _ := req.Cache.Get(k, &pyData); ok {
 			cacheHits++
 		} else {
@@ -277,7 +279,7 @@ func BuildContext(ctx context.Context, req ContextRequest) (ContextBundle, error
 	}
 	if inv.GameMaker != nil {
 		var gm GameMakerInspection
-		k := ToolCacheKeyInputs{ProjectID: req.ProjectID, BaselineCommit: baseCommit, ToolID: "gamemaker.inspect", ToolVersion: "1.0.0", ParamsJSON: "{}"}
+		k := ToolCacheKeyInputs{ProjectID: req.ProjectID, BaselineCommit: baseCommit, WorkingTreeDigest: wtDigest, ToolID: "gamemaker.inspect", ToolVersion: "1.0.0", ParamsJSON: "{}"}
 		if ok, _ := req.Cache.Get(k, &gm); ok {
 			cacheHits++
 		} else {
@@ -488,4 +490,45 @@ func matchesObjectiveToken(path string, tokens []string) bool {
 		}
 	}
 	return false
+}
+
+// ComputeWorkingTreeDigest calcula um resumo criptográfico determinístico do estado atual do working tree.
+// Retorna "clean" quando não há alterações locais; diante de qualquer edição ou arquivo modificado,
+// retorna "dirty:<sha256>" para invalidar fail-closed o cache determinístico mesmo com o mesmo HEAD.
+func ComputeWorkingTreeDigest(ctx context.Context, repoDir string) string {
+	out, err := runGitReadOnly(ctx, repoDir, "status", "--porcelain=v1")
+	if err != nil {
+		return "unknown"
+	}
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
+		return "clean"
+	}
+	lines := strings.Split(out, "\n")
+	sort.Strings(lines)
+	h := sha256.New()
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		_, _ = h.Write([]byte(line + "\n"))
+		if len(line) >= 4 {
+			rel := strings.TrimSpace(line[3:])
+			if idx := strings.Index(rel, " -> "); idx >= 0 {
+				rel = strings.TrimSpace(rel[idx+4:])
+			}
+			full := filepath.Join(repoDir, filepath.FromSlash(rel))
+			if fi, statErr := os.Lstat(full); statErr == nil {
+				if fi.Mode().IsRegular() && fi.Size() <= 2*1024*1024 {
+					if data, rErr := os.ReadFile(full); rErr == nil {
+						sum := sha256.Sum256(data)
+						_, _ = h.Write(sum[:])
+					}
+				} else {
+					_, _ = fmt.Fprintf(h, "%d|%d|%s\n", fi.Size(), fi.ModTime().UnixNano(), fi.Mode().String())
+				}
+			}
+		}
+	}
+	return "dirty:" + hex.EncodeToString(h.Sum(nil))
 }

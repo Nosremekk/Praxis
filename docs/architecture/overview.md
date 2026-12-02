@@ -90,11 +90,15 @@ flowchart TD
 
 ## 4. Responsabilidades dos Módulos Planejados
 
-### 4.1. Fundação (Implementada na Fase 1.0) `[CONFIRMADO]`
-- **`cmd/praxis` & `internal/cli`:** Ponto de entrada, parsing determinístico de flags globais e subcomandos (`help`, `version`).
-- **`internal/config`:** Carregamento, aplicação de valores padrão seguros, sobrescrita controlada por variáveis de ambiente `PRAXIS_*` e validação estrita.
+### 4.1. Fundação e Núcleo Operacional Implementado (Fases 1.0–2.2) `[CONFIRMADO]`
+- **`cmd/praxis` & `internal/cli`:** Ponto de entrada, parsing determinístico de flags globais e subcomandos (`project`, `task`, `queue`, `tool`, `provider`, `model`, `quota`, `inventory`, `contribute`, `self-revalidate`, `self-promote`).
+- **`internal/config`:** Carregamento, aplicação de valores padrão seguros, layout XDG (`~/.config/praxis`, `~/.local/share/praxis`) e validação estrita.
 - **`internal/logging`:** Logging estruturado baseado exclusivamente em `log/slog` (`text` e `json`).
 - **`internal/version`:** Metadados de versão, revisão, plataforma e versão do runtime Go.
+- **`internal/storage`:** Persistência ACID em SQLite (migrações `v1`–`v4`), fila operacional com claim atômico, catálogo dinâmico de modelos, observações de cotas, snapshots sanitizados, histórico de desempenho e auditoria de decisões de seleção.
+- **`internal/provider`:** Contratos agnósticos de fornecedor (`Provider`, `ModelDiscoverer`, `QuotaObserver`), autoridade financeira *fail-closed* (`FinancialAuthority`, `FinancialAccessMode`) e adaptador oficial `antigravity-cli` (metadados `agy models`/`agy usage --json` sem inferência e transporte `--print`).
+- **`internal/tools`:** Catálogo fechado de ferramentas determinísticas, `ToolCache` isolado por projeto com digest do working tree (`ComputeWorkingTreeDigest`) e `ContextBuilder` agnóstico de fornecedor com orçamento explícito e entrega verificável ao implementador.
+- **`internal/selector`:** Classificação determinística `T0`–`T4`, perfis operacionais (`economy`, `balanced`, `performance`, `maximum_quality`, `overnight`) e motor de seleção reproduzível sem pontuações inventadas.
 
 ### 4.2. Módulos de Domínio Futuros `[PROPOSTO]`
 - **Orquestrador e Máquina de Estados:** Recebe objetivos de alto nível, coordena o grafo acíclico dirigido (DAG) de tarefas e dependências, registra checkpoints transacionais e permite pausa, retomada e recuperação pós-reinicialização.

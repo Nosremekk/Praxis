@@ -350,6 +350,109 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		}
 	}
 
+	if current < 4 {
+		v4Stmts := []string{
+			`CREATE TABLE IF NOT EXISTS provider_snapshots (
+				snapshot_id TEXT PRIMARY KEY,
+				provider_id TEXT NOT NULL,
+				provider_version TEXT NOT NULL,
+				kind TEXT NOT NULL,
+				method TEXT NOT NULL,
+				observed_at TEXT NOT NULL,
+				parse_status TEXT NOT NULL,
+				parse_error TEXT NOT NULL DEFAULT '',
+				raw_sanitized TEXT NOT NULL DEFAULT '',
+				diff_summary_json TEXT NOT NULL DEFAULT '{}'
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_provider_snapshots_lookup ON provider_snapshots(provider_id, kind, observed_at DESC)`,
+			`CREATE TABLE IF NOT EXISTS model_catalog (
+				provider_id TEXT NOT NULL,
+				model_id TEXT NOT NULL,
+				display_name TEXT NOT NULL DEFAULT '',
+				family TEXT NOT NULL DEFAULT '',
+				effort_variants_json TEXT NOT NULL DEFAULT '[]',
+				announced_caps_json TEXT NOT NULL DEFAULT '[]',
+				observed_caps_json TEXT NOT NULL DEFAULT '[]',
+				quota_group TEXT NOT NULL DEFAULT '',
+				availability_state TEXT NOT NULL,
+				first_observed_at TEXT NOT NULL,
+				last_observed_at TEXT NOT NULL,
+				removed_at TEXT NOT NULL DEFAULT '',
+				provenance TEXT NOT NULL DEFAULT '',
+				confidence TEXT NOT NULL DEFAULT 'none',
+				isolated_compat TEXT NOT NULL DEFAULT 'unknown',
+				metadata_json TEXT NOT NULL DEFAULT '{}',
+				PRIMARY KEY (provider_id, model_id)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_model_catalog_provider_state ON model_catalog(provider_id, availability_state)`,
+			`CREATE TABLE IF NOT EXISTS quota_observations (
+				observation_id TEXT PRIMARY KEY,
+				provider_id TEXT NOT NULL,
+				provider_version TEXT NOT NULL,
+				quota_group TEXT NOT NULL,
+				group_description TEXT NOT NULL DEFAULT '',
+				bucket_id TEXT NOT NULL DEFAULT '',
+				window TEXT NOT NULL,
+				remaining_percent REAL,
+				absolute_limit INTEGER,
+				observed_usage INTEGER,
+				disabled INTEGER NOT NULL DEFAULT 0,
+				reset_at TEXT NOT NULL DEFAULT '',
+				observed_at TEXT NOT NULL,
+				valid_until TEXT NOT NULL DEFAULT '',
+				validity TEXT NOT NULL,
+				source TEXT NOT NULL DEFAULT '',
+				member_hints_json TEXT NOT NULL DEFAULT '[]'
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_quota_obs_provider_group ON quota_observations(provider_id, quota_group, window, observed_at DESC)`,
+			`CREATE TABLE IF NOT EXISTS model_performance (
+				record_id TEXT PRIMARY KEY,
+				task_id TEXT NOT NULL,
+				project_id TEXT NOT NULL,
+				provider_id TEXT NOT NULL,
+				requested_model TEXT NOT NULL,
+				observed_model TEXT NOT NULL,
+				identity_confirmed INTEGER NOT NULL DEFAULT 0,
+				task_category TEXT NOT NULL DEFAULT '',
+				validation_profile TEXT NOT NULL DEFAULT '',
+				context_hash TEXT NOT NULL DEFAULT '',
+				context_bytes INTEGER NOT NULL DEFAULT 0,
+				input_tokens INTEGER NOT NULL DEFAULT 0,
+				output_tokens INTEGER NOT NULL DEFAULT 0,
+				thinking_tokens INTEGER NOT NULL DEFAULT 0,
+				cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+				total_tokens INTEGER NOT NULL DEFAULT 0,
+				tokens_observed INTEGER NOT NULL DEFAULT 0,
+				duration_ms INTEGER NOT NULL DEFAULT 0,
+				technical_verdict TEXT NOT NULL DEFAULT '',
+				operational_outcome TEXT NOT NULL DEFAULT '',
+				attempts INTEGER NOT NULL DEFAULT 1,
+				human_intervention INTEGER NOT NULL DEFAULT 0,
+				recorded_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_model_perf_provider_model ON model_performance(provider_id, observed_model, recorded_at DESC)`,
+			`CREATE TABLE IF NOT EXISTS selection_decisions (
+				decision_id TEXT PRIMARY KEY,
+				task_id TEXT NOT NULL,
+				project_id TEXT NOT NULL,
+				decision_hash TEXT NOT NULL,
+				snapshot_ref TEXT NOT NULL DEFAULT '',
+				selected_model TEXT NOT NULL DEFAULT '',
+				decision_json TEXT NOT NULL,
+				recorded_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_selection_decisions_task ON selection_decisions(task_id, recorded_at DESC)`,
+		}
+		for _, stmt := range v4Stmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("migration v4 failed (%s): %w", stmt, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (4, ?)`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return fmt.Errorf("record migration v4: %w", err)
+		}
+	}
+
 	return tx.Commit()
 }
 

@@ -155,6 +155,14 @@ Medições reais executadas localmente (`go test -v -count=1 ./internal/tools -r
 > - **Confirmado:** determinismo byte-a-byte (`BundleHash` idêntico entre execuções frias e quentes), aceleração do `ToolCache` local (`24x` a `81x` nas fixtures), isolamento de cache entre projetos, zero execução de código-alvo na análise AST Python (`python3 -I -S -B`) e redução mensurada em **bytes locais** (`is_provider_measurement: false`).
 > - **Pendente:** o impacto real em **tokens reportados pelo fornecedor** e latência de inferência em projetos reais só poderá ser afirmado após experimentos controlados futuros com o provedor.
 
+### Fase 2.2 — Observação Real de Metadados do Antigravity CLI (`1.5.22`, zero inferência)
+Consulta direta exclusivamente de metadados executada em `2026-12-02` (`num_turns: 0`, `duration_seconds: 0`, todos os contadores de tokens `0`):
+- **`agy models`:** retornou **20 identificadores** (`gemini-4-neon-{high,xhigh,medium,low}`, `gemini-4-carbon-{medium,high,low}`, `gemini-4-hydrogen-{high,xhigh,medium,low}`, `gemini-pro-orchestrator{-neon,,-argon}`, `claude-opus-5-5-{low,medium,high}`, `claude-sonnet-5-5-{low,medium,high}`). Presença na listagem é classificada como `account_available` com confiança `none` (nunca confirmação operacional).
+- **`agy usage --json`:** retornou JSON estruturado em `command.data.groups[].buckets[]` com **2 grupos de cota compartilhada**:
+  - `Gemini Models`: `weekly` (`28,2%` restante, reset `2026-12-08T11:18:41Z`) e `5h` (`30,0%` restante, reset `2026-12-02T22:34:28Z`).
+  - `Claude and GPT models`: `weekly` (`0%` esgotado, reset `2026-12-06T17:42:47Z`) e `5h` (`disabled: true`, `remaining_fraction: 1` — janela 5h desativada enquanto o limite semanal permanece esgotado).
+- **Campos ausentes preservados como desconhecidos (`null`):** limites absolutos (`absolute_limit`) e consumo absoluto (`observed_usage`) não são fornecidos por `agy usage --json` e não são estimados nem convertidos a partir de tokens.
+
 ---
 
 ## 2. Como Reproduzir Benchmarks Go (Fase 1.4)

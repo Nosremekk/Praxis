@@ -67,7 +67,11 @@ Detailed architectural documentation is available in [`docs/architecture/overvie
 - **Reusable deterministic tools, per-project cache, and pre-inference context preparation (Phase 2.1):**
   - Closed, auditable built-in tool catalog (`praxis tool list|show|run`) covering Git (`git.repo.inventory`, `git.history`, `git.diff.summary`), bounded filesystem (`fs.search`, `fs.read_range`), static analysis (`go.symbols`, `python.symbols` via isolated `python3 -I -S -B` AST without executing target code, `doc.references`), and safe GameMaker inspection (`gamemaker.inspect` for `.yyp`/`.yy` metadata, object hierarchies, GML events, virtual folders, and missing declared files).
   - Persistent per-project deterministic `ToolCache` (`0700`/`0600`) keyed by project, baseline commit, tool ID/version, parameters, and schema version — explicitly separated from provider token caches.
-  - Provider-agnostic `ContextBuilder` (`praxis tool context` and integrated into `praxis queue run`) with explicit byte/file/line/duration budgets, scope/protected-scope enforcement, symlink/hardlink/binary/size rejection, secret redaction, untrusted-input notice, and canonical `BundleHash`.
+  - Provider-agnostic `ContextBuilder` (`praxis tool context` and integrated into `praxis queue run`) with explicit byte/file/line/duration budgets, scope/protected-scope enforcement, symlink/hardlink/binary/size rejection, secret redaction, untrusted-input notice, working-tree content digest invalidation, verifiable delivery to the implementer, and canonical `BundleHash`.
+- **Dynamic model discovery, read-only quota observation, and deterministic selection (Phase 2.2):**
+  - Provider-agnostic `ModelDiscoverer` and `QuotaObserver` contracts (`internal/provider/discovery.go`), with zero-inference Antigravity CLI parsers (`agy models`, `agy usage --json`) and SQLite v4 persistent catalog (`provider_snapshots`, `model_catalog`, `quota_observations`, `model_performance`, `selection_decisions`).
+  - Deterministic `T0`–`T4` task classifier, configurable operational profiles (`economy`, `balanced`, `performance`, `maximum_quality`, `overnight`), and fail-closed `SelectModel` engine (`internal/selector`) enforcing shared quota groups, model/effort compatibility, observed-only performance evidence, and zero paid fallback.
+  - Operational CLI: `praxis provider list|refresh`, `praxis model list|show|history|recommend`, and `praxis quota status|refresh`.
 - **Supervised lifecycle (`internal/selfcycle`):**
   - Single-run execution fingerprints binding project, canonical repository path, baseline commit, scope, prompt hash, validation profile/policy, model/effort, timeout, and backend spec.
   - Deterministic candidate recovery without re-running inference (`praxis self-revalidate`).
@@ -125,6 +129,13 @@ PRAXIS_REAL_BWRAP_TEST=1 go test -v -count=1 ./internal/validator -run TestPytho
 ./praxis tool show -id gamemaker.inspect
 ./praxis tool run -id git.repo.inventory -repo /path/to/repo -input '{"include_files":true}' -json
 ./praxis tool context -project my-project -repo /path/to/repo -objective "Document architecture" -scope docs/ -json
+
+# Refresh provider metadata (models + quotas, zero inference) and run dry-run model recommendation
+./praxis provider list
+./praxis provider refresh -provider antigravity-cli -json
+./praxis model list -include-removed
+./praxis quota status
+./praxis model recommend -title "Refactor architecture" -profile go -op-profile overnight -financial-mode existing_subscription -json
 
 # Inspect local isolation capabilities (Bubblewrap, namespaces, cgroups)
 ./praxis isolation
@@ -184,12 +195,11 @@ Praxis currently integrates with the **Antigravity CLI** (`agy 1.5.22`) over its
 
 ## Roadmap
 
-### Completed (Phases 1.0–2.1)
-- Modular Go foundation, SQLite persistence (migrations v1–v3), XDG persistent directories, Podman/Bubblewrap isolation, independent Go/Python/documentation validators, deterministic inventory, persistent project/task registry, operational queue (`praxis queue`), reusable deterministic tool catalog (`praxis tool`), per-project deterministic `ToolCache`, provider-agnostic `ContextBuilder`, first supervised self-contribution, and first supervised external contribution.
+### Completed (Phases 1.0–2.2)
+- Modular Go foundation, SQLite persistence (migrations v1–v4), XDG persistent directories, Podman/Bubblewrap isolation, independent Go/Python/documentation validators, deterministic inventory, persistent project/task registry, operational queue (`praxis queue`), reusable deterministic tool catalog (`praxis tool`), per-project deterministic `ToolCache` with working-tree digest invalidation, provider-agnostic `ContextBuilder`, dynamic model/quota catalog (`praxis provider|model|quota`), deterministic `T0`–`T4` task classifier & model selector (`internal/selector`), first supervised self-contribution, and first supervised external contribution.
 
 ### Planned
-- **2.2:** Dynamic model discovery, read-only quota observation, and additional provider adapters (such as Codex).
-- **2.3:** Task planning, decomposition, and evidence-based model routing.
+- **2.3:** Task planning, decomposition, and evidence-based model routing (plus future Codex adapter).
 - **2.4:** Autonomous scheduling, deterministic recovery, and overnight execution workflows.
 - **3.0:** Experimental deployment on a 4 GB RAM Linux VPS (`systemd`/cgroups v2).
 - **3.1:** Private web interface for queues, diffs, reports, and human approvals.
