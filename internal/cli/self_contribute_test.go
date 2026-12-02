@@ -8,7 +8,7 @@ import (
 )
 
 func TestSelfContribute_FailClosedDryRunAndConfinementBlock(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY sob -race com writeFakeExperimentBinary.
 
 	// 1. Sem flags de autorização -> ExitUsage fail-closed
 	var out1, err1 bytes.Buffer
@@ -96,6 +96,9 @@ exit 99
 	if blkRep.ContributionAuth.FingerprintMatched || blkRep.ContributionAuth.AllRisksAccepted {
 		t.Fatalf("expected both fingerprint and contribution-specific risks rejected, got %+v", blkRep.ContributionAuth)
 	}
+	if blkRep.FailureClass != "authorization_failure" {
+		t.Fatalf("expected failure_class=authorization_failure, got %q", blkRep.FailureClass)
+	}
 
 	// 4. Mesmo com fingerprint exato e todos os 7 riscos aceitos, falha de verificação real
 	// do backend (imagem ausente no fakePodman) continua bloqueando fail-closed!
@@ -118,5 +121,11 @@ exit 99
 	}
 	if !strings.Contains(preflightFailRep.Error, "agent external confinement blocked fail-closed") {
 		t.Fatalf("expected confinement block error when backend prepare fails, got %q", preflightFailRep.Error)
+	}
+	if preflightFailRep.FailureClass != "infrastructure_failure" {
+		t.Fatalf("expected failure_class=infrastructure_failure on backend preflight fail, got %q", preflightFailRep.FailureClass)
+	}
+	if preflightFailRep.StageTimings == nil || preflightFailRep.StageTimings.Preparation == "" {
+		t.Fatalf("expected stage_timings.preparation recorded on preflight fail, got %+v", preflightFailRep.StageTimings)
 	}
 }

@@ -176,6 +176,7 @@ func EvaluateAgentConfinement(
 type ProviderImplementerConfig struct {
 	Backend             isolation.ExecutionBackend
 	ProviderID          string
+	ProviderVersion     string
 	Authority           *provider.FinancialAuthority
 	Financial           provider.FinancialStatus
 	TaskID              string
@@ -194,6 +195,7 @@ type ProviderImplementerConfig struct {
 	Limits              isolation.ResourceLimits
 	DisableSELinux      bool
 	ConfinementEvidence *ConfinementEvidence
+	TelemetryOut        *ImplementerTelemetry // opcional: recebe métricas/limpeza do container e durações de etapa
 }
 
 // FirstRealContributionAllowedScope define os únicos arquivos autorizados para a primeira tarefa real N2.
@@ -319,10 +321,28 @@ func NewProviderImplementer(cfg ProviderImplementerConfig, outMeta **provider.CL
 		if err := cfg.Backend.Prepare(ctx, spec); err != nil {
 			return fmt.Errorf("backend prepare: %w", err)
 		}
+		implStart := time.Now()
 		outcome, runErr := cfg.Backend.Run(ctx, spec)
+		implDur := time.Since(implStart)
 
+		if cfg.TelemetryOut != nil {
+			mCopy := outcome.Metrics
+			cleaned := outcome.CleanedUp
+			cfg.TelemetryOut.ContainerMetrics = &mCopy
+			cfg.TelemetryOut.ContainerCleanedUp = &cleaned
+			cfg.TelemetryOut.ImplementationDur = implDur
+		}
+
+		execMode := strings.TrimSpace(cfg.ExecutionMode)
+		if execMode == "" {
+			execMode = "accept-edits"
+		}
+		provVer := strings.TrimSpace(cfg.ProviderVersion)
+		if provVer == "" {
+			provVer = "unknown"
+		}
 		if outMeta != nil {
-			meta := buildMetaFromOutcome(provID, cfg.Model, outcome)
+			meta := buildMetaFromOutcome(provID, provVer, execMode, cfg.Model, outcome)
 			*outMeta = &meta
 		}
 		if runErr != nil {
@@ -331,16 +351,26 @@ func NewProviderImplementer(cfg ProviderImplementerConfig, outMeta **provider.CL
 
 		// 6. Sincroniza alterações (incluindo exclusões) da cópia exportada de volta para
 		// a worktree candidata com validação estrita contra symlinks, hardlinks, especiais e limites.
+		syncStart := time.Now()
 		if err := syncExportBackToWorktree(exportDir, worktreeDir); err != nil {
 			return fmt.Errorf("sync exported workspace back to candidate worktree: %w", err)
+		}
+		if cfg.TelemetryOut != nil {
+			cfg.TelemetryOut.SyncDur = time.Since(syncStart)
 		}
 		return nil
 	}
 }
 
-func buildMetaFromOutcome(providerID, requestedModel string, outcome isolation.ExecutionOutcome) provider.CLIExecutionMetadata {
+func buildMetaFromOutcome(providerID, providerVersion, requestedMode, requestedModel string, outcome isolation.ExecutionOutcome) provider.CLIExecutionMetadata {
+	effectiveMode := "unknown"
+	lowerErr := strings.ToLower(outcome.Stderr)
+	if strings.Contains(lowerErr, "has no effect") && strings.Contains(lowerErr, "--mode") {
+		effectiveMode = "ignored"
+	}
 	meta := provider.CLIExecutionMetadata{
 		ProviderID:               providerID,
+		ProviderVersion:          providerVersion,
 		Transport:                string(provider.TransportCLI),
 		RequestedModel:           requestedModel,
 		ObservedModel:            "unknown",
@@ -348,9 +378,13 @@ func buildMetaFromOutcome(providerID, requestedModel string, outcome isolation.E
 		UsageObserved:            "unavailable",
 		ToolInvocationsObserved:  "unknown",
 		NoEditToolsExecutedState: "unknown",
-		ExitCode:                 outcome.ExitCode,
-		TotalDuration:            outcome.Metrics.WallDuration.String(),
-		Simulated:                false,
+		Mode: provider.ModeEnforcementStatus{
+			Requested: requestedMode,
+			Effective: effectiveMode,
+		},
+		ExitCode:      outcome.ExitCode,
+		TotalDuration: outcome.Metrics.WallDuration.String(),
+		Simulated:     false,
 		Settings: provider.SettingsEnforcementStatus{
 			Requested:           `{"useG1Credits":false}`,
 			PreparedLocally:     true,

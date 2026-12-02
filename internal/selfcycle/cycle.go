@@ -100,6 +100,8 @@ type CycleResult struct {
 	ReportHash           string                         `json:"report_hash"`
 	Bundle               validator.SavedBundle          `json:"bundle"`
 	Diff                 string                         `json:"diff"`
+	StageTimings         StageTimings                   `json:"stage_timings,omitempty"`
+	FailureClass         FailureClass                   `json:"failure_class,omitempty"`
 	PromotionInstruction string                         `json:"promotion_instruction"`
 	RollbackInstruction  string                         `json:"rollback_instruction"`
 }
@@ -307,18 +309,22 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 	diffBytes, _ := runGitDiff(ctx, ws.WorktreePath, baseline.BaseCommit)
 
 	// 7. Auditoria determinística do diff (Git + AST + SelfGuard).
+	auditStart := time.Now()
 	auditRep, err := validator.AuditCandidate(ctx, baseline, ws.WorktreePath, req.AllowedScope)
+	auditDur := time.Since(auditStart)
 	if err != nil {
 		return CycleResult{}, fmt.Errorf("audit candidate: %w", err)
 	}
 
 	// 8. Validação independente (exigindo isolamento obrigatório).
+	valStart := time.Now()
 	var candRun *validator.TestRunSummary
 	realRun, runErr := validator.RunOfficialValidation(ctx, ws.WorktreePath, validator.RunOptions{
 		RequiredIsolation: req.RequiredIsolation,
 		IsolationProbe:    req.IsolationProbe,
 		RunRace:           req.RunRace,
 	})
+	valDur := time.Since(valStart)
 	if runErr == nil {
 		candRun = &realRun
 	} else if errors.Is(runErr, isolation.ErrIsolationUnavailable) && req.AllowSimulatedRun {
@@ -411,17 +417,22 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 	_ = store.RecordEvent(ctx, claimed.ID, string(claimed.State), claimed.Result.Summary)
 
 	return CycleResult{
-		Supervisor:           supID,
-		PolicyManifest:       policyManifest,
-		Task:                 claimed,
-		Workspace:            ws,
-		Baseline:             baseline,
-		ProviderMeta:         capturedMeta,
-		Report:               report,
-		ReportMarkdown:       mdReport,
-		ReportHash:           repHash,
-		Bundle:               bundle,
-		Diff:                 diffBytes,
+		Supervisor:     supID,
+		PolicyManifest: policyManifest,
+		Task:           claimed,
+		Workspace:      ws,
+		Baseline:       baseline,
+		ProviderMeta:   capturedMeta,
+		Report:         report,
+		ReportMarkdown: mdReport,
+		ReportHash:     repHash,
+		Bundle:         bundle,
+		Diff:           diffBytes,
+		StageTimings: StageTimings{
+			Audit:      auditDur.String(),
+			Validation: valDur.String(),
+		},
+		FailureClass:         ClassifyCycleFailure(nil, &report, capturedMeta),
 		PromotionInstruction: promoInstr,
 		RollbackInstruction:  fmt.Sprintf("Descartar worktree com segurança: git -C %s worktree remove --force %s", ws.RepoPath, ws.WorktreePath),
 	}, nil

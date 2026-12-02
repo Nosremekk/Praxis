@@ -32,7 +32,8 @@ func TestProviderExperiment_FailClosedWithoutAuthorization(t *testing.T) {
 }
 
 func TestProviderExperiment_DryRunAndAuthorizedFakeExecution(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY entre os.WriteFile de scripts
+	// executáveis temporários e fork()/exec() concorrentes sob -race.
 	bin := writeFakeExperimentBinary(t, `
 if [ "$1" = "--version" ]; then
   echo "1.5.21"
@@ -94,7 +95,8 @@ echo '{"result":"PRAXIS_OK","model":"gemini-4-hydrogen-low","tool_calls":[],"usa
 }
 
 func TestProviderExperiment_HonestCriteriaWhenEvidenceIncompleteOrFailed(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY entre os.WriteFile de scripts
+	// executáveis temporários e fork()/exec() concorrentes sob -race.
 
 	// Caso A: workspace intacto, mas sem model nem tool_calls no JSON -> NÃO pode marcar all_criteria_met=true
 	binIncomplete := writeFakeExperimentBinary(t, `
@@ -156,7 +158,7 @@ exit 2
 		t.Fatalf("unmarshal repB: %v", err)
 	}
 	if repB.ExitCode != 2 || repB.FailureStage != "subprocess" {
-		t.Fatalf("expected exit_code=2 and failure_stage=subprocess, got exit=%d stage=%q", repB.ExitCode, repB.FailureStage)
+		t.Fatalf("expected exit_code=2 and failure_stage=subprocess, got exit=%d stage=%q err=%q", repB.ExitCode, repB.FailureStage, repB.Error)
 	}
 	if !strings.Contains(repB.StderrPreview, "Error: bad arg with Bearer [REDACTED]") {
 		t.Fatalf("expected sanitized stderr_preview, got %q", repB.StderrPreview)
@@ -170,7 +172,7 @@ exit 2
 }
 
 func TestProviderExperiment_PodmanBackendDryRunResidualRisksAndFakeRun(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY sob -race.
 
 	fakeAgy := writeFakeExperimentBinary(t, `echo "1.5.22"`)
 	runArgsLog := filepath.Join(t.TempDir(), "podman_run_args.txt")

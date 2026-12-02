@@ -87,6 +87,25 @@ Evidência real inspecionada diretamente em `/tmp/praxis-confined-exp-1767440047
 
 > **Nota metodológica obrigatória:** Esta tabela é estritamente descritiva. **Não atribuir causalidade ao Podman** pelas diferenças de duração ou tokens: as duas execuções utilizaram versões distintas do Antigravity CLI (`1.5.21` vs. `1.5.22`), configurações distintas (`--disable-slash-commands` e efetividade de `--mode plan`), latência de rede externa variável e representam apenas **uma amostra (`n = 1`) por configuração**.
 
+### Fase 1.5G.5 — Primeira Contribuição Real de Código Confinada (`self-task-real-001`)
+Evidências reais inspecionadas diretamente em `/tmp/praxis-self-real-1206288287/evidence/val-self-task-real-001-1796216103353448973/` (baseline commit `349e93d4161e77071fe55d5a7be7bb3209a2a669`, manifest hash `356cb619805b0376d24f201c5e8792aad47ae6660c44449afd2d8c4c944c77b6`) combinadas com a saída do comando informada pelo proprietário:
+- **Fornecedor / Backend:** `antigravity-cli` (`1.5.22`), `podman_rootless`, `gemini-4-hydrogen-low`, `--mode accept-edits`, `--sandbox`, `--settings '{"useG1Credits":false}'`
+- **Desfecho da execução:** `provider_status: SUCCESS`, `exit_code: 0`, `simulated: false`, `verdict: rejected` *(rejeitado exclusivamente por falso-negativo em `go test -race` no teste pré-existente `internal/cli/provider_experiment_test.go:159`, não por defeito no código produzido pelo agente)*
+- **Durações observadas:**
+  - Agente (container): `13.562544815s` | Fornecedor (`duration_seconds`): `10.296799804s`
+  - Validação independente (`bwrap`): `1m30.80614088s` (`gofmt`: `24.58ms`, `go vet`: `14.95s`, `go test -json`: `22.63s`, `go test -race`: `40.27s`, `go build`: `12.94s`)
+- **Consumo de tokens bruto reportado pelo fornecedor (primeira observação positiva de cache):**
+  - `input_tokens`: `18288`
+  - `output_tokens`: `605`
+  - `thinking_tokens`: `140`
+  - **`cache_read_tokens`: `21482`** *(primeira observação positiva de cache nos experimentos realizados)*
+  - `total_tokens`: `18893`
+- **Ressalvas metodológicas obrigatórias sobre `cache_read_tokens`:**
+  - **Não assumir** economia financeira proporcional.
+  - **Não assumir** redução equivalente de cotas.
+  - **Não assumir** que `cache_read_tokens` deva ser subtraído de `total_tokens` (preservar integralmente os valores brutos reportados pelo fornecedor).
+  - **Não assumir** que o cache foi necessariamente causado pela reutilização de uma sessão específica.
+
 ---
 
 ## 2. Como Reproduzir Benchmarks Go (Fase 1.4)

@@ -439,3 +439,65 @@ func TestBuildAgentExecutionSpec_EditModeSandboxAndBinarySHA256(t *testing.T) {
 		t.Fatalf("expected SHA-256 blocking reason, got: %v", chk.BlockingReasons)
 	}
 }
+
+func TestClassifyCycleFailure_AndTelemetryFields(t *testing.T) {
+	t.Parallel()
+
+	// 1. Falha de validação (ex.: go test -race falhou sem findings no escopo)
+	valRep := &validator.ValidationReport{
+		CandidateRun: &validator.TestRunSummary{
+			FormatStatus: validator.CheckPassed,
+			VetStatus:    validator.CheckPassed,
+			TestStatus:   validator.CheckPassed,
+			RaceStatus:   validator.CheckFailed,
+			BuildStatus:  validator.CheckPassed,
+		},
+		Comparison: validator.Comparison{
+			Verdict: validator.VerdictRejected,
+			Reasons: []string{"go test -race check failed"},
+		},
+	}
+	if got := ClassifyCycleFailure(nil, valRep, nil); got != FailureValidation {
+		t.Fatalf("expected FailureValidation, got %q", got)
+	}
+
+	// 2. Violação de escopo / arquivo protegido
+	scopeRep := &validator.ValidationReport{
+		Comparison: validator.Comparison{
+			Verdict:               validator.VerdictRejected,
+			ProtectedFilesTouched: []string{"internal/selfguard/selfguard.go"},
+		},
+	}
+	if got := ClassifyCycleFailure(nil, scopeRep, nil); got != FailureScopeViolation {
+		t.Fatalf("expected FailureScopeViolation, got %q", got)
+	}
+
+	// 3. Erro de autorização financeira
+	finErr := &provider.ProviderError{Kind: provider.ErrKindFinancialBlocked, Message: "blocked"}
+	if got := ClassifyCycleFailure(finErr, nil, nil); got != FailureAuthorization {
+		t.Fatalf("expected FailureAuthorization, got %q", got)
+	}
+
+	// 4. Erro de infraestrutura / confinamento
+	if got := ClassifyCycleFailure(ErrAgentConfinementBlocked, nil, nil); got != FailureInfrastructure {
+		t.Fatalf("expected FailureInfrastructure, got %q", got)
+	}
+
+	// 5. Falha do fornecedor (exit != 0)
+	if got := ClassifyCycleFailure(errors.New("run failed"), nil, &provider.CLIExecutionMetadata{ExitCode: 2}); got != FailureProvider {
+		t.Fatalf("expected FailureProvider, got %q", got)
+	}
+
+	// 6. buildMetaFromOutcome preenche provider_version, mode.requested e mode.effective=unknown
+	meta := buildMetaFromOutcome("antigravity-cli", "1.5.22", "accept-edits", "gemini-4-hydrogen-low", isolation.ExecutionOutcome{
+		ExitCode:  0,
+		CleanedUp: true,
+		Stdout:    `{"status":"SUCCESS","num_turns":1,"usage":{"input_tokens":18288,"output_tokens":605,"thinking_tokens":140,"cache_read_tokens":21482,"total_tokens":18893}}`,
+	})
+	if meta.ProviderVersion != "1.5.22" || meta.Mode.Requested != "accept-edits" || meta.Mode.Effective != "unknown" {
+		t.Fatalf("unexpected telemetry meta: ver=%q mode=%+v", meta.ProviderVersion, meta.Mode)
+	}
+	if meta.Tokens.CacheReadTokens != 21482 || meta.Tokens.TotalTokens != 18893 {
+		t.Fatalf("expected raw cache_read_tokens=21482 and total_tokens=18893 preserved, got %+v", meta.Tokens)
+	}
+}

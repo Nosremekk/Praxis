@@ -18,6 +18,7 @@ import (
 	"praxis/internal/isolation"
 	"praxis/internal/provider"
 	"praxis/internal/selfcycle"
+	"praxis/internal/validator"
 )
 
 const (
@@ -93,6 +94,15 @@ func EvaluateContributionAuthorization(taskID string, allowedScope []string, exp
 	return auth
 }
 
+// ValidationStagesSummary resume o status objetivo de cada etapa do validador independente.
+type ValidationStagesSummary struct {
+	Format validator.CheckStatus `json:"format"`
+	Vet    validator.CheckStatus `json:"vet"`
+	Test   validator.CheckStatus `json:"test"`
+	Race   validator.CheckStatus `json:"race"`
+	Build  validator.CheckStatus `json:"build"`
+}
+
 // SelfContributeReport consolida o plano completo (dry-run, sem segredos) ou o
 // resultado supervisionado da primeira tarefa real N2 no Project Self.
 type SelfContributeReport struct {
@@ -110,6 +120,9 @@ type SelfContributeReport struct {
 	XDGEnv                              []string                           `json:"xdg_env,omitempty"`
 	NetworkPolicy                       isolation.NetworkPolicy            `json:"network_policy"`
 	ResourceLimits                      isolation.ResourceLimits           `json:"resource_limits"`
+	ContainerMetrics                    *isolation.ResourceMetrics         `json:"container_metrics,omitempty"`
+	ContainerCleanedUp                  *bool                              `json:"container_cleaned_up,omitempty"`
+	StageTimings                        *selfcycle.StageTimings            `json:"stage_timings,omitempty"`
 	ExecutionMode                       string                             `json:"execution_mode"`
 	InternalSandboxRequested            bool                               `json:"internal_sandbox_requested"`
 	AuthState                           string                             `json:"auth_state"`
@@ -129,6 +142,9 @@ type SelfContributeReport struct {
 	PromptPreview                       string                             `json:"prompt_preview,omitempty"`
 	CandidateStatus                     string                             `json:"candidate_status,omitempty"`
 	Verdict                             string                             `json:"verdict,omitempty"`
+	VerdictReasons                      []string                           `json:"verdict_reasons,omitempty"`
+	ValidationStages                    *ValidationStagesSummary           `json:"validation_stages,omitempty"`
+	FailureClass                        selfcycle.FailureClass             `json:"failure_class,omitempty"`
 	FindingsCount                       int                                `json:"findings_count,omitempty"`
 	EvidenceDir                         string                             `json:"evidence_dir,omitempty"`
 	ManifestHash                        string                             `json:"manifest_hash,omitempty"`
@@ -245,9 +261,11 @@ func runSelfContribute(args []string, stdout, stderr io.Writer) int {
 		PIDsMax:  pidsMax,
 		CPUs:     cpus,
 	}
+	implTelemetry := &selfcycle.ImplementerTelemetry{}
 	implCfg := selfcycle.ProviderImplementerConfig{
 		Backend:          backend,
 		ProviderID:       "antigravity-cli",
+		ProviderVersion:  agyVersion,
 		TaskID:           selfContributeTaskID,
 		Model:            strings.TrimSpace(model),
 		Timeout:          timeout,
@@ -260,6 +278,7 @@ func runSelfContribute(args []string, stdout, stderr io.Writer) int {
 		ForbiddenPaths:   []string{absRepo},
 		Network:          isolation.NetworkIsolatedPasta,
 		Limits:           limits,
+		TelemetryOut:     implTelemetry,
 	}
 	spec := selfcycle.BuildAgentExecutionSpec(implCfg, "<disposable-exported-workspace-without-.git>")
 	confCheck := selfcycle.EvaluateAgentConfinement(backend, caps, spec, nil)
@@ -372,6 +391,11 @@ func runSelfContribute(args []string, stdout, stderr io.Writer) int {
 	// 1. Gate de autorização vinculada (fingerprint + escopo + riscos específicos da contribuição).
 	// Aceitação de riscos jamais substitui requisitos obrigatórios de confinamento abaixo.
 	if capErr != nil || agyErr != nil || !contribAuth.AllAuthorized || strings.TrimSpace(dedicatedHomeDir) == "" {
+		if !contribAuth.AllAuthorized {
+			rep.FailureClass = selfcycle.FailureAuthorization
+		} else {
+			rep.FailureClass = selfcycle.FailureInfrastructure
+		}
 		rep.Error = fmt.Sprintf("%v: %s", selfcycle.ErrAgentConfinementBlocked, strings.Join(blocking, "; "))
 		_ = encodeJSONIndented(stdout, rep)
 		return ExitError
@@ -379,9 +403,15 @@ func runSelfContribute(args []string, stdout, stderr io.Writer) int {
 
 	// 2. Verificação real determinística de pré-condições de confinamento para o fingerprint atual
 	// (sem inferência) antes de emitir ConfinementEvidence de uso único.
+	totalStart := time.Now()
+	prepStart := time.Now()
 	ev, verifyErr := verifyAndIssueContributionConfinement(ctx, backend, caps, spec, agyVersion)
+	prepDur := time.Since(prepStart)
 	if verifyErr != nil {
 		rep.ConfinementCheck = selfcycle.EvaluateAgentConfinement(backend, caps, spec, nil)
+		rep.BlockingReasons = append([]string(nil), rep.ConfinementCheck.BlockingReasons...)
+		rep.FailureClass = selfcycle.FailureInfrastructure
+		rep.StageTimings = &selfcycle.StageTimings{Preparation: prepDur.String(), Total: time.Since(totalStart).String()}
 		rep.Error = fmt.Sprintf("%v: %v", selfcycle.ErrAgentConfinementBlocked, verifyErr)
 		_ = encodeJSONIndented(stdout, rep)
 		return ExitError
@@ -389,7 +419,11 @@ func runSelfContribute(args []string, stdout, stderr io.Writer) int {
 	implCfg.ConfinementEvidence = ev
 	confCheck = selfcycle.EvaluateAgentConfinement(backend, caps, spec, ev)
 	rep.ConfinementCheck = confCheck
+	// Atualiza blocking_reasons com o estado efetivo pós-emissão de ConfinementEvidence.
+	rep.BlockingReasons = append([]string(nil), confCheck.BlockingReasons...)
 	if !confCheck.ExternalConfinementGuaranteed {
+		rep.FailureClass = selfcycle.FailureInfrastructure
+		rep.StageTimings = &selfcycle.StageTimings{Preparation: prepDur.String(), Total: time.Since(totalStart).String()}
 		rep.Error = fmt.Sprintf("%v: %s", selfcycle.ErrAgentConfinementBlocked, strings.Join(confCheck.BlockingReasons, "; "))
 		_ = encodeJSONIndented(stdout, rep)
 		return ExitError
@@ -399,12 +433,14 @@ func runSelfContribute(args []string, stdout, stderr io.Writer) int {
 	// sem promoção automática, validação independente com race detector).
 	auth, err := provider.NewFinancialAuthority()
 	if err != nil {
+		rep.FailureClass = selfcycle.FailureSupervisor
 		rep.Error = err.Error()
 		_ = encodeJSONIndented(stdout, rep)
 		return ExitError
 	}
 	tmpRoot, err := os.MkdirTemp("", "praxis-self-real-*")
 	if err != nil {
+		rep.FailureClass = selfcycle.FailureSupervisor
 		rep.Error = err.Error()
 		_ = encodeJSONIndented(stdout, rep)
 		return ExitError
@@ -417,6 +453,7 @@ func runSelfContribute(args []string, stdout, stderr io.Writer) int {
 		2*timeout,
 	)
 	if err != nil {
+		rep.FailureClass = selfcycle.FailureAuthorization
 		rep.Error = err.Error()
 		_ = encodeJSONIndented(stdout, rep)
 		return ExitError
@@ -449,14 +486,43 @@ func runSelfContribute(args []string, stdout, stderr io.Writer) int {
 	if capturedMeta != nil {
 		rep.Settings = capturedMeta.Settings
 	}
+	rep.ContainerMetrics = implTelemetry.ContainerMetrics
+	rep.ContainerCleanedUp = implTelemetry.ContainerCleanedUp
+	timings := &selfcycle.StageTimings{
+		Preparation: prepDur.String(),
+		Total:       time.Since(totalStart).String(),
+	}
+	if implTelemetry.ImplementationDur > 0 {
+		timings.Implementation = implTelemetry.ImplementationDur.String()
+	}
+	if implTelemetry.SyncDur > 0 {
+		timings.Sync = implTelemetry.SyncDur.String()
+	}
 	if cycleErr != nil {
+		rep.StageTimings = timings
+		rep.FailureClass = selfcycle.ClassifyCycleFailure(cycleErr, nil, capturedMeta)
 		rep.Error = cycleErr.Error()
 		_ = encodeJSONIndented(stdout, rep)
 		return ExitError
 	}
 
+	timings.Audit = cycleRes.StageTimings.Audit
+	timings.Validation = cycleRes.StageTimings.Validation
+	rep.StageTimings = timings
 	rep.CandidateStatus = string(cycleRes.Task.State)
 	rep.Verdict = string(cycleRes.Report.Comparison.Verdict)
+	rep.VerdictReasons = append([]string(nil), cycleRes.Report.Comparison.Reasons...)
+	if cycleRes.Report.CandidateRun != nil {
+		cr := cycleRes.Report.CandidateRun
+		rep.ValidationStages = &ValidationStagesSummary{
+			Format: cr.FormatStatus,
+			Vet:    cr.VetStatus,
+			Test:   cr.TestStatus,
+			Race:   cr.RaceStatus,
+			Build:  cr.BuildStatus,
+		}
+	}
+	rep.FailureClass = cycleRes.FailureClass
 	rep.FindingsCount = len(cycleRes.Report.Audit.Findings)
 	rep.EvidenceDir = cycleRes.Bundle.RunDir
 	rep.ManifestHash = cycleRes.Bundle.Manifest.ManifestHash
