@@ -82,6 +82,7 @@ type CycleRequest struct {
 	ProviderMetaRef    **provider.CLIExecutionMetadata
 	RequiredIsolation  isolation.Level
 	IsolationProbe     *isolation.ProbeReport
+	RunRace            bool
 	AllowSimulatedRun  bool // permite avaliação com execução claramente marcada Simulated:true quando sandbox indisponível
 	CleanupWorktreeEnd bool
 }
@@ -316,7 +317,7 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 	realRun, runErr := validator.RunOfficialValidation(ctx, ws.WorktreePath, validator.RunOptions{
 		RequiredIsolation: req.RequiredIsolation,
 		IsolationProbe:    req.IsolationProbe,
-		RunRace:           false,
+		RunRace:           req.RunRace,
 	})
 	if runErr == nil {
 		candRun = &realRun

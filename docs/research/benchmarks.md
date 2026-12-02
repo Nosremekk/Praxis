@@ -61,6 +61,32 @@ Evidência real inspecionada diretamente em `/tmp/praxis-real-exp-1724475466/exp
 - **Honestidade das evidências:** `workspace_clean: true`, `tool_invocations_observed: "unknown"`, `no_edit_tools_executed_state: "unknown"`, `settings.confirmed_externally: "unknown"`, `all_criteria_met: false` *(comunicação real validada, mas modelo observado, telemetria de ferramentas e confirmação financeira externa permanecem incompletos)*.
 - **Incompatibilidade real descoberta em `stderr`:** `warning: --mode plan has no effect while slash command expansion is disabled.`
 
+### Fase 1.5G.3 — Primeira Inferência Real Confinada (`PodmanRootlessBackend`)
+Evidência real inspecionada diretamente em `/tmp/praxis-confined-exp-1767440047/experiment-report.json` (commit informado pelo proprietário: `0cc32e8`, executado via `praxis provider-experiment -backend podman`):
+- **Fornecedor / Transporte:** `antigravity-cli` (`agy 1.5.22`, `TransportCLI`, `--mode plan`, `--sandbox`, sem `--disable-slash-commands`, `--settings '{"useG1Credits":false}'`)
+- **Backend / Imagem:** `podman_rootless`, `localhost/praxis-antigravity-agent:bookworm-slim` (`sha256:31d245c206114c2e3a12b6f7e1987194b5049204f28df57a2257fd5d68bad76e`), rede `pasta`, `1536 MiB / 256 PIDs / 1.5 CPU`
+- **Modelo solicitado:** `gemini-4-hydrogen-low` | **Modelo observado:** `unknown`
+- **Resultado:** `PRAXIS_OK` | `status: "SUCCESS"` | `exit_code: 0` | `workspace_clean: true` | `container_cleaned_up: true` | `oom_killed: false` | `all_criteria_met: false`
+- **Duração total observada pelo Praxis:** `5.684161553s` | **Duração reportada pelo `agy`:** `1.839263056s` | **Turnos:** `1`
+- **Consumo de tokens observado:** `input_tokens: 11352` | `output_tokens: 66` | `thinking_tokens: 60` | `cache_read_tokens: 0` | `total_tokens: 11418`
+
+#### Comparação Descritiva: Execução Nativa vs. Execução Confinada (`n = 1` por configuração)
+
+| Métrica | Execução Nativa (Fase 1.5B.3) | Execução Confinada (Fase 1.5G.3) |
+| :--- | :--- | :--- |
+| Backend | `native` | `podman_rootless` |
+| Versão `agy` | `1.5.21` | `1.5.22` |
+| Flags divergentes | `--disable-slash-commands` ativo (`--mode plan` ignorado) | sem `--disable-slash-commands` (`--mode plan` efetivo) |
+| Duração total | `5.388432735s` | `5.684161553s` |
+| Duração do fornecedor | `1.651155307s` | `1.839263056s` |
+| `input_tokens` | `10805` | `11352` |
+| `output_tokens` | `38` | `66` |
+| `thinking_tokens` | `32` | `60` |
+| `cache_read_tokens` | `0` | `0` |
+| `total_tokens` | `10843` | `11418` |
+
+> **Nota metodológica obrigatória:** Esta tabela é estritamente descritiva. **Não atribuir causalidade ao Podman** pelas diferenças de duração ou tokens: as duas execuções utilizaram versões distintas do Antigravity CLI (`1.5.21` vs. `1.5.22`), configurações distintas (`--disable-slash-commands` e efetividade de `--mode plan`), latência de rede externa variável e representam apenas **uma amostra (`n = 1`) por configuração**.
+
 ---
 
 ## 2. Como Reproduzir Benchmarks Go (Fase 1.4)

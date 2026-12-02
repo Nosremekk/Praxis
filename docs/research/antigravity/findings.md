@@ -70,3 +70,26 @@ Em `models.txt`, a linha 1 contém `Fetching available models...` no mesmo fluxo
 1. `docs/research/antigravity/agents.txt` está vazio (`0 bytes`), deixando em aberto se o comando `agy agents` requer flags adicionais, autenticação específica ou se não havia agentes customizados registrados.
 2. Em `experiments/acp/`, foi preservada a resposta (`initialize-response.json`), mas não o arquivo contendo a mensagem JSON-RPC exata de requisição enviada em `stdin` nem o comando exato utilizado para invocá-lo. Nos próximos experimentos (Fase 1.1), tanto o `request` quanto o comando/ambiente sanitizado deverão ser versionados junto ao `response`.
 3. Presença da flag `--dangerously-skip-permissions` tanto na CLI principal quanto no `agy acp`, exigindo bloqueio explícito por política no código futuro do Praxis para garantir que jamais seja passada.
+
+---
+
+## 7. Evidências da Primeira Inferência Real Confinada (Fase 1.5G.3)
+
+### Origem e separação epistemológica
+
+- **Diretamente inspecionado pelo agente:** `/tmp/praxis-confined-exp-1767440047/experiment-report.json` (gerado em `2026-12-02T12:44:18Z`).
+- **Informado pelo proprietário:** commit `0cc32e8` (confirmado como `HEAD` local do repositório) e confirmação manual prévia na conta de que `Use AI Credits` estava desativado em Google AI Pro.
+
+### Fatos confirmados no relatório inspecionado
+
+- **Backend / Confinamento:** `podman_rootless`, imagem `localhost/praxis-antigravity-agent:bookworm-slim` (`sha256:31d245c206114c2e3a12b6f7e1987194b5049204f28df57a2257fd5d68bad76e`), rede `pasta`, limites `memory=1536 MiB`, `pids=256`, `cpus=1.5`.
+- **Fornecedor:** `antigravity-cli` versão `1.5.22`, executável `/opt/agy:ro` com SHA-256 `315ce537334df8812d7936b417e2e1adb6327fd4671b1826227b954b8163fb7f`, fingerprint `9ad174e8224ee87bb95cbab753d51b26f6ca3de244c8f02cbba35db3e289c1a7`.
+- **Argumentos sanitizados aplicados:** `--model gemini-4-hydrogen-low --effort low --mode plan --sandbox --print-timeout 1m0s --output-format json --settings {"useG1Credits":false} --print=Responda exatamente com: PRAXIS_OK` (sem `--disable-slash-commands`, sem `--dangerously-skip-permissions`).
+- **Execução e resposta:** `status: "SUCCESS"`, `observed_output: "PRAXIS_OK"`, `exit_code: 0`, `num_turns: 1`, duração total `5.684161553s`, duração reportada pelo fornecedor `1.839263056s`, `workspace_clean: true`, `container_cleaned_up: true`, `oom_killed: false`.
+- **Tokens observados:** `input_tokens: 11352`, `output_tokens: 66`, `thinking_tokens: 60`, `cache_read_tokens: 0`, `total_tokens: 11418`.
+- **Limitações honestas preservadas (`all_criteria_met: false`):** `observed_model: "unknown"`, `tool_invocations_observed: "unknown"`, `no_edit_tools_executed_state: "unknown"`, `settings.confirmed_externally: "unknown"`.
+- **Fixture sanitizada para regressão:** `internal/provider/testdata/agy_print_confined_success.json` (sem `conversation_id` nem identificadores pessoais).
+
+### Limites de extrapolação desta evidência
+
+- A inferência acima executou em **workspace vazio** e com **`--mode plan`**. Ela **não** comprova integralmente a segurança ou o comportamento de tarefas de **edição de código** (`--mode accept-edits`) nem comprova que o `--sandbox` interno do `agy` opere sem restrições em ferramentas de edição dentro do container rootless.

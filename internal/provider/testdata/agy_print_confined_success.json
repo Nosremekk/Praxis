@@ -1,0 +1,13 @@
+{
+  "status": "SUCCESS",
+  "response": "PRAXIS_OK\n",
+  "duration_seconds": 1.839263056,
+  "num_turns": 1,
+  "usage": {
+    "input_tokens": 11352,
+    "output_tokens": 66,
+    "thinking_tokens": 60,
+    "cache_read_tokens": 0,
+    "total_tokens": 11418
+  }
+}

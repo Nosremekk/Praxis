@@ -128,6 +128,12 @@ func EvaluateAgentConfinement(
 	if strings.TrimSpace(spec.DedicatedHomeDir) == "" {
 		check.BlockingReasons = append(check.BlockingReasons, "perfil dedicado de autenticação (HOME separado do usuário) não configurado")
 	}
+	for _, m := range spec.Mounts {
+		if m.Target == "/opt/agy" && strings.TrimSpace(spec.BinarySHA256) == "" {
+			check.BlockingReasons = append(check.BlockingReasons, "hash SHA-256 do executável externo /opt/agy não verificado")
+			break
+		}
+	}
 	if spec.Limits.MemoryMB <= 0 || spec.Limits.PIDsMax <= 0 || spec.Limits.CPUs <= 0 {
 		check.BlockingReasons = append(check.BlockingReasons, "limites obrigatórios de recursos (memória, PIDs, CPU) não configurados")
 	}
@@ -178,6 +184,8 @@ type ProviderImplementerConfig struct {
 	Prompt              string
 	Image               string
 	ImageDigest         string
+	BinarySHA256        string
+	ExecutionMode       string // padrão: "accept-edits" (menor privilégio anunciado para edição)
 	DedicatedHomeDir    string
 	AgyBinaryInImage    string // caminho do binário dentro do container (ex.: /opt/agy)
 	ExtraMounts         []isolation.MountSpec
@@ -227,12 +235,16 @@ func BuildAgentExecutionSpec(cfg ProviderImplementerConfig, exportDir string) is
 	if netPol == "" {
 		netPol = isolation.NetworkIsolatedPasta
 	}
+	execMode := strings.TrimSpace(cfg.ExecutionMode)
+	if execMode == "" {
+		execMode = "accept-edits"
+	}
 	cliProv := provider.NewAntigravityCLIProvider(provider.AntigravityCLIConfig{
-		Mode:             "accept-edits",
+		Mode:             execMode,
 		Effort:           provider.DefaultCLIEffort,
 		EnableSandbox:    true,
 		DisableG1Credits: true,
-		DisableSlashCmds: true,
+		DisableSlashCmds: false, // evita anulação de --mode por incompatibilidade conhecida com --disable-slash-commands
 	})
 	agyArgs := cliProv.BuildArgs(strings.TrimSpace(cfg.Model), cfg.Timeout, `{"useG1Credits":false}`, nil, prompt)
 
@@ -240,6 +252,7 @@ func BuildAgentExecutionSpec(cfg ProviderImplementerConfig, exportDir string) is
 		TaskID:           cfg.TaskID,
 		Image:            cfg.Image,
 		ImageDigest:      cfg.ImageDigest,
+		BinarySHA256:     cfg.BinarySHA256,
 		WorkDir:          exportDir,
 		ContainerWorkDir: isolation.DefaultContainerWorkDir,
 		DedicatedHomeDir: cfg.DedicatedHomeDir,
@@ -340,6 +353,7 @@ func buildMetaFromOutcome(providerID, requestedModel string, outcome isolation.E
 		Simulated:                false,
 		Settings: provider.SettingsEnforcementStatus{
 			Requested:           `{"useG1Credits":false}`,
+			PreparedLocally:     true,
 			AppliedLocally:      true,
 			ConfirmedExternally: "unknown",
 		},

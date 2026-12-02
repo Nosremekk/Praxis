@@ -670,3 +670,34 @@ echo '{"status":"SUCCESS","response":"PRAXIS_OK\n","num_turns":1}'
 		t.Fatalf("expected dynamic mode ignored classification, got mode=%+v incompat=%+v", metaDyn.Mode, metaDyn.ConfigIncompatibilities)
 	}
 }
+
+func TestAntigravityCLI_ConfinedRealFixtureRegression(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile(filepath.Join("testdata", "agy_print_confined_success.json"))
+	if err != nil {
+		t.Fatalf("read confined fixture: %v", err)
+	}
+	if strings.Contains(string(raw), "conversation_id") {
+		t.Fatalf("sanitized confined fixture must not contain conversation_id")
+	}
+
+	parsed := parseCLIPrintOutput(string(raw))
+	if !parsed.jsonStructured || parsed.text != "PRAXIS_OK" || parsed.providerStatus != "SUCCESS" {
+		t.Fatalf("unexpected parsed confined fixture: %+v", parsed)
+	}
+	if parsed.numTurns != 1 || parsed.providerDurationSeconds != 1.839263056 {
+		t.Fatalf("unexpected turns/duration: turns=%d dur=%f", parsed.numTurns, parsed.providerDurationSeconds)
+	}
+	if !parsed.tokens.Available ||
+		parsed.tokens.InputTokens != 11352 ||
+		parsed.tokens.OutputTokens != 66 ||
+		parsed.tokens.ThinkingTokens != 60 ||
+		parsed.tokens.CacheReadTokens != 0 ||
+		parsed.tokens.TotalTokens != 11418 {
+		t.Fatalf("unexpected confined fixture tokens: %+v", parsed.tokens)
+	}
+	if parsed.observedModel != "unknown" || parsed.toolInvocationsObserved != "unknown" {
+		t.Fatalf("expected honest unknown model/tools for real confined schema, got model=%q tools=%q",
+			parsed.observedModel, parsed.toolInvocationsObserved)
+	}
+}

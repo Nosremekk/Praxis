@@ -391,3 +391,51 @@ func TestSelfCycle_PodmanBackendExportedWorkspaceScopeSupervisorAndNoAutoApprova
 		}
 	})
 }
+
+func TestBuildAgentExecutionSpec_EditModeSandboxAndBinarySHA256(t *testing.T) {
+	t.Parallel()
+	cfg := ProviderImplementerConfig{
+		TaskID:           "self-task-real-001",
+		Model:            "gemini-4-hydrogen-low",
+		Timeout:          120 * time.Second,
+		Image:            "localhost/praxis-antigravity-agent:bookworm-slim",
+		ImageDigest:      "sha256:31d245c206114c2e3a12b6f7e1987194b5049204f28df57a2257fd5d68bad76e",
+		BinarySHA256:     "315ce537334df8812d7936b417e2e1adb6327fd4671b1826227b954b8163fb7f",
+		DedicatedHomeDir: t.TempDir(),
+		ExtraMounts:      []isolation.MountSpec{{Source: "/host/agy", Target: "/opt/agy", ReadOnly: true}},
+		Network:          isolation.NetworkIsolatedPasta,
+		Limits:           isolation.ResourceLimits{MemoryMB: 1536, PIDsMax: 256, CPUs: 1.5},
+	}
+	spec := BuildAgentExecutionSpec(cfg, t.TempDir())
+	joined := strings.Join(spec.Command, " ")
+	for _, want := range []string{"/opt/agy", "--mode accept-edits", "--sandbox", `--settings {"useG1Credits":false}`, "--output-format json"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in agent command, got: %s", want, joined)
+		}
+	}
+	for _, forbidden := range []string{"--dangerously-skip-permissions", "--disable-slash-commands"} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("forbidden flag %q must not appear in agent command: %s", forbidden, joined)
+		}
+	}
+
+	// Sem BinarySHA256 quando /opt/agy está montado -> EvaluateAgentConfinement bloqueia fail-closed
+	cfgNoSHA := cfg
+	cfgNoSHA.BinarySHA256 = ""
+	specNoSHA := BuildAgentExecutionSpec(cfgNoSHA, t.TempDir())
+	fb := &fakeExecutionBackend{kind: isolation.BackendPodmanRootless, caps: fakeRootlessCaps()}
+	chk := EvaluateAgentConfinement(fb, fakeRootlessCaps(), specNoSHA, nil)
+	if chk.ExternalConfinementGuaranteed {
+		t.Fatalf("expected confinement blocked without BinarySHA256 for /opt/agy")
+	}
+	foundSHAWarning := false
+	for _, r := range chk.BlockingReasons {
+		if strings.Contains(r, "SHA-256") {
+			foundSHAWarning = true
+			break
+		}
+	}
+	if !foundSHAWarning {
+		t.Fatalf("expected SHA-256 blocking reason, got: %v", chk.BlockingReasons)
+	}
+}
