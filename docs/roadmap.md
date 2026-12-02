@@ -8,12 +8,13 @@ Este roadmap reorganiza a evolução do **Praxis** para alcançar mais cedo um n
 
 ```mermaid
 flowchart LR
-    F10["Fase 1.0\nFundação"] --> F11["Fase 1.1 (Atual)\nContrato de Provedores & Transporte Experimental"]
-    F11 --> F12["Fase 1.2\nExecutor Mínimo, Fila Persistente & Estados"]
-    F12 --> F13["Fase 1.3\nSegurança Operacional Mínima & Isolamento"]
-    F13 --> F14["Fase 1.4\nValidação Independente & Relatórios"]
-    F14 --> F15["Fase 1.5\nPrimeiro Ciclo Supervisionado Project Self"]
-    F15 --> F20["Fase 2.0\nOrquestração Avançada, Modelos & Cotas"]
+    F10["Fase 1.0\nFundação"] --> F11["Fase 1.1\nContrato de Provedores"]
+    F11 --> F12["Fase 1.2\nExecutor & SQLite"]
+    F12 --> F13["Fase 1.3\nSegurança & Isolamento"]
+    F13 --> F14["Fase 1.4\nValidação Independente"]
+    F14 --> F15["Fase 1.5 (Concluída)\nProject Self Supervisionado"]
+    F15 --> F16["Fase 1.6 (Planejada)\nPrimeiro Projeto Externo (Lectoria / Python)"]
+    F16 --> F20["Fase 2.0\nOrquestração, Modelos & Cotas"]
     F20 --> F30["Fase 3.0\nOperação Contínua, VPS 4GB & Web UI"]
 ```
 
@@ -45,9 +46,13 @@ flowchart LR
 - Detecção heurística auxiliar de remoção/skip/enfraquecimento de testes e alterações em arquivos protegidos, com escalonamento obrigatório para revisão humana.
 - Geração de relatórios estruturados e auditáveis da origem de cada alteração.
 
-### Fase 1.5 — Primeiro ciclo supervisionado de Project Self `[PROPOSTA]`
-- Cadastro do próprio repositório Praxis como projeto alvo gerenciado por um binário supervisor estável.
-- Execução de uma tarefa pequena, isolada e rastreável em Nível 2 (sem autoatualização), validada externamente e promovida exclusivamente mediante aprovação humana explícita.
+### Fase 1.5 — Primeiro ciclo supervisionado de Project Self `[CONCLUÍDA]`
+- Cadastro do próprio repositório Praxis como projeto alvo gerenciado por um binário supervisor estável, com confinamento externo em `PodmanRootlessBackend`, validação independente offline em Bubblewrap (`gofmt`, `go vet`, `go test`, `go test -race`, `go build`), recuperação determinística sem nova inferência (`praxis self-revalidate`) e promoção supervisionada com aprovação humana vinculada (`praxis self-promote`).
+- **Marco de encerramento:** primeira contribuição real produzida pelo Antigravity CLI (`Info.Short()` + `TestInfoShort`) promovida na `main` no commit `7fd2d17503f5e5bbc506c6d3fb88abc3c6eb7256` (manifesto `98cb235dcbbc2e71555bfbb75230d24851f77bab37770b0f3d44b5201760e927`, aprovação `470a0e3a12c0f129d802c31be3054b5455f362f76f196c24c7b3a2474e74d492`, zero novas inferências na recuperação/revalidação/promoção, evidências arquivadas fora do Git em `/home/vini/.local/share/praxis/evidence-archive/phase-1.5-first-real-cycle/`).
+
+### Fase 1.6 — Primeiro projeto externo real (Lectoria / Python) `[PLANEJADA — AGUARDANDO APROVAÇÃO]`
+- Generalização mínima do ciclo supervisionado (`CycleRequest`, validador independente com perfil Python offline sob Bubblewrap e CLI parametrizada por projeto externo) sem comprometer o validador Go existente.
+- Execução da primeira tarefa pequena, determinística e verificável no Lectoria (ferramenta de diagnóstico/medição de performance sem alterar o comportamento em produção), mantendo aprovação humana obrigatória e zero otimizações sem medição prévia.
 
 ### Fase 2.0 — Orquestração avançada, seleção de modelos e gestão de cotas `[PROPOSTA]`
 - Decomposição de objetivos de alto nível em DAG de tarefas e dependências.

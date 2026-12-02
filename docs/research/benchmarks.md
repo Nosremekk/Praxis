@@ -118,7 +118,12 @@ Histórico completo do primeiro ciclo real de desenvolvimento supervisionado (`s
   - **Veredito:** `approved_technical` | `candidate_status: awaiting_approval` | `human_approval: not_issued` | `simulated: false` | `historical_evidence_intact: true`
   - **Validação independente (`bwrap`):** `187/187` testes aprovados (87 raiz + 100 subtestes), 5/5 etapas aprovadas (`Format=passed | Vet=passed | Test=passed | Race=passed | Build=passed`), `0` findings.
   - **Desempenho observado (reportado pelo proprietário + relatório):** duração total `101.395s` (`1m41.277723568s` de validação), RSS máximo reportado `925236 KiB`.
-  - **Estado de integração:** **não integrado à `main`** (aguardando autorização explícita do proprietário para promoção supervisionada).
+- **Encerramento formal da Fase 1.5 — Primeira Promoção Supervisionada Concluída:**
+  - **Baseline final revalidada:** `affbcbcdd69e5295f1c33ed6c0b61a86efcaa3ae` (revalidação determinística com `0` novas inferências e `0` novos tokens).
+  - **Manifesto aprovado:** `98cb235dcbbc2e71555bfbb75230d24851f77bab37770b0f3d44b5201760e927` | **Candidate hash:** `210fb2a4764c91c552f03878c4dd00b4431bc183715cf0acdb2b275c05a31263` | **Veredito:** `approved_technical`.
+  - **Aprovação humana:** `approved_by: vini`, `approval_hash: 470a0e3a12c0f129d802c31be3054b5455f362f76f196c24c7b3a2474e74d492`, registrada em ledger persistente (`0600`) em `/home/vini/.local/share/praxis/approvals/promotion-ledger.json`.
+  - **Commit promovido na `main`:** `7fd2d17503f5e5bbc506c6d3fb88abc3c6eb7256` (`feat(version): add Info.Short and TestInfoShort`, com todos os trailers de proveniência verificados; testes pós-promoção `3/3` aprovados e compilação aprovada).
+  - **Evidências preservadas (armazenamento privado fora do Git, SHA-256 verificados antes e depois da cópia):** `/home/vini/.local/share/praxis/evidence-archive/phase-1.5-first-real-cycle/`.
 
 ---
 
