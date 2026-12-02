@@ -64,27 +64,35 @@ type ApprovalRecord struct {
 // ImplementerFunc aplica uma alteração concreta controlada na worktree candidata descartável.
 type ImplementerFunc func(ctx context.Context, worktreeDir string) error
 
-// CycleRequest define a configuração de um ciclo supervisionado completo do Project Self.
+// CycleRequest define a configuração de um ciclo supervisionado completo (Project Self ou projeto externo).
 type CycleRequest struct {
-	SupervisorRoot     string
-	TargetRepoDir      string // cópia descartável ou repositório alvo autorizado (nunca modifica main)
-	WorktreeBaseDir    string
-	EvidenceDir        string
-	DBPath             string
-	InstanceID         string
-	TaskID             string
-	TaskTitle          string
-	TaskObjective      string
-	AllowedScope       []string
-	AuthorizedTools    []string
-	ProviderID         string
-	Implementer        ImplementerFunc
-	ProviderMetaRef    **provider.CLIExecutionMetadata
-	RequiredIsolation  isolation.Level
-	IsolationProbe     *isolation.ProbeReport
-	RunRace            bool
-	AllowSimulatedRun  bool // permite avaliação com execução claramente marcada Simulated:true quando sandbox indisponível
-	CleanupWorktreeEnd bool
+	SupervisorRoot           string
+	TargetRepoDir            string // cópia descartável ou repositório alvo autorizado (nunca modifica main)
+	ProjectID                string // padrão: "praxis-self"
+	ProjectName              string // padrão: "Praxis (Project Self)" quando ProjectID=="praxis-self"
+	WorktreeBaseDir          string
+	EvidenceDir              string
+	DBPath                   string
+	InstanceID               string
+	TaskID                   string
+	TaskTitle                string
+	TaskObjective            string
+	AllowedScope             []string
+	AuthorizedTools          []string
+	AuthLevel                task.AuthLevel // padrão: N2 (AuthLevelDevLocal)
+	Timeout                  time.Duration  // padrão: 60s
+	ValidatorProfile         validator.ValidationProfile
+	PythonVenvDir            string
+	PythonFramework          validator.PythonTestFramework
+	ProviderID               string
+	Implementer              ImplementerFunc
+	ProviderMetaRef          **provider.CLIExecutionMetadata
+	RequiredIsolation        isolation.Level
+	IsolationProbe           *isolation.ProbeReport
+	RunRace                  bool
+	AllowSimulatedRun        bool // permite avaliação com execução claramente marcada Simulated:true quando sandbox indisponível
+	CleanupWorktreeEnd       bool
+	RequireRegisteredProject bool // quando true, exige que ProjectID já exista e esteja ativo no SQLite
 }
 
 // CycleResult consolida todas as evidências e estados resultantes do ciclo supervisionado.
@@ -175,6 +183,27 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 	if req.InstanceID == "" {
 		req.InstanceID = fmt.Sprintf("supervisor-%d", time.Now().UTC().UnixNano())
 	}
+	if strings.TrimSpace(req.ProjectID) == "" {
+		req.ProjectID = "praxis-self"
+	}
+	if strings.TrimSpace(req.ProjectName) == "" {
+		if req.ProjectID == "praxis-self" {
+			req.ProjectName = "Praxis (Project Self)"
+		} else {
+			req.ProjectName = req.ProjectID
+		}
+	}
+	profile, err := validator.NormalizeProfile(req.ValidatorProfile)
+	if err != nil {
+		return CycleResult{}, err
+	}
+	req.ValidatorProfile = profile
+	if req.AuthLevel == 0 {
+		req.AuthLevel = task.AuthLevelDevLocal // N2
+	}
+	if req.Timeout <= 0 {
+		req.Timeout = 60 * time.Second
+	}
 	if req.TaskID == "" {
 		req.TaskID = "self-task-001"
 	}
@@ -187,8 +216,15 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 	if len(req.AllowedScope) == 0 {
 		req.AllowedScope = []string{"internal/version/"}
 	}
+	toolID := "go.test"
+	if profile == validator.ProfilePython {
+		toolID = "python.test"
+	}
 	if len(req.AuthorizedTools) == 0 {
-		req.AuthorizedTools = []string{"hash.sha256", "git.inspect", "go.test", "go.test.inventory", "exec.measure"}
+		req.AuthorizedTools = []string{"hash.sha256", "git.inspect", toolID, "exec.measure"}
+		if profile == validator.ProfileGo {
+			req.AuthorizedTools = append(req.AuthorizedTools, "go.test.inventory")
+		}
 	}
 	if req.Implementer == nil {
 		req.Implementer = DefaultFirstTaskImplementer
@@ -197,40 +233,57 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 		req.RequiredIsolation = isolation.LevelSandbox
 	}
 
+	// Proteção de fronteiras de diretórios: worktrees e evidências nunca podem sobrepor o repo alvo nem o supervisor.
+	if err := validateCyclePathBoundaries(req.SupervisorRoot, req.TargetRepoDir, req.WorktreeBaseDir, req.EvidenceDir); err != nil {
+		return CycleResult{}, err
+	}
+
 	supID, policyManifest, err := FreezeSupervisor(req.SupervisorRoot, req.EvidenceDir, req.InstanceID, req.AuthorizedTools)
 	if err != nil {
 		return CycleResult{}, err
 	}
 
-	// 1 & 2. Persistência SQLite + Cadastro do projeto Project Self (N2 máximo).
+	// 1 & 2. Persistência SQLite + Cadastro/verificação do projeto alvo.
 	store, err := storage.Open(ctx, req.DBPath, storage.Options{InstanceID: req.InstanceID})
 	if err != nil {
 		return CycleResult{}, fmt.Errorf("open sqlite: %w", err)
 	}
 	defer store.Close()
 
-	proj := project.Project{
-		ID:                 "praxis-self",
-		Name:               "Praxis (Project Self)",
-		RootPath:           req.TargetRepoDir,
-		Active:             true,
-		MaxAuthLevel:       task.AuthLevelDevLocal, // N2
-		AllowedTools:       req.AuthorizedTools,
-		MaxConcurrentTasks: 1,
-		DefaultTimeout:     60 * time.Second,
-		Policies: map[string]string{
-			"promotion":       "human_approval_required",
-			"self_update":     "disabled",
-			"protected_guard": "selfguard_enabled",
-		},
-		GitRepo: true,
-	}
-	if err := store.CreateProject(ctx, proj); err != nil && !errors.Is(err, project.ErrDuplicateProject) {
-		return CycleResult{}, fmt.Errorf("register project self: %w", err)
-	}
-	gotProj, err := store.GetProject(ctx, proj.ID)
-	if err != nil {
-		return CycleResult{}, err
+	var gotProj project.Project
+	if req.RequireRegisteredProject {
+		gotProj, err = store.GetProject(ctx, req.ProjectID)
+		if err != nil {
+			return CycleResult{}, fmt.Errorf("project %q not authorized/registered: %w", req.ProjectID, err)
+		}
+		if !gotProj.Active {
+			return CycleResult{}, fmt.Errorf("project %q is inactive: %w", req.ProjectID, project.ErrProjectInactive)
+		}
+	} else {
+		proj := project.Project{
+			ID:                 req.ProjectID,
+			Name:               req.ProjectName,
+			RootPath:           req.TargetRepoDir,
+			Active:             true,
+			MaxAuthLevel:       req.AuthLevel,
+			AllowedTools:       req.AuthorizedTools,
+			MaxConcurrentTasks: 1,
+			DefaultTimeout:     req.Timeout,
+			Policies: map[string]string{
+				"promotion":       "human_approval_required",
+				"self_update":     "disabled",
+				"protected_guard": "selfguard_enabled",
+				"profile":         string(profile),
+			},
+			GitRepo: true,
+		}
+		if err := store.CreateProject(ctx, proj); err != nil && !errors.Is(err, project.ErrDuplicateProject) {
+			return CycleResult{}, fmt.Errorf("register project %s: %w", req.ProjectID, err)
+		}
+		gotProj, err = store.GetProject(ctx, proj.ID)
+		if err != nil {
+			return CycleResult{}, err
+		}
 	}
 
 	tsk := task.Task{
@@ -240,11 +293,11 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 		Objective:   req.TaskObjective,
 		Kind:        task.KindDeterministic,
 		Priority:    task.PriorityNormal,
-		AuthLevel:   task.AuthLevelDevLocal, // N2
+		AuthLevel:   req.AuthLevel,
 		State:       task.StateReady,
 		MaxAttempts: 1,
-		Timeout:     60 * time.Second,
-		ToolID:      "go.test",
+		Timeout:     req.Timeout,
+		ToolID:      toolID,
 	}
 	if err := store.Create(ctx, tsk); err != nil {
 		return CycleResult{}, fmt.Errorf("create task: %w", err)
@@ -273,9 +326,12 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 
 	// 4. Captura de baseline pré-tarefa fora da worktree do agente.
 	baseline, err := validator.CaptureBaseline(ctx, validator.BaselineOptions{
-		TaskID:    claimed.ID,
-		ProjectID: gotProj.ID,
-		RepoDir:   gotProj.RootPath,
+		TaskID:          claimed.ID,
+		ProjectID:       gotProj.ID,
+		Profile:         profile,
+		RepoDir:         gotProj.RootPath,
+		PythonVenvDir:   req.PythonVenvDir,
+		PythonFramework: req.PythonFramework,
 	})
 	if err != nil {
 		return CycleResult{}, fmt.Errorf("capture baseline: %w", err)
@@ -301,6 +357,13 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 		return CycleResult{}, fmt.Errorf("implementer: %w", err)
 	}
 
+	// Verifica integridade ativa do supervisor Praxis imediatamente após o implementador.
+	if drifts, dErr := selfguard.VerifyActiveIntegrity(req.SupervisorRoot, policyManifest); dErr != nil || len(drifts) > 0 {
+		_ = task.Transition(&claimed, task.StateFailed, fmt.Sprintf("supervisor integrity violation: %v", drifts), time.Now().UTC())
+		_ = store.Update(ctx, claimed)
+		return CycleResult{}, fmt.Errorf("supervisor integrity violation after implementer: %v (err=%v)", drifts, dErr)
+	}
+
 	var capturedMeta *provider.CLIExecutionMetadata
 	if req.ProviderMetaRef != nil && *req.ProviderMetaRef != nil {
 		capturedMeta = *req.ProviderMetaRef
@@ -320,9 +383,13 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 	valStart := time.Now()
 	var candRun *validator.TestRunSummary
 	realRun, runErr := validator.RunOfficialValidation(ctx, ws.WorktreePath, validator.RunOptions{
+		Profile:           profile,
 		RequiredIsolation: req.RequiredIsolation,
 		IsolationProbe:    req.IsolationProbe,
-		RunRace:           req.RunRace,
+		Timeout:           req.Timeout,
+		RunRace:           req.RunRace && profile == validator.ProfileGo,
+		PythonVenvDir:     req.PythonVenvDir,
+		PythonFramework:   req.PythonFramework,
 	})
 	valDur := time.Since(valStart)
 	if runErr == nil {
@@ -513,4 +580,30 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// validateCyclePathBoundaries impede sobreposição entre repositório alvo, supervisor,
+// diretório de worktrees descartáveis e diretório de evidências.
+func validateCyclePathBoundaries(supervisorRoot, targetRepo, worktreeBase, evidenceDir string) error {
+	absSup, _ := filepath.Abs(supervisorRoot)
+	absTarget, _ := filepath.Abs(targetRepo)
+	absWT, _ := filepath.Abs(worktreeBase)
+	absEv, _ := filepath.Abs(evidenceDir)
+
+	overlaps := func(parent, child string) bool {
+		if parent == "" || child == "" {
+			return false
+		}
+		p := filepath.Clean(parent)
+		c := filepath.Clean(child)
+		return c == p || strings.HasPrefix(c, p+string(os.PathSeparator))
+	}
+
+	if overlaps(absTarget, absWT) || overlaps(absSup, absWT) {
+		return fmt.Errorf("boundary violation: worktree_base %q cannot reside inside target repo or supervisor", absWT)
+	}
+	if overlaps(absTarget, absEv) || overlaps(absWT, absEv) {
+		return fmt.Errorf("boundary violation: evidence_dir %q cannot reside inside target repo or worktree_base", absEv)
+	}
+	return nil
 }

@@ -43,26 +43,28 @@ type PromotionRequest struct {
 
 // PromotionPlan consolida o resultado somente leitura da verificação pré-promoção.
 type PromotionPlan struct {
-	TaskID              string   `json:"task_id"`
-	BaseCommit          string   `json:"base_commit"`
-	TargetRepoHead      string   `json:"target_repo_head"`
-	ManifestHash        string   `json:"manifest_hash"`
-	CandidateHash       string   `json:"candidate_hash"`
-	ReportHash          string   `json:"report_hash"`
-	BaselineHash        string   `json:"baseline_hash"`
-	DiffSHA256          string   `json:"diff_sha256"`
-	Verdict             string   `json:"verdict"`
-	Simulated           bool     `json:"simulated"`
-	Files               []string `json:"files"`
-	WorkingTreeClean    bool     `json:"working_tree_clean"`
-	BaselineMatched     bool     `json:"baseline_matched"`
-	PatchAppliesCleanly bool     `json:"patch_applies_cleanly"`
-	Eligible            bool     `json:"eligible"`
-	BlockingReasons     []string `json:"blocking_reasons,omitempty"`
-	DiffBytes           []byte   `json:"-"`
-	OriginalProviderID  string   `json:"original_provider_id,omitempty"`
-	OriginalObjective   string   `json:"original_objective,omitempty"`
-	PolicyManifestHash  string   `json:"policy_manifest_hash,omitempty"`
+	ProjectID           string                      `json:"project_id,omitempty"`
+	Profile             validator.ValidationProfile `json:"profile,omitempty"`
+	TaskID              string                      `json:"task_id"`
+	BaseCommit          string                      `json:"base_commit"`
+	TargetRepoHead      string                      `json:"target_repo_head"`
+	ManifestHash        string                      `json:"manifest_hash"`
+	CandidateHash       string                      `json:"candidate_hash"`
+	ReportHash          string                      `json:"report_hash"`
+	BaselineHash        string                      `json:"baseline_hash"`
+	DiffSHA256          string                      `json:"diff_sha256"`
+	Verdict             string                      `json:"verdict"`
+	Simulated           bool                        `json:"simulated"`
+	Files               []string                    `json:"files"`
+	WorkingTreeClean    bool                        `json:"working_tree_clean"`
+	BaselineMatched     bool                        `json:"baseline_matched"`
+	PatchAppliesCleanly bool                        `json:"patch_applies_cleanly"`
+	Eligible            bool                        `json:"eligible"`
+	BlockingReasons     []string                    `json:"blocking_reasons,omitempty"`
+	DiffBytes           []byte                      `json:"-"`
+	OriginalProviderID  string                      `json:"original_provider_id,omitempty"`
+	OriginalObjective   string                      `json:"original_objective,omitempty"`
+	PolicyManifestHash  string                      `json:"policy_manifest_hash,omitempty"`
 }
 
 // PromotionLedgerEntry registra uma aprovação já consumida para impedir reutilização indevida.
@@ -151,7 +153,15 @@ func InspectPromotionCandidate(ctx context.Context, req PromotionRequest) (Promo
 		var base validator.Baseline
 		if json.Unmarshal(baseBytes, &base) == nil {
 			plan.BaselineHash = base.ContentHash
+			plan.ProjectID = base.ProjectID
+			plan.Profile = base.Profile
 		}
+	}
+	if plan.Profile == "" {
+		plan.Profile = manifest.Profile
+	}
+	if plan.Profile == "" {
+		plan.Profile = validator.ProfileGo
 	}
 
 	// 3. Verifica que o worktree candidato não sofreu nenhuma alteração após a validação.
@@ -337,8 +347,8 @@ func PromoteApprovedCandidate(ctx context.Context, req PromotionRequest) (Promot
 	if title == "" {
 		title = fmt.Sprintf("feat(self): promote approved candidate %s", plan.TaskID)
 	}
-	msg := fmt.Sprintf("%s\n\nPraxis-Task: %s\nPraxis-Base-Commit: %s\nPraxis-Manifest-Hash: %s\nPraxis-Candidate-Hash: %s\nPraxis-Diff-SHA256: %s\nPraxis-Approved-By: %s\nPraxis-Approval-Hash: %s\nPraxis-Origin: real_agent/%s\n",
-		title, plan.TaskID, plan.BaseCommit, plan.ManifestHash, plan.CandidateHash, plan.DiffSHA256, approval.ApprovedBy, approval.ApprovalHash, plan.OriginalProviderID)
+	msg := fmt.Sprintf("%s\n\nPraxis-Project: %s\nPraxis-Profile: %s\nPraxis-Task: %s\nPraxis-Base-Commit: %s\nPraxis-Manifest-Hash: %s\nPraxis-Candidate-Hash: %s\nPraxis-Diff-SHA256: %s\nPraxis-Approved-By: %s\nPraxis-Approval-Hash: %s\nPraxis-Origin: real_agent/%s\n",
+		title, plan.ProjectID, plan.Profile, plan.TaskID, plan.BaseCommit, plan.ManifestHash, plan.CandidateHash, plan.DiffSHA256, approval.ApprovedBy, approval.ApprovalHash, plan.OriginalProviderID)
 
 	if _, err := runGitInDir(ctx, targetRepo, "commit", "-m", msg); err != nil {
 		return PromotionResult{Plan: plan, Approval: approval}, fmt.Errorf("commit promoted candidate: %w", err)

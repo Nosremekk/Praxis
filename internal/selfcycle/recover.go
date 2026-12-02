@@ -33,26 +33,28 @@ var (
 // RecoveryProvenance preserva integralmente a rastreabilidade entre o candidato original
 // produzido por um agente real e a nova tentativa de revalidação determinística (zero inferência).
 type RecoveryProvenance struct {
-	ImplementationOrigin     string       `json:"implementation_origin"`
-	OriginalProviderID       string       `json:"original_provider_id"`
-	OriginalRequestedModel   string       `json:"original_requested_model"`
-	OriginalObservedModel    string       `json:"original_observed_model"`
-	OriginalTaskID           string       `json:"original_task_id"`
-	OriginalAttempt          string       `json:"original_attempt"`
-	OriginalBaselineCommit   string       `json:"original_baseline_commit"`
-	RevalidationBaseline     string       `json:"revalidation_baseline"`
-	OriginalManifestHash     string       `json:"original_manifest_hash"`
-	OriginalEvidenceDir      string       `json:"original_evidence_dir"`
-	OriginalVerdict          string       `json:"original_verdict"`
-	OriginalFailureClass     FailureClass `json:"original_failure_class"`
-	RecoveredDiffSHA256      string       `json:"recovered_diff_sha256"`
-	RecoveredFiles           []string     `json:"recovered_files"`
-	RevalidationTaskID       string       `json:"revalidation_task_id"`
-	RecoveryMode             string       `json:"recovery_mode"`
-	NewInferenceCalls        int          `json:"new_inference_calls"`
-	NewInferenceTokens       int          `json:"new_inference_tokens"`
-	Simulated                bool         `json:"simulated"`
-	HistoricalEvidenceIntact bool         `json:"historical_evidence_intact"`
+	ImplementationOrigin     string                      `json:"implementation_origin"`
+	OriginalProjectID        string                      `json:"original_project_id,omitempty"`
+	OriginalProfile          validator.ValidationProfile `json:"original_profile,omitempty"`
+	OriginalProviderID       string                      `json:"original_provider_id"`
+	OriginalRequestedModel   string                      `json:"original_requested_model"`
+	OriginalObservedModel    string                      `json:"original_observed_model"`
+	OriginalTaskID           string                      `json:"original_task_id"`
+	OriginalAttempt          string                      `json:"original_attempt"`
+	OriginalBaselineCommit   string                      `json:"original_baseline_commit"`
+	RevalidationBaseline     string                      `json:"revalidation_baseline"`
+	OriginalManifestHash     string                      `json:"original_manifest_hash"`
+	OriginalEvidenceDir      string                      `json:"original_evidence_dir"`
+	OriginalVerdict          string                      `json:"original_verdict"`
+	OriginalFailureClass     FailureClass                `json:"original_failure_class"`
+	RecoveredDiffSHA256      string                      `json:"recovered_diff_sha256"`
+	RecoveredFiles           []string                    `json:"recovered_files"`
+	RevalidationTaskID       string                      `json:"revalidation_task_id"`
+	RecoveryMode             string                      `json:"recovery_mode"`
+	NewInferenceCalls        int                         `json:"new_inference_calls"`
+	NewInferenceTokens       int                         `json:"new_inference_tokens"`
+	Simulated                bool                        `json:"simulated"`
+	HistoricalEvidenceIntact bool                        `json:"historical_evidence_intact"`
 }
 
 // RecoveryRequest define os parâmetros explícitos para inspecionar ou executar a
@@ -65,6 +67,9 @@ type RecoveryRequest struct {
 	ExpectedManifestHash   string
 	ExpectedDiffSHA256     string
 	AllowedScope           []string
+	ValidatorProfile       validator.ValidationProfile // se informado, deve coincidir com o perfil original
+	PythonVenvDir          string
+	PythonFramework        validator.PythonTestFramework
 	OriginalRequestedModel string
 	OriginalObservedModel  string
 	WorktreeBaseDir        string
@@ -161,6 +166,32 @@ func InspectRecoveryCandidate(ctx context.Context, req RecoveryRequest) (Recover
 	plan.Provenance.OriginalProviderID = origReport.ProviderID
 	origClass := ClassifyCycleFailure(nil, &origReport, nil)
 	plan.Provenance.OriginalFailureClass = origClass
+
+	// Preserva identidade do projeto e perfil de validação a partir da baseline/manifesto originais.
+	origProfile := manifest.Profile
+	if rawBase, bErr := os.ReadFile(filepath.Join(req.SourceEvidenceDir, "baseline.json")); bErr == nil {
+		var origBase validator.Baseline
+		if json.Unmarshal(rawBase, &origBase) == nil {
+			if origBase.ProjectID != "" {
+				plan.Provenance.OriginalProjectID = origBase.ProjectID
+			}
+			if origProfile == "" && origBase.Profile != "" {
+				origProfile = origBase.Profile
+			}
+		}
+	}
+	if origProfile == "" {
+		origProfile = validator.ProfileGo
+	}
+	plan.Provenance.OriginalProfile = origProfile
+	if req.ValidatorProfile != "" {
+		reqProf, pErr := validator.NormalizeProfile(req.ValidatorProfile)
+		if pErr != nil {
+			plan.BlockingReasons = append(plan.BlockingReasons, fmt.Sprintf("perfil de validação inválido: %v", pErr))
+		} else if reqProf != origProfile {
+			plan.BlockingReasons = append(plan.BlockingReasons, fmt.Sprintf("perfil de validação incompatível: candidato original usou %q, mas foi solicitado %q", origProfile, reqProf))
+		}
+	}
 
 	// Política de recuperação: bloqueia escopo violado, arquivos protegidos, adulteração de testes,
 	// evidências inconsistentes e falhas de implementação/autorização.
@@ -307,6 +338,7 @@ func RunDeterministicRecovery(ctx context.Context, req RecoveryRequest) (Recover
 	cycleRes, cycleErr := RunCycle(ctx, CycleRequest{
 		SupervisorRoot:     supRoot,
 		TargetRepoDir:      req.TargetRepoDir,
+		ProjectID:          plan.Provenance.OriginalProjectID,
 		WorktreeBaseDir:    req.WorktreeBaseDir,
 		EvidenceDir:        req.EvidenceDir,
 		DBPath:             req.DBPath,
@@ -314,11 +346,14 @@ func RunDeterministicRecovery(ctx context.Context, req RecoveryRequest) (Recover
 		TaskTitle:          fmt.Sprintf("Revalidação determinística de %s (%s)", plan.Provenance.OriginalTaskID, plan.Provenance.OriginalAttempt),
 		TaskObjective:      fmt.Sprintf("Revalidação determinística sem nova inferência do diff %s (manifesto original %s).", plan.Provenance.RecoveredDiffSHA256, plan.Provenance.OriginalManifestHash),
 		AllowedScope:       plan.AllowedScope,
+		ValidatorProfile:   plan.Provenance.OriginalProfile,
+		PythonVenvDir:      req.PythonVenvDir,
+		PythonFramework:    req.PythonFramework,
 		ProviderID:         plan.Provenance.OriginalProviderID,
 		Implementer:        deterministicApply,
 		RequiredIsolation:  reqIso,
 		IsolationProbe:     req.IsolationProbe,
-		RunRace:            req.RunRace,
+		RunRace:            req.RunRace && plan.Provenance.OriginalProfile == validator.ProfileGo,
 		AllowSimulatedRun:  req.AllowSimulatedRun,
 		CleanupWorktreeEnd: req.CleanupWorktreeEnd,
 	})

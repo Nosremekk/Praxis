@@ -13,6 +13,7 @@ import (
 
 	"praxis/internal/isolation"
 	"praxis/internal/selfcycle"
+	"praxis/internal/validator"
 )
 
 // SelfRevalidateReport consolida o plano (dry-run) ou o resultado de uma revalidação
@@ -51,6 +52,9 @@ func runSelfRevalidate(args []string, stdout, stderr io.Writer) int {
 		manifestHash      string
 		diffSHA256        string
 		scopeCSV          string
+		profileName       string
+		pythonVenvDir     string
+		pythonFramework   string
 		originalModel     string
 		dryRun            bool
 		authorizeRecovery bool
@@ -62,6 +66,9 @@ func runSelfRevalidate(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&manifestHash, "manifest-hash", "", "SHA-256 do manifesto original (obrigatório na execução real)")
 	fs.StringVar(&diffSHA256, "diff-sha256", "", "SHA-256 do diff recuperado (obrigatório na execução real)")
 	fs.StringVar(&scopeCSV, "scope", "", "lista separada por vírgula de arquivos permitidos (opcional; padrão: escopo auditado original)")
+	fs.StringVar(&profileName, "profile", "", "perfil de validação opcional (go ou python; deve coincidir com o perfil original)")
+	fs.StringVar(&pythonVenvDir, "python-venv", "", "virtualenv Python somente leitura (usado quando perfil=python)")
+	fs.StringVar(&pythonFramework, "python-framework", "", "framework Python explícito (unittest ou pytest)")
 	fs.StringVar(&originalModel, "original-model", "gemini-4-hydrogen-low", "modelo originalmente solicitado para registro de proveniência")
 	fs.BoolVar(&dryRun, "dry-run", false, "inspeciona integridade, elegibilidade, SHA-256 do diff e aplicabilidade sem modificar nada")
 	fs.BoolVar(&authorizeRecovery, "authorize-recovery", false, "autorização explícita do proprietário para executar revalidação determinística")
@@ -111,6 +118,9 @@ func runSelfRevalidate(args []string, stdout, stderr io.Writer) int {
 		ExpectedManifestHash:   strings.TrimSpace(manifestHash),
 		ExpectedDiffSHA256:     strings.TrimSpace(diffSHA256),
 		AllowedScope:           allowedScope,
+		ValidatorProfile:       validator.ValidationProfile(strings.TrimSpace(profileName)),
+		PythonVenvDir:          strings.TrimSpace(pythonVenvDir),
+		PythonFramework:        validator.PythonTestFramework(strings.TrimSpace(pythonFramework)),
 		OriginalRequestedModel: strings.TrimSpace(originalModel),
 		OriginalObservedModel:  "unknown",
 		RequiredIsolation:      isolation.LevelSandbox,
