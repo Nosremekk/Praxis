@@ -133,6 +133,8 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return runModel(subargs, dbPath, stdout, stderr)
 	case "quota":
 		return runQuota(subargs, dbPath, stdout, stderr)
+	case "plan":
+		return runPlan(subargs, appPaths, dbPath, stdout, stderr)
 	case "recover":
 		return runRecover(subargs, dbPath, stdout, stderr, logger)
 	case "isolation":

@@ -266,6 +266,7 @@ func runQueue(args []string, appPaths config.AppPaths, dbPath string, stdout, st
 		rep.RecoveredTasks = recovered
 
 		absSup, _ := filepath.Abs(strings.TrimSpace(supervisorRoot))
+		_, _ = store.PropagateDependencyBlocks(ctx, time.Now().UTC())
 		for {
 			claimed, ok, claimErr := store.ClaimNextReady(ctx, time.Now().UTC())
 			if claimErr != nil {
@@ -277,6 +278,7 @@ func runQueue(args []string, appPaths config.AppPaths, dbPath string, stdout, st
 			}
 			item := executeClaimedQueueTask(ctx, store, appPaths, absSup, claimed, simulatedAgent)
 			rep.Processed = append(rep.Processed, item)
+			_, _ = store.PropagateDependencyBlocks(ctx, time.Now().UTC())
 			if once {
 				break
 			}
@@ -380,11 +382,30 @@ func executeClaimedQueueTask(
 		return finish(task.StateBlocked, "authorization_failure", "", err.Error(), nil)
 	}
 
+	// Verifica consistência de baseline esperada (planos materializados não podem executar sobre baseline incorreta).
+	if expectedBase := extractEvidenceRefValue(claimed.EvidenceRefs, "expected_baseline:"); expectedBase != "" && proj.GitRepo {
+		if inv, invErr := tools.InspectGitRepository(ctx, tools.RepoInventoryOptions{RepoDir: proj.RootPath}); invErr == nil && inv.BaselineCommit != "" {
+			if inv.BaselineCommit != expectedBase {
+				return finish(task.StateBlocked, "baseline_mismatch", "",
+					fmt.Sprintf("baseline_mismatch: expected %s but repository HEAD is %s", expectedBase, inv.BaselineCommit), nil)
+			}
+		}
+	}
+
 	if claimed.Kind == task.KindDeterministic {
 		item.TaskCategory = string(selector.CategoryT0)
 		return executeDeterministicQueueTask(ctx, proj, &claimed, finish)
 	}
 	return executeAgentQueueTask(ctx, store, appPaths, supervisorRoot, proj, &claimed, &item, simulatedAgent, finish)
+}
+
+func extractEvidenceRefValue(refs []string, prefix string) string {
+	for _, r := range refs {
+		if strings.HasPrefix(r, prefix) {
+			return strings.TrimSpace(strings.TrimPrefix(r, prefix))
+		}
+	}
+	return ""
 }
 
 func executeDeterministicQueueTask(
@@ -596,10 +617,11 @@ func executeAgentQueueTask(
 	}
 	item.SelectedModel = effectiveModel
 
-	// Fingerprint de execução vinculando seleção efetiva, contexto preparado e políticas.
-	fpRaw := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|N%d",
+	// Fingerprint de execução vinculando seleção efetiva, prompt efetivo, contexto preparado e políticas.
+	promptHash := extractEvidenceRefValue(claimed.EvidenceRefs, "prompt_hash:")
+	fpRaw := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s|N%d",
 		proj.ID, claimed.ID, ctxBundle.BaselineCommit, effectiveModel,
-		item.SelectionDecisionHash, ctxBundle.BundleHash, string(profile), claimed.AuthLevel)
+		item.SelectionDecisionHash, promptHash, ctxBundle.BundleHash, string(profile), claimed.AuthLevel)
 	fpSum := sha256.Sum256([]byte(fpRaw))
 	item.ExecutionFingerprint = hex.EncodeToString(fpSum[:])
 	claimed.EvidenceRefs = append(claimed.EvidenceRefs, "exec_fingerprint:"+item.ExecutionFingerprint)

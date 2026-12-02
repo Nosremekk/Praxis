@@ -43,8 +43,8 @@ flowchart LR
 ### Fase 2.2 — Descoberta Dinâmica de Modelos, Observação de Cotas e Seleção Determinística `[CONCLUÍDA — AGUARDANDO REVISÃO]`
 - Descoberta dinâmica somente de metadados (`ModelDiscoverer`, `QuotaObserver`, parsers reais para `agy models` e `agy usage --json`), catálogo SQLite v4 (`provider_snapshots`, `model_catalog`, `quota_observations`, `model_performance`, `selection_decisions`) preservando histórico de modelos removidos e eficiência por contribuição tecnicamente aprovada, classificação determinística `T0`–`T4`, perfis operacionais (`economy`, `balanced`, `performance`, `maximum_quality`, `overnight`), motor de seleção *fail-closed* (`internal/selector`), invalidação de `ToolCache` em working trees modificados, entrega verificável do `ContextBundle` ao implementador e CLI (`praxis provider|model|quota`).
 
-### Fase 2.3 — Planejamento, Decomposição e Roteamento Automático `[PLANEJADA]`
-- Decomposição supervisionada de tarefas em subtarefas verificáveis e seleção orientada a evidências empíricas de modelo/esforço, mantendo bloqueio financeiro *fail-closed* e zero fallback pago.
+### Fase 2.3 — Planejamento, Decomposição e Roteamento Operacional `[CONCLUÍDA — AGUARDANDO REVISÃO]`
+- Planos versionados em DAG (`internal/planner`, migração SQLite `v5` com `plans` e `plan_subtasks`), 9 templates determinísticos reutilizáveis, contrato agnóstico `AIPlanner` testado com provedor simulado, `PromptBuilder` versionado com separação confiável/não confiável e redação de segredos, deduplicação/agrupamento seguro, bootstrap supervisionado de evidências sobre modelos novos, materialização transacional e idempotente na fila, propagação de bloqueios por falha/candidato intermediário não integrado/drift de baseline e CLI `praxis plan create|list|show|validate|approve|enqueue|status|cancel`.
 
 ### Fase 2.4 — Agendamento, Recuperação e Execução Noturna `[PLANEJADA]`
 - Agendador determinístico local com política de tentativas, pausa por cota, recuperação determinística sem nova inferência e fila de aprovação humana ao amanhecer.

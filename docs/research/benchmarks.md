@@ -163,6 +163,12 @@ Consulta direta exclusivamente de metadados executada em `2026-12-02` (`num_turn
   - `Claude and GPT models`: `weekly` (`0%` esgotado, reset `2026-12-06T17:42:47Z`) e `5h` (`disabled: true`, `remaining_fraction: 1` — janela 5h desativada enquanto o limite semanal permanece esgotado).
 - **Campos ausentes preservados como desconhecidos (`null`):** limites absolutos (`absolute_limit`) e consumo absoluto (`observed_usage`) não são fornecidos por `agy usage --json` e não são estimados nem convertidos a partir de tokens.
 
+### Fase 2.3 — Validação Determinística de Planejamento, Materialização e Demonstração Operacional (`TestPhase23_OperationalDemoAndEndToEndPlanExecution`)
+Execução ponta a ponta em repositório Git descartável (`zero` inferências reais, `zero` alterações em projetos reais):
+- **Objetivo de alto nível:** `"Investigar problemas de desempenho, implementar melhorias justificadas por medições e validar ausência de regressões."`
+- **Decomposição determinística (`performance_investigation`):** 4 subtarefas em DAG (`st-1-inventory` [T0] → `st-2-symbols` [T0] → `st-3-optimize` [T3, prompt gerado automaticamente via `praxis.prompt.v1`, modelo roteado `gemini-4-carbon-high`] → `st-4-diff-check` [T0]).
+- **Desfecho observado (`0,28s` total em modo simulado):** 2 tarefas determinísticas `succeeded`, 1 candidata simulada validada em `awaiting_approval` (repositório principal intacto, zero promoção automática) e 1 tarefa dependente bloqueada *fail-closed* (`intermediate_candidate_not_integrated`) aguardando integração humana. Drift artificial de `HEAD` bloqueado *fail-closed* com `baseline_mismatch`.
+
 ---
 
 ## 2. Como Reproduzir Benchmarks Go (Fase 1.4)

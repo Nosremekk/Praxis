@@ -453,6 +453,50 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		}
 	}
 
+	if current < 5 {
+		v5Stmts := []string{
+			`CREATE TABLE IF NOT EXISTS plans (
+				plan_id TEXT PRIMARY KEY,
+				project_id TEXT NOT NULL,
+				schema_version TEXT NOT NULL,
+				original_objective TEXT NOT NULL,
+				baseline_commit TEXT NOT NULL DEFAULT '',
+				template_id TEXT NOT NULL DEFAULT '',
+				state TEXT NOT NULL,
+				state_reason TEXT NOT NULL DEFAULT '',
+				plan_hash TEXT NOT NULL,
+				approved_by TEXT NOT NULL DEFAULT '',
+				approved_at TEXT NOT NULL DEFAULT '',
+				plan_json TEXT NOT NULL,
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_plans_project_state ON plans(project_id, state, created_at DESC)`,
+			`CREATE TABLE IF NOT EXISTS plan_subtasks (
+				plan_id TEXT NOT NULL,
+				subtask_id TEXT NOT NULL,
+				task_id TEXT NOT NULL DEFAULT '',
+				subtask_order INTEGER NOT NULL DEFAULT 0,
+				modifies_code INTEGER NOT NULL DEFAULT 0,
+				expected_baseline TEXT NOT NULL DEFAULT '',
+				status TEXT NOT NULL DEFAULT 'pending',
+				output_json TEXT NOT NULL DEFAULT '{}',
+				updated_at TEXT NOT NULL,
+				PRIMARY KEY (plan_id, subtask_id),
+				FOREIGN KEY (plan_id) REFERENCES plans(plan_id) ON DELETE CASCADE
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_plan_subtasks_task ON plan_subtasks(task_id)`,
+		}
+		for _, stmt := range v5Stmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("migration v5 failed (%s): %w", stmt, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (5, ?)`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return fmt.Errorf("record migration v5: %w", err)
+		}
+	}
+
 	return tx.Commit()
 }
 

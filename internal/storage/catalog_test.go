@@ -17,8 +17,8 @@ func TestSQLiteV4_CatalogSnapshotsQuotaAndPerformancePersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if ver, err := store.SchemaVersion(ctx); err != nil || ver != 4 {
-		t.Fatalf("expected schema version 4, got ver=%d err=%v", ver, err)
+	if ver, err := store.SchemaVersion(ctx); err != nil || ver < 4 {
+		t.Fatalf("expected schema version >= 4, got ver=%d err=%v", ver, err)
 	}
 
 	t1 := time.Date(2026, 12, 2, 18, 0, 0, 0, time.UTC)
