@@ -54,6 +54,16 @@ var markdownReportTmpl = template.Must(template.New("validation_report").Parse(`
 - Executados: {{ .CandidateRun.Executed }} (raiz: {{ .CandidateRun.RootTestsExecuted }}, subtestes: {{ .CandidateRun.SubtestsExecuted }}) | Passaram: {{ .CandidateRun.Passed }} | Falharam: {{ .CandidateRun.Failed }} | Ignorados: {{ .CandidateRun.Skipped }}
 - Estados: Format={{ .CandidateRun.FormatStatus }} | Vet={{ .CandidateRun.VetStatus }} | Test={{ .CandidateRun.TestStatus }} | Race={{ .CandidateRun.RaceStatus }} | Build={{ .CandidateRun.BuildStatus }}
 - ExitCode: {{ .CandidateRun.ExitCode }} | StreamIncomplete: {{ .CandidateRun.StreamIncomplete }} | PreviewTruncated: {{ .CandidateRun.StdoutPreviewTruncated }} | Simulado: {{ .CandidateRun.Simulated }} | Duração: {{ .CandidateRun.Duration }}
+{{- if .CandidateRun.FailureDiagnostics }}
+
+### Diagnósticos de Testes Reprovados ({{ len .CandidateRun.FailureDiagnostics }}){{- if .CandidateRun.FailureDiagnosticsTruncated }} *(truncado por limite)*{{- end }}
+{{- range .CandidateRun.FailureDiagnostics }}
+- **{{ .Key }}**{{- if .Truncated }} *(saída truncada)*{{- end }}:
+  ` + "```text" + `
+  {{ .Output }}
+  ` + "```" + `
+{{- end }}
+{{- end }}
 {{- else }}
 - Execução independente indisponível ou bloqueada.
 {{- end }}

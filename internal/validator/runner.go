@@ -42,34 +42,36 @@ type CommandOutcome struct {
 // Todos os status começam como CheckNotExecuted; FormatOK/VetOK/RaceOK/BuildOK
 // só são true quando o respectivo comando foi efetivamente executado e aprovado.
 type TestRunSummary struct {
-	Executed               int                `json:"executed"`
-	Passed                 int                `json:"passed"`
-	Failed                 int                `json:"failed"`
-	Skipped                int                `json:"skipped"`
-	RootTestsExecuted      int                `json:"root_tests_executed,omitempty"`
-	SubtestsExecuted       int                `json:"subtests_executed,omitempty"`
-	BenchmarksSeen         int                `json:"benchmarks_seen,omitempty"`
-	PassedNames            []string           `json:"passed_names,omitempty"`
-	FailedNames            []string           `json:"failed_names,omitempty"`
-	SkippedNames           []string           `json:"skipped_names,omitempty"`
-	PackagesWithoutTests   []string           `json:"packages_without_tests,omitempty"`
-	FormatStatus           CheckStatus        `json:"format_status"`
-	VetStatus              CheckStatus        `json:"vet_status"`
-	TestStatus             CheckStatus        `json:"test_status"`
-	RaceStatus             CheckStatus        `json:"race_status"`
-	BuildStatus            CheckStatus        `json:"build_status"`
-	FormatOK               bool               `json:"format_ok"`
-	VetOK                  bool               `json:"vet_ok"`
-	RaceOK                 bool               `json:"race_ok"`
-	BuildOK                bool               `json:"build_ok"`
-	ExitCode               int                `json:"exit_code"`
-	Simulated              bool               `json:"simulated"`
-	StreamIncomplete       bool               `json:"stream_incomplete,omitempty"`
-	StdoutPreviewTruncated bool               `json:"stdout_preview_truncated,omitempty"`
-	StreamDiagnostics      []string           `json:"stream_diagnostics,omitempty"`
-	Duration               time.Duration      `json:"duration"`
-	Commands               []CommandOutcome   `json:"commands,omitempty"`
-	StreamResult           *StreamParseResult `json:"stream_result,omitempty"`
+	Executed                    int                     `json:"executed"`
+	Passed                      int                     `json:"passed"`
+	Failed                      int                     `json:"failed"`
+	Skipped                     int                     `json:"skipped"`
+	RootTestsExecuted           int                     `json:"root_tests_executed,omitempty"`
+	SubtestsExecuted            int                     `json:"subtests_executed,omitempty"`
+	BenchmarksSeen              int                     `json:"benchmarks_seen,omitempty"`
+	PassedNames                 []string                `json:"passed_names,omitempty"`
+	FailedNames                 []string                `json:"failed_names,omitempty"`
+	SkippedNames                []string                `json:"skipped_names,omitempty"`
+	FailureDiagnostics          []TestFailureDiagnostic `json:"failure_diagnostics,omitempty"`
+	FailureDiagnosticsTruncated bool                    `json:"failure_diagnostics_truncated,omitempty"`
+	PackagesWithoutTests        []string                `json:"packages_without_tests,omitempty"`
+	FormatStatus                CheckStatus             `json:"format_status"`
+	VetStatus                   CheckStatus             `json:"vet_status"`
+	TestStatus                  CheckStatus             `json:"test_status"`
+	RaceStatus                  CheckStatus             `json:"race_status"`
+	BuildStatus                 CheckStatus             `json:"build_status"`
+	FormatOK                    bool                    `json:"format_ok"`
+	VetOK                       bool                    `json:"vet_ok"`
+	RaceOK                      bool                    `json:"race_ok"`
+	BuildOK                     bool                    `json:"build_ok"`
+	ExitCode                    int                     `json:"exit_code"`
+	Simulated                   bool                    `json:"simulated"`
+	StreamIncomplete            bool                    `json:"stream_incomplete,omitempty"`
+	StdoutPreviewTruncated      bool                    `json:"stdout_preview_truncated,omitempty"`
+	StreamDiagnostics           []string                `json:"stream_diagnostics,omitempty"`
+	Duration                    time.Duration           `json:"duration"`
+	Commands                    []CommandOutcome        `json:"commands,omitempty"`
+	StreamResult                *StreamParseResult      `json:"stream_result,omitempty"`
 }
 
 // RunOptions configura a execução independente de comandos oficiais no candidato.
@@ -182,6 +184,8 @@ func RunOfficialValidation(ctx context.Context, candidateDir string, opts RunOpt
 	summary.PassedNames = parsed.PassedNames
 	summary.FailedNames = parsed.FailedNames
 	summary.SkippedNames = parsed.SkippedNames
+	summary.FailureDiagnostics = parsed.FailureDiagnostics
+	summary.FailureDiagnosticsTruncated = parsed.FailureDiagnosticsTruncated
 	summary.Passed = len(parsed.PassedNames)
 	summary.Failed = len(parsed.FailedNames)
 	summary.Skipped = len(parsed.SkippedNames)

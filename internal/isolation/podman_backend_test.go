@@ -39,7 +39,7 @@ func validTestSpec(t *testing.T) ExecutionSpec {
 }
 
 func TestPodmanBackend_RejectsRootful(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY entre os.WriteFile(0o700) e fork()/exec().
 	bin := writeFakePodman(t, `
 if [ "$1" = "info" ]; then
   echo '`+fakeRootfulInfoJSON+`'
@@ -143,7 +143,7 @@ func TestPodmanBackend_ValidateSpecSecurityPolicies(t *testing.T) {
 }
 
 func TestPodmanBackend_PrepareFailureRunFailureTimeoutCancelAndCleanup(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY entre os.WriteFile(0o700) e fork()/exec().
 
 	// 1. Falha de preparação (imagem não presente localmente — sem pull implícito)
 	binNoImg := writeFakePodman(t, `

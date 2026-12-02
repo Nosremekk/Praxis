@@ -32,7 +32,7 @@ func mustSignedFinancialStatus(t *testing.T, auth *FinancialAuthority, now time.
 }
 
 func TestAntigravityCLI_BuildArgsSyntaxAndSpecialChars(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY entre writeFakeAgyScript e fork()/exec().
 	cfg := DefaultSafeAntigravityCLIConfig(nil)
 	p := NewAntigravityCLIProvider(cfg)
 
@@ -104,7 +104,7 @@ echo '{"result":"PRAXIS_OK","model":"gemini-4-hydrogen-low","tool_calls":[]}'
 }
 
 func TestAntigravityCLI_FailClosedWithoutAuthorityOrSignature(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY entre writeFakeAgyScript e fork()/exec().
 	workDir := t.TempDir()
 	script := writeFakeAgyScript(t, `echo '{"result":"PRAXIS_OK"}'`)
 
@@ -145,7 +145,7 @@ func TestAntigravityCLI_FailClosedWithoutAuthorityOrSignature(t *testing.T) {
 }
 
 func TestAntigravityCLI_BlocksRemovedModelsAndForbiddenFlags(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY entre writeFakeAgyScript e fork()/exec().
 	now := time.Now().UTC()
 	auth, _ := NewFinancialAuthority()
 	fin := mustSignedFinancialStatus(t, auth, now)
@@ -178,7 +178,7 @@ func TestAntigravityCLI_BlocksRemovedModelsAndForbiddenFlags(t *testing.T) {
 }
 
 func TestAntigravityCLI_ExitCode2PreservesDiagnosticsAndZeroRetries(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY entre writeFakeAgyScript e fork()/exec().
 	now := time.Now().UTC()
 	auth, _ := NewFinancialAuthority()
 	fin := mustSignedFinancialStatus(t, auth, now)
@@ -281,7 +281,7 @@ func TestAntigravityCLI_SanitizationAndTruncationOfDiagnostics(t *testing.T) {
 }
 
 func TestAntigravityCLI_ObservedModelAbsenceAndMismatchAndToolHonesty(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY entre writeFakeAgyScript e fork()/exec().
 	now := time.Now().UTC()
 	auth, _ := NewFinancialAuthority()
 	fin := mustSignedFinancialStatus(t, auth, now)
@@ -348,7 +348,7 @@ func TestAntigravityCLI_ObservedModelAbsenceAndMismatchAndToolHonesty(t *testing
 }
 
 func TestAntigravityCLI_SuccessSanitizedEnvAndArgs(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY entre writeFakeAgyScript e fork()/exec().
 	now := time.Now().UTC()
 	auth, _ := NewFinancialAuthority()
 	fin := mustSignedFinancialStatus(t, auth, now)
@@ -424,7 +424,7 @@ echo '{"result":"PRAXIS_OK","model":"gemini-4-hydrogen-low","tool_calls":[],"usa
 }
 
 func TestAntigravityCLI_DetectsWorkspaceMutation(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY entre writeFakeAgyScript e fork()/exec().
 	now := time.Now().UTC()
 	auth, _ := NewFinancialAuthority()
 	fin := mustSignedFinancialStatus(t, auth, now)
@@ -456,7 +456,7 @@ echo '{"result":"PRAXIS_OK","model":"gemini-4-hydrogen-low","tool_calls":[]}'
 }
 
 func TestAntigravityCLI_TimeoutZeroRetriesAndCancellation(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY entre writeFakeAgyScript e fork()/exec().
 	now := time.Now().UTC()
 	auth, _ := NewFinancialAuthority()
 	fin := mustSignedFinancialStatus(t, auth, now)
@@ -497,7 +497,7 @@ sleep 5
 }
 
 func TestAntigravityCLI_ProbeAndListModelsParsing(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY entre writeFakeAgyScript e fork()/exec().
 	script := writeFakeAgyScript(t, `
 if [ "$1" = "--version" ]; then
   echo "1.5.21"
@@ -533,7 +533,7 @@ fi
 }
 
 func TestAntigravityCLI_RealFixtureSchemaAndTokenAccounting(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY entre writeFakeAgyScript e fork()/exec().
 	fixturePath := filepath.Join("testdata", "agy_print_success.json")
 	fixtureBytes, err := os.ReadFile(fixturePath)
 	if err != nil {
@@ -602,7 +602,7 @@ func TestAntigravityCLI_RealFixtureSchemaAndTokenAccounting(t *testing.T) {
 }
 
 func TestAntigravityCLI_ModeIgnoredWarningAndBlocking(t *testing.T) {
-	t.Parallel()
+	// Não usa t.Parallel() para evitar corrida Linux ETXTBSY entre writeFakeAgyScript e fork()/exec().
 	now := time.Now().UTC()
 	auth, _ := NewFinancialAuthority()
 	fin := mustSignedFinancialStatus(t, auth, now)

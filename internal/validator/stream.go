@@ -6,9 +6,26 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"praxis/internal/provider"
 )
 
-const DefaultMaxStreamLineBytes = 512 * 1024 // 512 KiB por evento JSON individual
+const (
+	DefaultMaxStreamLineBytes         = 512 * 1024 // 512 KiB por evento JSON individual
+	DefaultMaxFailureDiagBytesPerTest = 4 * 1024   // 4 KiB sanitizados por teste reprovado
+	DefaultMaxFailureDiagTotalBytes   = 32 * 1024  // 32 KiB total de diagnósticos de falha preservados
+	DefaultMaxTrackedFailureDiags     = 32         // máximo de falhas detalhadas preservadas
+)
+
+// TestFailureDiagnostic preserva a mensagem sanitizada de um teste ou pacote reprovado
+// independentemente do truncamento do preview geral de stdout.
+type TestFailureDiagnostic struct {
+	Package   string `json:"package"`
+	Test      string `json:"test,omitempty"`
+	Key       string `json:"key"`
+	Output    string `json:"output"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
 
 type goTestStreamEvent struct {
 	Action  string `json:"Action"`
@@ -20,33 +37,62 @@ type goTestStreamEvent struct {
 // StreamParseResult consolida o resultado semântico completo do processamento
 // incremental de `go test -json`, sem reter o stdout integral em memória.
 type StreamParseResult struct {
-	PassedNames             []string `json:"passed_names,omitempty"`
-	FailedNames             []string `json:"failed_names,omitempty"`
-	SkippedNames            []string `json:"skipped_names,omitempty"`
-	RootTestsExecuted       int      `json:"root_tests_executed"`
-	SubtestsExecuted        int      `json:"subtests_executed"`
-	BenchmarksSeen          int      `json:"benchmarks_seen"`
-	PackagesPassed          []string `json:"packages_passed,omitempty"`
-	PackagesFailed          []string `json:"packages_failed,omitempty"`
-	PackagesWithoutTests    []string `json:"packages_without_tests,omitempty"`
-	MissingTerminalTests    []string `json:"missing_terminal_tests,omitempty"`
-	MissingTerminalPackages []string `json:"missing_terminal_packages,omitempty"`
-	InvalidJSONLines        int      `json:"invalid_json_lines"`
-	OversizedLines          int      `json:"oversized_lines"`
-	IncompleteTrailingLine  bool     `json:"incomplete_trailing_line"`
-	TotalLines              int      `json:"total_lines"`
-	TotalBytes              int64    `json:"total_bytes"`
-	StreamComplete          bool     `json:"stream_complete"`
-	Diagnostics             []string `json:"diagnostics,omitempty"`
+	PassedNames                 []string                `json:"passed_names,omitempty"`
+	FailedNames                 []string                `json:"failed_names,omitempty"`
+	SkippedNames                []string                `json:"skipped_names,omitempty"`
+	FailureDiagnostics          []TestFailureDiagnostic `json:"failure_diagnostics,omitempty"`
+	FailureDiagnosticsTruncated bool                    `json:"failure_diagnostics_truncated,omitempty"`
+	RootTestsExecuted           int                     `json:"root_tests_executed"`
+	SubtestsExecuted            int                     `json:"subtests_executed"`
+	BenchmarksSeen              int                     `json:"benchmarks_seen"`
+	PackagesPassed              []string                `json:"packages_passed,omitempty"`
+	PackagesFailed              []string                `json:"packages_failed,omitempty"`
+	PackagesWithoutTests        []string                `json:"packages_without_tests,omitempty"`
+	MissingTerminalTests        []string                `json:"missing_terminal_tests,omitempty"`
+	MissingTerminalPackages     []string                `json:"missing_terminal_packages,omitempty"`
+	InvalidJSONLines            int                     `json:"invalid_json_lines"`
+	OversizedLines              int                     `json:"oversized_lines"`
+	IncompleteTrailingLine      bool                    `json:"incomplete_trailing_line"`
+	TotalLines                  int                     `json:"total_lines"`
+	TotalBytes                  int64                   `json:"total_bytes"`
+	StreamComplete              bool                    `json:"stream_complete"`
+	Diagnostics                 []string                `json:"diagnostics,omitempty"`
+}
+
+type boundedDiagBuf struct {
+	buf       strings.Builder
+	limit     int
+	truncated bool
+}
+
+func (b *boundedDiagBuf) WriteString(s string) {
+	if s == "" {
+		return
+	}
+	rem := b.limit - b.buf.Len()
+	if rem <= 0 {
+		b.truncated = true
+		return
+	}
+	if len(s) > rem {
+		b.buf.WriteString(s[:rem])
+		b.truncated = true
+		return
+	}
+	b.buf.WriteString(s)
 }
 
 // GoTestStreamParser processa incrementalmente eventos NDJSON de `go test -json`
-// implementando io.Writer com uso de memória proporcional apenas à linha atual
-// e ao conjunto de identificadores únicos de testes/pacotes.
+// implementando io.Writer com uso de memória proporcional apenas à linha atual,
+// aos testes atualmente em execução (com limite rígido por teste) e ao conjunto
+// de identificadores únicos de testes/pacotes.
 type GoTestStreamParser struct {
-	maxLineBytes int
-	curLine      bytes.Buffer
-	lineTooLong  bool
+	maxLineBytes       int
+	maxDiagPerTest     int
+	maxDiagTotal       int
+	maxTrackedFailures int
+	curLine            bytes.Buffer
+	lineTooLong        bool
 
 	totalLines       int
 	totalBytes       int64
@@ -60,6 +106,12 @@ type GoTestStreamParser struct {
 	skippedTests  map[string]struct{}
 	benchmarks    map[string]struct{}
 
+	activeTestOutput map[string]*boundedDiagBuf
+	activePkgOutput  map[string]*boundedDiagBuf
+	failureDiags     map[string]TestFailureDiagnostic
+	failureDiagBytes int
+	failureDiagTrunc bool
+
 	startedPkgs  map[string]struct{}
 	terminalPkgs map[string]struct{}
 	passedPkgs   map[string]struct{}
@@ -67,24 +119,30 @@ type GoTestStreamParser struct {
 	noTestPkgs   map[string]struct{}
 }
 
-// NewGoTestStreamParser cria um parser incremental com limite seguro por linha.
+// NewGoTestStreamParser cria um parser incremental com limites seguros por linha e por diagnóstico.
 func NewGoTestStreamParser(maxLineBytes int) *GoTestStreamParser {
 	if maxLineBytes <= 0 {
 		maxLineBytes = DefaultMaxStreamLineBytes
 	}
 	return &GoTestStreamParser{
-		maxLineBytes:  maxLineBytes,
-		startedTests:  make(map[string]struct{}),
-		terminalTests: make(map[string]struct{}),
-		passedTests:   make(map[string]struct{}),
-		failedTests:   make(map[string]struct{}),
-		skippedTests:  make(map[string]struct{}),
-		benchmarks:    make(map[string]struct{}),
-		startedPkgs:   make(map[string]struct{}),
-		terminalPkgs:  make(map[string]struct{}),
-		passedPkgs:    make(map[string]struct{}),
-		failedPkgs:    make(map[string]struct{}),
-		noTestPkgs:    make(map[string]struct{}),
+		maxLineBytes:       maxLineBytes,
+		maxDiagPerTest:     DefaultMaxFailureDiagBytesPerTest,
+		maxDiagTotal:       DefaultMaxFailureDiagTotalBytes,
+		maxTrackedFailures: DefaultMaxTrackedFailureDiags,
+		startedTests:       make(map[string]struct{}),
+		terminalTests:      make(map[string]struct{}),
+		passedTests:        make(map[string]struct{}),
+		failedTests:        make(map[string]struct{}),
+		skippedTests:       make(map[string]struct{}),
+		benchmarks:         make(map[string]struct{}),
+		activeTestOutput:   make(map[string]*boundedDiagBuf),
+		activePkgOutput:    make(map[string]*boundedDiagBuf),
+		failureDiags:       make(map[string]TestFailureDiagnostic),
+		startedPkgs:        make(map[string]struct{}),
+		terminalPkgs:       make(map[string]struct{}),
+		passedPkgs:         make(map[string]struct{}),
+		failedPkgs:         make(map[string]struct{}),
+		noTestPkgs:         make(map[string]struct{}),
 	}
 }
 
@@ -154,15 +212,20 @@ func (p *GoTestStreamParser) processJSONLine(raw []byte) {
 			if strings.Contains(ev.Output, "[no test files]") || strings.Contains(ev.Output, "[no tests to run]") {
 				p.noTestPkgs[ev.Package] = struct{}{}
 			}
+			p.appendActiveOutput(p.activePkgOutput, ev.Package, ev.Output)
 		case "pass":
 			p.terminalPkgs[ev.Package] = struct{}{}
 			p.passedPkgs[ev.Package] = struct{}{}
+			delete(p.activePkgOutput, ev.Package)
 		case "fail":
 			p.terminalPkgs[ev.Package] = struct{}{}
 			p.failedPkgs[ev.Package] = struct{}{}
+			p.recordPackageFailureDiag(ev.Package)
+			delete(p.activePkgOutput, ev.Package)
 		case "skip":
 			p.terminalPkgs[ev.Package] = struct{}{}
 			p.noTestPkgs[ev.Package] = struct{}{}
+			delete(p.activePkgOutput, ev.Package)
 		}
 		return
 	}
@@ -176,15 +239,96 @@ func (p *GoTestStreamParser) processJSONLine(raw []byte) {
 	switch ev.Action {
 	case "run":
 		p.startedTests[key] = struct{}{}
+	case "output":
+		p.appendActiveOutput(p.activeTestOutput, key, ev.Output)
 	case "pass":
 		p.terminalTests[key] = struct{}{}
 		p.passedTests[key] = struct{}{}
+		delete(p.activeTestOutput, key)
 	case "fail":
 		p.terminalTests[key] = struct{}{}
 		p.failedTests[key] = struct{}{}
+		p.recordTestFailureDiag(ev.Package, ev.Test, key)
+		delete(p.activeTestOutput, key)
 	case "skip":
 		p.terminalTests[key] = struct{}{}
 		p.skippedTests[key] = struct{}{}
+		delete(p.activeTestOutput, key)
+	}
+}
+
+func (p *GoTestStreamParser) appendActiveOutput(store map[string]*boundedDiagBuf, key, out string) {
+	if out == "" {
+		return
+	}
+	b, ok := store[key]
+	if !ok {
+		b = &boundedDiagBuf{limit: p.maxDiagPerTest}
+		store[key] = b
+	}
+	b.WriteString(out)
+}
+
+func (p *GoTestStreamParser) recordTestFailureDiag(pkg, test, key string) {
+	if len(p.failureDiags) >= p.maxTrackedFailures {
+		p.failureDiagTrunc = true
+		return
+	}
+	raw := ""
+	wasTrunc := false
+	if b, ok := p.activeTestOutput[key]; ok {
+		raw = strings.TrimSpace(b.buf.String())
+		wasTrunc = b.truncated
+	}
+	p.storeSanitizedFailureDiag(pkg, test, key, raw, wasTrunc)
+}
+
+func (p *GoTestStreamParser) recordPackageFailureDiag(pkg string) {
+	// Só grava diagnóstico de pacote se nenhum teste individual daquele pacote já registrou falha.
+	prefix := pkg + "::"
+	for k := range p.failedTests {
+		if strings.HasPrefix(k, prefix) {
+			return
+		}
+	}
+	if len(p.failureDiags) >= p.maxTrackedFailures {
+		p.failureDiagTrunc = true
+		return
+	}
+	raw := ""
+	wasTrunc := false
+	if b, ok := p.activePkgOutput[pkg]; ok {
+		raw = strings.TrimSpace(b.buf.String())
+		wasTrunc = b.truncated
+	}
+	if raw == "" {
+		return
+	}
+	p.storeSanitizedFailureDiag(pkg, "", pkg, raw, wasTrunc)
+}
+
+func (p *GoTestStreamParser) storeSanitizedFailureDiag(pkg, test, key, raw string, wasTrunc bool) {
+	remTotal := p.maxDiagTotal - p.failureDiagBytes
+	if remTotal <= 0 {
+		p.failureDiagTrunc = true
+		return
+	}
+	maxForThis := p.maxDiagPerTest
+	if remTotal < maxForThis {
+		maxForThis = remTotal
+	}
+	sanitized, sanTrunc := provider.SanitizeDiagnosticText(raw, maxForThis)
+	trunc := wasTrunc || sanTrunc
+	if trunc {
+		p.failureDiagTrunc = true
+	}
+	p.failureDiagBytes += len(sanitized)
+	p.failureDiags[key] = TestFailureDiagnostic{
+		Package:   pkg,
+		Test:      test,
+		Key:       key,
+		Output:    sanitized,
+		Truncated: trunc,
 	}
 }
 
@@ -219,6 +363,18 @@ func (p *GoTestStreamParser) Finish() StreamParseResult {
 	res.PassedNames = sortedKeys(p.passedTests)
 	res.FailedNames = sortedKeys(p.failedTests)
 	res.SkippedNames = sortedKeys(p.skippedTests)
+	res.FailureDiagnosticsTruncated = p.failureDiagTrunc
+	if len(p.failureDiags) > 0 {
+		keys := make([]string, 0, len(p.failureDiags))
+		for k := range p.failureDiags {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		res.FailureDiagnostics = make([]TestFailureDiagnostic, 0, len(keys))
+		for _, k := range keys {
+			res.FailureDiagnostics = append(res.FailureDiagnostics, p.failureDiags[k])
+		}
+	}
 	res.PackagesPassed = sortedKeys(p.passedPkgs)
 	res.PackagesFailed = sortedKeys(p.failedPkgs)
 	res.PackagesWithoutTests = sortedKeys(p.noTestPkgs)

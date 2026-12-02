@@ -129,6 +129,92 @@ func TestGoTestStreamParserLargeStreamsAndEdgeCases(t *testing.T) {
 			t.Fatalf("expected 1 oversized line and incomplete stream, got %+v", res)
 		}
 	})
+
+	t.Run("failure diagnostics preserved after preview limit with parallel subtests, sanitization, and truncation", func(t *testing.T) {
+		t.Parallel()
+		p := NewGoTestStreamParser(0)
+		p.maxDiagPerTest = 180 // limite pequeno para exercitar truncamento explícito
+		p.maxDiagTotal = 420
+
+		// Mais de 64 KiB de eventos de testes aprovados antes da falha (ultrapassa preview geral).
+		padding := strings.Repeat("ok-log-line-", 45)
+		_, _ = p.Write([]byte(`{"Action":"start","Package":"pkg/diag"}` + "\n"))
+		for i := 0; i < 160; i++ {
+			name := fmt.Sprintf("TestPass%03d", i)
+			_, _ = p.Write([]byte(fmt.Sprintf(`{"Action":"run","Package":"pkg/diag","Test":%q}`+"\n", name)))
+			_, _ = p.Write([]byte(fmt.Sprintf(`{"Action":"output","Package":"pkg/diag","Test":%q,"Output":%q}`+"\n", name, padding)))
+			_, _ = p.Write([]byte(fmt.Sprintf(`{"Action":"pass","Package":"pkg/diag","Test":%q}`+"\n", name)))
+		}
+
+		// Testes paralelos e subtestes intercalados após 64 KiB, incluindo segredo e saída longa.
+		_, _ = p.Write([]byte(`{"Action":"run","Package":"pkg/diag","Test":"TestPar/sub_ok"}` + "\n"))
+		_, _ = p.Write([]byte(`{"Action":"run","Package":"pkg/diag","Test":"TestPar/sub_secret"}` + "\n"))
+		_, _ = p.Write([]byte(`{"Action":"run","Package":"pkg/diag","Test":"TestPar/sub_long"}` + "\n"))
+		_, _ = p.Write([]byte(`{"Action":"output","Package":"pkg/diag","Test":"TestPar/sub_ok","Output":"should be discarded on pass\n"}` + "\n"))
+		_, _ = p.Write([]byte(`{"Action":"output","Package":"pkg/diag","Test":"TestPar/sub_secret","Output":"    foo_test.go:42: auth failed with Bearer super_secret_tok_999\n"}` + "\n"))
+		_, _ = p.Write([]byte(`{"Action":"output","Package":"pkg/diag","Test":"TestPar/sub_long","Output":"` + strings.Repeat("LONG_FAIL_DETAIL_", 25) + `\n"}` + "\n"))
+		_, _ = p.Write([]byte(`{"Action":"pass","Package":"pkg/diag","Test":"TestPar/sub_ok"}` + "\n"))
+		_, _ = p.Write([]byte(`{"Action":"fail","Package":"pkg/diag","Test":"TestPar/sub_secret"}` + "\n"))
+		_, _ = p.Write([]byte(`{"Action":"fail","Package":"pkg/diag","Test":"TestPar/sub_long"}` + "\n"))
+		_, _ = p.Write([]byte(`{"Action":"fail","Package":"pkg/diag"}` + "\n"))
+
+		res := p.Finish()
+		if res.TotalBytes <= 64*1024 {
+			t.Fatalf("expected > 64KiB stream, got %d bytes", res.TotalBytes)
+		}
+		if !res.StreamComplete {
+			t.Fatalf("expected complete stream, got %v", res.Diagnostics)
+		}
+		if len(res.FailureDiagnostics) != 2 {
+			t.Fatalf("expected 2 failure diagnostics (only failed tests), got %+v", res.FailureDiagnostics)
+		}
+		if !res.FailureDiagnosticsTruncated {
+			t.Fatalf("expected FailureDiagnosticsTruncated=true due to long failure output")
+		}
+
+		byKey := make(map[string]TestFailureDiagnostic, len(res.FailureDiagnostics))
+		for _, d := range res.FailureDiagnostics {
+			byKey[d.Key] = d
+		}
+		dLong, ok := byKey["pkg/diag::TestPar/sub_long"]
+		if !ok || !dLong.Truncated || !strings.Contains(dLong.Output, "LONG_FAIL_DETAIL_") {
+			t.Fatalf("expected truncated long failure diagnostic, got %+v", dLong)
+		}
+		dSec, ok := byKey["pkg/diag::TestPar/sub_secret"]
+		if !ok || strings.Contains(dSec.Output, "super_secret_tok_999") || !strings.Contains(dSec.Output, "Bearer [REDACTED]") {
+			t.Fatalf("expected sanitized secret in failure diagnostic, got %+v", dSec)
+		}
+		if len(p.activeTestOutput) != 0 {
+			t.Fatalf("expected activeTestOutput drained after terminal events, remaining=%d", len(p.activeTestOutput))
+		}
+
+		md, err := RenderMarkdown(ValidationReport{
+			RunID:      "val-diag-test",
+			TaskID:     "t-diag",
+			Objective:  "test markdown failure diagnostics",
+			BaseCommit: "abc123",
+			CandidateRun: &TestRunSummary{
+				Executed:                    163,
+				Passed:                      161,
+				Failed:                      2,
+				FormatStatus:                CheckPassed,
+				VetStatus:                   CheckPassed,
+				TestStatus:                  CheckFailed,
+				RaceStatus:                  CheckNotExecuted,
+				BuildStatus:                 CheckNotExecuted,
+				StdoutPreviewTruncated:      true,
+				FailureDiagnostics:          res.FailureDiagnostics,
+				FailureDiagnosticsTruncated: res.FailureDiagnosticsTruncated,
+			},
+			Comparison: Comparison{Verdict: VerdictRejected, Reasons: []string{"2 test(s) failed"}},
+		})
+		if err != nil {
+			t.Fatalf("RenderMarkdown: %v", err)
+		}
+		if !strings.Contains(md, "Diagnósticos de Testes Reprovados") || !strings.Contains(md, "pkg/diag::TestPar/sub_secret") || strings.Contains(md, "super_secret_tok_999") {
+			t.Fatalf("unexpected rendered markdown diagnostics:\n%s", md)
+		}
+	})
 }
 
 func TestEvaluateExplicitStatusesAndInconsistencyDetection(t *testing.T) {
