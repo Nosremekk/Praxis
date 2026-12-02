@@ -133,6 +133,11 @@ func TestDocumentationProfile_AllScenarios(t *testing.T) {
 		if comp.Verdict != VerdictApprovedTechnical {
 			t.Fatalf("expected approved_technical, got %s (reasons: %v)", comp.Verdict, comp.Reasons)
 		}
+		if summary.FormatStatus != CheckNotApplicable || summary.VetStatus != CheckNotApplicable ||
+			summary.TestStatus != CheckNotApplicable || summary.RaceStatus != CheckNotApplicable ||
+			summary.BuildStatus != CheckNotApplicable || summary.DocStatus != CheckPassed {
+			t.Fatalf("expected Go/Python stages not_applicable and DocStatus passed, got %+v", summary)
+		}
 		if summary.DocStats == nil || summary.DocStats.FilesChecked != 1 {
 			t.Fatalf("expected DocStats FilesChecked=1, got %+v", summary.DocStats)
 		}
@@ -299,6 +304,24 @@ func TestDocumentationProfile_AllScenarios(t *testing.T) {
 		}, scope, defaultPol)
 		if comp.Verdict != VerdictRejected || !hasFindingCode(audit.Findings, "DOC_REF_FILE_NOT_FOUND") || !hasFindingCode(audit.Findings, "DOC_BROKEN_LOCAL_LINK") {
 			t.Fatalf("expected rejected with DOC_REF_FILE_NOT_FOUND and DOC_BROKEN_LOCAL_LINK for ignored refs, got verdict=%s findings=%+v", comp.Verdict, audit.Findings)
+		}
+	})
+
+	t.Run("16_no_changes_reports_only_doc_reason_without_go_artifacts", func(t *testing.T) {
+		audit, summary, comp := evalDocScenario(t, func(repo string) {
+			// Nenhuma alteração feita no repositório GameMaker sem go.mod.
+		}, scope, defaultPol)
+		if comp.Verdict != VerdictRejected || !hasFindingCode(audit.Findings, "DOC_NO_CHANGES") {
+			t.Fatalf("expected rejected with DOC_NO_CHANGES, got verdict=%s findings=%+v", comp.Verdict, audit.Findings)
+		}
+		if summary.VetStatus != CheckNotApplicable || summary.TestStatus != CheckNotApplicable || summary.DocStatus != CheckFailed {
+			t.Fatalf("expected not_applicable for Go stages and failed for DocStatus, got vet=%s test=%s doc=%s", summary.VetStatus, summary.TestStatus, summary.DocStatus)
+		}
+		joined := strings.Join(comp.Reasons, " | ")
+		for _, forbidden := range []string{"go vet", "test(s) failed", "zero tests collected", "gofmt"} {
+			if strings.Contains(joined, forbidden) {
+				t.Fatalf("documentation rejection must NOT contain Go/test artifact %q; reasons=%v", forbidden, comp.Reasons)
+			}
 		}
 	})
 }

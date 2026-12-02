@@ -610,19 +610,17 @@ func runDocumentationValidation(ctx context.Context, candidateDir string, opts R
 
 	summary := TestRunSummary{
 		Executed:     stats.FilesChecked,
-		FormatStatus: CheckNotExecuted,
-		VetStatus:    CheckPassed,
-		VetOK:        true,
-		TestStatus:   CheckPassed,
-		RaceStatus:   CheckNotExecuted,
-		BuildStatus:  CheckNotExecuted,
+		FormatStatus: CheckNotApplicable,
+		VetStatus:    CheckNotApplicable,
+		TestStatus:   CheckNotApplicable,
+		RaceStatus:   CheckNotApplicable,
+		BuildStatus:  CheckNotApplicable,
+		DocStatus:    CheckPassed,
 		Duration:     time.Since(start),
 		DocStats:     &stats,
 	}
 	if len(findings) > 0 {
-		summary.VetStatus = CheckFailed
-		summary.VetOK = false
-		summary.TestStatus = CheckFailed
+		summary.DocStatus = CheckFailed
 		summary.Failed = len(findings)
 		summary.ExitCode = 1
 		var msgs []string

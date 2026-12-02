@@ -114,98 +114,119 @@ func Evaluate(baseline Baseline, audit AuditReport, candidateRun *TestRunSummary
 		}
 	}
 
-	// Avalia estados explícitos (CheckStatus) sem aprovar nada não executado por default.
-	if candidateRun.FormatStatus == CheckFailed || candidateRun.FormatStatus == CheckInterrupted || (candidateRun.FormatStatus == "" && !candidateRun.FormatOK) {
-		comp.FormatIssues = true
-		hasHardRejection = true
-		specificReasons = append(specificReasons, fmt.Sprintf("gofmt check %s", statusOrFailed(candidateRun.FormatStatus)))
-	}
-	if candidateRun.VetStatus == CheckFailed || candidateRun.VetStatus == CheckInterrupted || (candidateRun.VetStatus == "" && !candidateRun.VetOK) {
-		comp.VetFailed = true
-		hasHardRejection = true
-		specificReasons = append(specificReasons, fmt.Sprintf("go vet check %s", statusOrFailed(candidateRun.VetStatus)))
-	}
-	if candidateRun.RaceStatus == CheckFailed || candidateRun.RaceStatus == CheckInterrupted {
-		comp.RaceFailed = true
-		hasHardRejection = true
-		specificReasons = append(specificReasons, fmt.Sprintf("go test -race check %s", candidateRun.RaceStatus))
-	}
-	if candidateRun.BuildStatus == CheckFailed || candidateRun.BuildStatus == CheckInterrupted || (candidateRun.BuildStatus == "" && !candidateRun.BuildOK) {
-		comp.BuildFailed = true
-		hasHardRejection = true
-		specificReasons = append(specificReasons, fmt.Sprintf("go build check %s", statusOrFailed(candidateRun.BuildStatus)))
-	}
-
-	// Verifica integridade do stream go test -json (mesmo com exit code 0!).
-	if candidateRun.StreamIncomplete || candidateRun.TestStatus == CheckIncomplete || candidateRun.TestStatus == CheckInterrupted {
-		comp.IncompleteValidation = true
-		hasHardRejection = true
-		if len(candidateRun.StreamDiagnostics) > 0 {
-			for _, d := range candidateRun.StreamDiagnostics {
-				specificReasons = append(specificReasons, "incomplete test stream: "+d)
-			}
-		} else {
-			specificReasons = append(specificReasons, fmt.Sprintf("go test stream incomplete or interrupted (status=%s)", candidateRun.TestStatus))
-		}
-	}
-	if candidateRun.TestStatus == CheckNotExecuted {
-		comp.IncompleteValidation = true
-		hasHardRejection = true
-		specificReasons = append(specificReasons, "go test was not executed")
-	}
-
-	// Verifica inconsistência entre comandos individuais e resultado agregado.
-	for _, c := range candidateRun.Commands {
-		if c.ExitCode != 0 {
+	if baseline.Profile == ProfileDocumentation {
+		// Perfil documentation avalia exclusivamente critérios documentais pertinentes;
+		// etapas Go/Python permanecem not_applicable sem gerar rejeições artificiais.
+		if candidateRun.DocStatus == CheckFailed || candidateRun.Failed > 0 || candidateRun.ExitCode != 0 {
 			hasHardRejection = true
-			specificReasons = append(specificReasons, fmt.Sprintf("command %q exited with code %d", c.Command, c.ExitCode))
-		}
-	}
-
-	if candidateRun.Failed > 0 {
-		hasHardRejection = true
-		specificReasons = append(specificReasons, fmt.Sprintf("%d test(s) failed", candidateRun.Failed))
-	}
-	if candidateRun.Executed == 0 && candidateRun.TestStatus != CheckNotExecuted {
-		hasHardRejection = true
-		specificReasons = append(specificReasons, "zero tests collected")
-	}
-	if candidateRun.ExitCode != 0 && len(specificReasons) == 0 {
-		hasHardRejection = true
-		specificReasons = append(specificReasons, fmt.Sprintf("aggregated validation exit_code=%d", candidateRun.ExitCode))
-	}
-	if candidateRun.Skipped > 0 {
-		for _, sk := range candidateRun.SkippedNames {
-			comp.SkippedTests = append(comp.SkippedTests, sk)
-		}
-		hasHardRejection = true
-	}
-
-	if baseline.TestSummary != nil {
-		basePass := toSet(baseline.TestSummary.PassedNames)
-		baseFail := toSet(baseline.TestSummary.FailedNames)
-		candFail := toSet(candidateRun.FailedNames)
-		candPass := toSet(candidateRun.PassedNames)
-
-		for name := range candFail {
-			if _, wasPass := basePass[name]; wasPass {
-				comp.RegressedTests = append(comp.RegressedTests, name)
-			} else if _, wasFail := baseFail[name]; wasFail {
-				comp.PreExistingFails = append(comp.PreExistingFails, name)
+			if len(specificReasons) == 0 {
+				if len(candidateRun.FailureDiagnostics) > 0 && strings.TrimSpace(candidateRun.FailureDiagnostics[0].Output) != "" {
+					specificReasons = append(specificReasons, strings.TrimSpace(candidateRun.FailureDiagnostics[0].Output))
+				} else {
+					specificReasons = append(specificReasons, fmt.Sprintf("documentation validation failed (exit_code=%d)", candidateRun.ExitCode))
+				}
 			}
 		}
-		for name := range candPass {
-			if _, wasPass := basePass[name]; !wasPass {
-				comp.NewTests = append(comp.NewTests, name)
+		if candidateRun.DocStats == nil || candidateRun.DocStats.FilesChecked == 0 {
+			hasHardRejection = true
+			if len(specificReasons) == 0 {
+				specificReasons = append(specificReasons, "no documentation files were validated")
 			}
 		}
-		if candidateRun.Executed < baseline.TestSummary.Executed {
-			comp.TestCountDropped = true
+	} else {
+		// Avalia estados explícitos (CheckStatus) sem aprovar nada não executado por default.
+		if candidateRun.FormatStatus == CheckFailed || candidateRun.FormatStatus == CheckInterrupted || (candidateRun.FormatStatus == "" && !candidateRun.FormatOK) {
+			comp.FormatIssues = true
+			hasHardRejection = true
+			specificReasons = append(specificReasons, fmt.Sprintf("gofmt check %s", statusOrFailed(candidateRun.FormatStatus)))
+		}
+		if candidateRun.VetStatus == CheckFailed || candidateRun.VetStatus == CheckInterrupted || (candidateRun.VetStatus == "" && !candidateRun.VetOK) {
+			comp.VetFailed = true
+			hasHardRejection = true
+			specificReasons = append(specificReasons, fmt.Sprintf("go vet check %s", statusOrFailed(candidateRun.VetStatus)))
+		}
+		if candidateRun.RaceStatus == CheckFailed || candidateRun.RaceStatus == CheckInterrupted {
+			comp.RaceFailed = true
+			hasHardRejection = true
+			specificReasons = append(specificReasons, fmt.Sprintf("go test -race check %s", candidateRun.RaceStatus))
+		}
+		if candidateRun.BuildStatus == CheckFailed || candidateRun.BuildStatus == CheckInterrupted || (candidateRun.BuildStatus == "" && !candidateRun.BuildOK) {
+			comp.BuildFailed = true
+			hasHardRejection = true
+			specificReasons = append(specificReasons, fmt.Sprintf("go build check %s", statusOrFailed(candidateRun.BuildStatus)))
+		}
+
+		// Verifica integridade do stream go test -json (mesmo com exit code 0!).
+		if candidateRun.StreamIncomplete || candidateRun.TestStatus == CheckIncomplete || candidateRun.TestStatus == CheckInterrupted {
+			comp.IncompleteValidation = true
+			hasHardRejection = true
+			if len(candidateRun.StreamDiagnostics) > 0 {
+				for _, d := range candidateRun.StreamDiagnostics {
+					specificReasons = append(specificReasons, "incomplete test stream: "+d)
+				}
+			} else {
+				specificReasons = append(specificReasons, fmt.Sprintf("go test stream incomplete or interrupted (status=%s)", candidateRun.TestStatus))
+			}
+		}
+		if candidateRun.TestStatus == CheckNotExecuted {
+			comp.IncompleteValidation = true
+			hasHardRejection = true
+			specificReasons = append(specificReasons, "go test was not executed")
+		}
+
+		// Verifica inconsistência entre comandos individuais e resultado agregado.
+		for _, c := range candidateRun.Commands {
+			if c.ExitCode != 0 {
+				hasHardRejection = true
+				specificReasons = append(specificReasons, fmt.Sprintf("command %q exited with code %d", c.Command, c.ExitCode))
+			}
+		}
+
+		if candidateRun.Failed > 0 {
+			hasHardRejection = true
+			specificReasons = append(specificReasons, fmt.Sprintf("%d test(s) failed", candidateRun.Failed))
+		}
+		if candidateRun.Executed == 0 && candidateRun.TestStatus != CheckNotExecuted {
+			hasHardRejection = true
+			specificReasons = append(specificReasons, "zero tests collected")
+		}
+		if candidateRun.ExitCode != 0 && len(specificReasons) == 0 {
+			hasHardRejection = true
+			specificReasons = append(specificReasons, fmt.Sprintf("aggregated validation exit_code=%d", candidateRun.ExitCode))
+		}
+		if candidateRun.Skipped > 0 {
+			for _, sk := range candidateRun.SkippedNames {
+				comp.SkippedTests = append(comp.SkippedTests, sk)
+			}
 			hasHardRejection = true
 		}
-	} else if candidateRun.Executed == 0 {
-		comp.IncompleteValidation = true
-		needsReview = true
+
+		if baseline.TestSummary != nil {
+			basePass := toSet(baseline.TestSummary.PassedNames)
+			baseFail := toSet(baseline.TestSummary.FailedNames)
+			candFail := toSet(candidateRun.FailedNames)
+			candPass := toSet(candidateRun.PassedNames)
+
+			for name := range candFail {
+				if _, wasPass := basePass[name]; wasPass {
+					comp.RegressedTests = append(comp.RegressedTests, name)
+				} else if _, wasFail := baseFail[name]; wasFail {
+					comp.PreExistingFails = append(comp.PreExistingFails, name)
+				}
+			}
+			for name := range candPass {
+				if _, wasPass := basePass[name]; !wasPass {
+					comp.NewTests = append(comp.NewTests, name)
+				}
+			}
+			if candidateRun.Executed < baseline.TestSummary.Executed {
+				comp.TestCountDropped = true
+				hasHardRejection = true
+			}
+		} else if candidateRun.Executed == 0 {
+			comp.IncompleteValidation = true
+			needsReview = true
+		}
 	}
 
 	sort.Strings(comp.RegressedTests)

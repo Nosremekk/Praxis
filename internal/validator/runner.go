@@ -19,12 +19,13 @@ import (
 type CheckStatus string
 
 const (
-	CheckPassed      CheckStatus = "passed"
-	CheckFailed      CheckStatus = "failed"
-	CheckNotExecuted CheckStatus = "not_executed"
-	CheckInterrupted CheckStatus = "interrupted"
-	CheckIncomplete  CheckStatus = "incomplete"
-	CheckSimulated   CheckStatus = "simulated"
+	CheckPassed        CheckStatus = "passed"
+	CheckFailed        CheckStatus = "failed"
+	CheckNotExecuted   CheckStatus = "not_executed"
+	CheckNotApplicable CheckStatus = "not_applicable"
+	CheckInterrupted   CheckStatus = "interrupted"
+	CheckIncomplete    CheckStatus = "incomplete"
+	CheckSimulated     CheckStatus = "simulated"
 )
 
 // CommandOutcome registra a execução independente de um comando oficial de validação.
@@ -60,6 +61,7 @@ type TestRunSummary struct {
 	TestStatus                  CheckStatus             `json:"test_status"`
 	RaceStatus                  CheckStatus             `json:"race_status"`
 	BuildStatus                 CheckStatus             `json:"build_status"`
+	DocStatus                   CheckStatus             `json:"doc_status,omitempty"`
 	FormatOK                    bool                    `json:"format_ok"`
 	VetOK                       bool                    `json:"vet_ok"`
 	RaceOK                      bool                    `json:"race_ok"`

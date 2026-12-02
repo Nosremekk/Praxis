@@ -71,6 +71,7 @@ type ExternalContributionReport struct {
 	ResidualRisksRequiringHumanDecision []string                           `json:"residual_risks_requiring_human_decision,omitempty"`
 	CandidateStatus                     string                             `json:"candidate_status,omitempty"`
 	Verdict                             string                             `json:"verdict,omitempty"`
+	OperationalOutcome                  string                             `json:"operational_outcome,omitempty"`
 	VerdictReasons                      []string                           `json:"verdict_reasons,omitempty"`
 	ValidationStages                    *ValidationStagesSummary           `json:"validation_stages,omitempty"`
 	FailureClass                        selfcycle.FailureClass             `json:"failure_class,omitempty"`
@@ -478,6 +479,11 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 
 	if dryRun {
 		rep.Mode = "dry_run"
+		if len(rep.BlockingReasons) == 0 {
+			rep.OperationalOutcome = "dry_run_ready"
+		} else {
+			rep.OperationalOutcome = "dry_run_blocked"
+		}
 		if err := encodeJSONIndented(stdout, rep); err != nil {
 			fmt.Fprintf(stderr, "praxis contribute: %v\n", err)
 			return ExitError
@@ -488,8 +494,10 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 	if effortErr != nil || capErr != nil || agyErr != nil || !contribAuth.AllAuthorized || strings.TrimSpace(dedicatedHomeDir) == "" || baseCommit == "unknown" || (profile == validator.ProfilePython && strings.TrimSpace(pythonVenvDir) != "" && venvInfo == nil) {
 		if !contribAuth.AllAuthorized {
 			rep.FailureClass = selfcycle.FailureAuthorization
+			rep.OperationalOutcome = "authorization_failure"
 		} else {
 			rep.FailureClass = selfcycle.FailureInfrastructure
+			rep.OperationalOutcome = "infrastructure_failure"
 		}
 		rep.Error = fmt.Sprintf("%v: %s", selfcycle.ErrAgentConfinementBlocked, strings.Join(blocking, "; "))
 		_ = encodeJSONIndented(stdout, rep)
@@ -596,6 +604,7 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 	if cycleErr != nil {
 		rep.StageTimings = timings
 		rep.FailureClass = selfcycle.ClassifyCycleFailure(cycleErr, nil, capturedMeta)
+		rep.OperationalOutcome = deriveOperationalOutcome("", rep.FailureClass)
 		rep.Error = cycleErr.Error()
 		if capturedMeta != nil && capturedMeta.DiagnosticEvidencePath != "" {
 			rep.EvidenceDir = filepath.Dir(capturedMeta.DiagnosticEvidencePath)
@@ -621,6 +630,7 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	rep.FailureClass = cycleRes.FailureClass
+	rep.OperationalOutcome = deriveOperationalOutcome(cycleRes.Report.Comparison.Verdict, cycleRes.FailureClass)
 	rep.FindingsCount = len(cycleRes.Report.Audit.Findings)
 	rep.EvidenceDir = cycleRes.Bundle.RunDir
 	rep.ManifestHash = cycleRes.Bundle.Manifest.ManifestHash
@@ -628,6 +638,32 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 	raw, _ := json.MarshalIndent(rep, "", "  ")
 	_, _ = stdout.Write(append(raw, '\n'))
 	return ExitOK
+}
+
+// deriveOperationalOutcome classifica deterministicamente o desfecho operacional para o
+// agendador futuro, distinguindo execução concluída com aprovação técnica, rejeição de
+// candidato, revisão humana, falha de provedor, falha de infraestrutura e falha de autorização.
+func deriveOperationalOutcome(verdict validator.Verdict, failureClass selfcycle.FailureClass) string {
+	switch verdict {
+	case validator.VerdictApprovedTechnical:
+		return "contribution_approved_technical"
+	case validator.VerdictNeedsHumanReview:
+		return "contribution_needs_human_review"
+	case validator.VerdictRejected:
+		return "contribution_rejected"
+	case validator.VerdictBlocked:
+		return "infrastructure_failure"
+	}
+	switch failureClass {
+	case selfcycle.FailureProvider:
+		return "provider_failure"
+	case selfcycle.FailureAuthorization:
+		return "authorization_failure"
+	case selfcycle.FailureInfrastructure, selfcycle.FailureSupervisor:
+		return "infrastructure_failure"
+	default:
+		return "contribution_rejected"
+	}
 }
 
 func writeContributeHelp(w io.Writer) {

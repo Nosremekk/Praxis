@@ -380,6 +380,11 @@ func NewProviderImplementer(cfg ProviderImplementerConfig, outMeta **provider.CL
 		if outMeta != nil {
 			wsState := checkWorktreeCleanState(worktreeDir)
 			meta := buildMetaFromOutcome(provID, provVer, execMode, cfg.Model, outcome, nil, wsState)
+			if strings.TrimSpace(cfg.EvidenceDir) != "" {
+				if respPath, wErr := saveSanitizedProviderResponse(cfg.EvidenceDir, cfg.TaskID, outcome.Stdout, outcome.Stderr, meta); wErr == nil {
+					meta.DiagnosticEvidencePath = respPath
+				}
+			}
 			*outMeta = &meta
 		}
 		return nil
@@ -494,6 +499,63 @@ func saveProviderFailureDiagnostic(evidenceDir, taskID string, meta provider.CLI
 	}
 	path := filepath.Join(evidenceDir, fmt.Sprintf("provider-failure-%s.json", safeTask))
 	raw, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// saveSanitizedProviderResponse persiste de forma limitada e sanitizada a resposta textual
+// do provedor (com redação de credenciais e teto de 64 KiB) para diagnóstico e eventual
+// recuperação determinística sem nova inferência.
+func saveSanitizedProviderResponse(evidenceDir, taskID, stdout, stderr string, meta provider.CLIExecutionMetadata) (string, error) {
+	if err := os.MkdirAll(evidenceDir, 0o700); err != nil {
+		return "", err
+	}
+	safeTask := strings.NewReplacer("/", "_", "\\", "_", "..", "_").Replace(strings.TrimSpace(taskID))
+	if safeTask == "" {
+		safeTask = "task"
+	}
+	const maxSavedResponseBytes = 64 * 1024
+	var rawObj map[string]any
+	respText := stdout
+	if json.Unmarshal([]byte(strings.TrimSpace(stdout)), &rawObj) == nil {
+		for _, k := range []string{"response", "result", "output", "text", "message"} {
+			if s, ok := rawObj[k].(string); ok && strings.TrimSpace(s) != "" {
+				respText = s
+				break
+			}
+		}
+	}
+	sanitizedResp, respTrunc := provider.SanitizeDiagnosticText(respText, maxSavedResponseBytes)
+	sanitizedErr, errTrunc := provider.SanitizeDiagnosticText(stderr, provider.DefaultDiagnosticPreviewMax)
+
+	payload := struct {
+		TaskID            string `json:"task_id"`
+		ProviderID        string `json:"provider_id"`
+		ProviderStatus    string `json:"provider_status"`
+		ExitCode          int    `json:"exit_code"`
+		WorkspaceState    string `json:"workspace_state"`
+		ResponseText      string `json:"response_text,omitempty"`
+		ResponseTruncated bool   `json:"response_truncated"`
+		StderrPreview     string `json:"stderr_preview,omitempty"`
+		StderrTruncated   bool   `json:"stderr_truncated"`
+	}{
+		TaskID:            taskID,
+		ProviderID:        meta.ProviderID,
+		ProviderStatus:    meta.ProviderStatus,
+		ExitCode:          meta.ExitCode,
+		WorkspaceState:    meta.WorkspaceState,
+		ResponseText:      sanitizedResp,
+		ResponseTruncated: respTrunc,
+		StderrPreview:     sanitizedErr,
+		StderrTruncated:   errTrunc,
+	}
+	path := filepath.Join(evidenceDir, fmt.Sprintf("provider-response-%s.json", safeTask))
+	raw, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
 		return "", err
 	}

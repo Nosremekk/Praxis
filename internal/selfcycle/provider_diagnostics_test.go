@@ -213,3 +213,54 @@ func TestSaveProviderFailureDiagnostic_PersistsSanitizedEvidence0600(t *testing.
 		t.Fatalf("expected 0600 permissions on diagnostic file, got %o", fi.Mode().Perm())
 	}
 }
+
+func TestSyncExportBackToWorktree_CreatesNewDocsDirectoryAndFile(t *testing.T) {
+	t.Parallel()
+	worktree := initDisposableGameMakerRepo(t)
+	exportDir := t.TempDir()
+	if err := exportWorkspaceWithoutGit(worktree, exportDir); err != nil {
+		t.Fatalf("exportWorkspaceWithoutGit: %v", err)
+	}
+	// Simula agente criando novo diretório docs/ e arquivo docs/architecture.md no workspace exportado.
+	newDoc := filepath.Join(exportDir, "docs", "architecture.md")
+	if err := os.MkdirAll(filepath.Dir(newDoc), 0o755); err != nil {
+		t.Fatalf("mkdir docs: %v", err)
+	}
+	content := "# Arquitetura Técnica — INAOMI\n\n## Visão Geral do Projeto\nProjeto em `Inaomi..yyp`.\n"
+	if err := os.WriteFile(newDoc, []byte(content), 0o644); err != nil {
+		t.Fatalf("write newDoc: %v", err)
+	}
+	if err := syncExportBackToWorktree(exportDir, worktree); err != nil {
+		t.Fatalf("syncExportBackToWorktree: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(worktree, "docs", "architecture.md"))
+	if err != nil {
+		t.Fatalf("expected docs/architecture.md synced back to worktree: %v", err)
+	}
+	if string(got) != content {
+		t.Fatalf("synced content mismatch")
+	}
+}
+
+func TestSaveSanitizedProviderResponse_RedactsSecretsAndPersists0600(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "evidence")
+	stdout := `{"status":"SUCCESS","response":"Doc criado. Token vazado: Authorization: Bearer secret_token_999999999"}`
+	path, err := saveSanitizedProviderResponse(dir, "inaomi-doc-004", stdout, "", provider.CLIExecutionMetadata{
+		ProviderID:     "antigravity-cli",
+		ProviderStatus: "SUCCESS",
+		ExitCode:       0,
+		WorkspaceState: "modified",
+	})
+	if err != nil {
+		t.Fatalf("saveSanitizedProviderResponse: %v", err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 file at %s, err=%v", path, err)
+	}
+	raw, _ := os.ReadFile(path)
+	if strings.Contains(string(raw), "secret_token_999999999") || !strings.Contains(string(raw), "[REDACTED]") {
+		t.Fatalf("expected secret redacted in saved response, got: %s", string(raw))
+	}
+}

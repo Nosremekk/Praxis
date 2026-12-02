@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"praxis/internal/selfcycle"
 	"praxis/internal/validator"
 )
 
@@ -141,5 +142,22 @@ exit 1
 	}
 	if fpEff1 == fpEff2 {
 		t.Fatalf("expected execution_fingerprint to change when effective effort changes")
+	}
+
+	// 5. Semântica operacional determinística para agendador futuro
+	if got := deriveOperationalOutcome(validator.VerdictApprovedTechnical, ""); got != "contribution_approved_technical" {
+		t.Fatalf("unexpected outcome for approved_technical: %q", got)
+	}
+	if got := deriveOperationalOutcome(validator.VerdictRejected, selfcycle.FailureImplementation); got != "contribution_rejected" {
+		t.Fatalf("unexpected outcome for rejected: %q", got)
+	}
+	if got := deriveOperationalOutcome("", selfcycle.FailureProvider); got != "provider_failure" {
+		t.Fatalf("unexpected outcome for provider_failure: %q", got)
+	}
+	if got := deriveOperationalOutcome("", selfcycle.FailureInfrastructure); got != "infrastructure_failure" {
+		t.Fatalf("unexpected outcome for infrastructure_failure: %q", got)
+	}
+	if got := deriveOperationalOutcome("", selfcycle.FailureAuthorization); got != "authorization_failure" {
+		t.Fatalf("unexpected outcome for authorization_failure: %q", got)
 	}
 }
