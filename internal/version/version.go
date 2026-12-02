@@ -50,3 +50,8 @@ func (i Info) String() string {
 		i.Arch,
 	)
 }
+
+// Short formata a versão e o commit em formato compacto.
+func (i Info) Short() string {
+	return fmt.Sprintf("%s@%s", i.Version, i.Commit)
+}

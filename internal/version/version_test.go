@@ -63,3 +63,18 @@ func TestInfoJSONSerialization(t *testing.T) {
 		t.Fatalf("roundtrip mismatch: got %+v, want %+v", decoded, original)
 	}
 }
+
+func TestInfoShort(t *testing.T) {
+	t.Parallel()
+
+	info := Info{
+		Version: "0.1.0-test",
+		Commit:  "abc1234",
+	}
+
+	got := info.Short()
+	want := "0.1.0-test@abc1234"
+	if got != want {
+		t.Fatalf("expected Short() %q, got %q", want, got)
+	}
+}
