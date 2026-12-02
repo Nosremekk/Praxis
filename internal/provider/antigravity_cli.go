@@ -23,7 +23,7 @@ import (
 const (
 	DefaultAntigravityCLIBinary = "agy"
 	DefaultCLIMode              = "plan"
-	DefaultCLIEffort            = "low"
+	DefaultCLIEffort            = "" // omitido por padrão: o identificador do modelo determina o esforço sem conflito
 	DefaultCLIProbeTimeout      = 10 * time.Second
 	DefaultCLIListTimeout       = 15 * time.Second
 	MaxCLIExecuteTimeout        = 2 * time.Minute
@@ -136,9 +136,7 @@ func NewAntigravityCLIProvider(cfg AntigravityCLIConfig) *AntigravityCLIProvider
 	if strings.TrimSpace(cfg.Mode) == "" {
 		cfg.Mode = DefaultCLIMode
 	}
-	if strings.TrimSpace(cfg.Effort) == "" {
-		cfg.Effort = DefaultCLIEffort
-	}
+	cfg.Effort = strings.TrimSpace(cfg.Effort)
 	if cfg.Now == nil {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
@@ -156,7 +154,7 @@ func DefaultSafeAntigravityCLIConfig(authority *FinancialAuthority) AntigravityC
 		HostEnv:          nil,
 		EnvAllowlist:     DefaultEnvAllowlist,
 		Mode:             DefaultCLIMode,
-		Effort:           DefaultCLIEffort,
+		Effort:           "",
 		EnableSandbox:    true,
 		DisableG1Credits: true,
 		DisableSlashCmds: true,
@@ -607,15 +605,58 @@ func (p *AntigravityCLIProvider) Execute(ctx context.Context, req ExecutionReque
 	return res, nil
 }
 
+// ResolveModelEffort valida e resolve deterministicamente a combinação entre --model e --effort
+// sem depender de uma lista rígida de modelos:
+//   - Se requestedEffort estiver vazio: omite --effort ("omitted") para que o próprio ID do modelo determine o esforço.
+//   - Se requestedEffort for informado e o modelo terminar com sufixo de esforço conflitante: retorna ErrKindInvalidArgument.
+//   - Se requestedEffort coincidir com o sufixo já embutido no ID do modelo: omite o argumento redundante ("omitted_redundant").
+//   - Se requestedEffort for compatível e o modelo não tiver sufixo explícito: aplica --effort ("explicit").
+func ResolveModelEffort(model, requestedEffort string) (effectiveEffort string, effortMode string, err error) {
+	req := strings.ToLower(strings.TrimSpace(requestedEffort))
+	if req == "" {
+		return "", "omitted", nil
+	}
+	switch req {
+	case "low", "medium", "high", "xhigh", "max":
+	default:
+		return "", "invalid", &ProviderError{
+			Kind:    ErrKindInvalidArgument,
+			Message: fmt.Sprintf("invalid --effort %q (announced values: low, medium, high, xhigh, max)", requestedEffort),
+		}
+	}
+
+	modelLower := strings.ToLower(strings.TrimSpace(model))
+	var modelSuffix string
+	for _, suf := range []string{"-xhigh", "-high", "-medium", "-low", "-max"} {
+		if strings.HasSuffix(modelLower, suf) {
+			modelSuffix = strings.TrimPrefix(suf, "-")
+			break
+		}
+	}
+	if modelSuffix != "" {
+		if modelSuffix != req {
+			return "", "conflict", &ProviderError{
+				Kind:    ErrKindInvalidArgument,
+				Message: fmt.Sprintf("invalid model selection: --model %q conflicts with --effort=%s", model, req),
+			}
+		}
+		return "", "omitted_redundant", nil
+	}
+	return req, "explicit", nil
+}
+
 // BuildArgs constrói deterministicamente os argumentos de invocação do transporte CLI.
 // O prompt é anexado explicitamente como argumento único "--print=<prompt>" ao final,
 // evitando que --print consuma flags subsequentes e sem qualquer interpretação por shell.
+// --effort é omitido sempre que não configurado explicitamente ou redundante com o ID do modelo.
 func (p *AntigravityCLIProvider) BuildArgs(model string, timeout time.Duration, settingsJSON string, extraArgs []string, prompt string) []string {
 	args := []string{
 		"--model", model,
-		"--effort", p.cfg.Effort,
-		"--mode", p.cfg.Mode,
 	}
+	if eff, _, err := ResolveModelEffort(model, p.cfg.Effort); err == nil && eff != "" {
+		args = append(args, "--effort", eff)
+	}
+	args = append(args, "--mode", p.cfg.Mode)
 	if p.cfg.EnableSandbox {
 		args = append(args, "--sandbox")
 	}
@@ -632,6 +673,28 @@ func (p *AntigravityCLIProvider) BuildArgs(model string, timeout time.Duration, 
 	args = append(args, extraArgs...)
 	args = append(args, "--print="+prompt)
 	return args
+}
+
+// SanitizeCommandArgsForReport sanitiza argumentos preparados para dry-run/relatórios,
+// ocultando o corpo integral do prompt sob referência determinística ao SHA-256.
+func SanitizeCommandArgsForReport(cmd []string, promptSHA256 string) []string {
+	if len(cmd) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(cmd))
+	for _, arg := range cmd {
+		if strings.HasPrefix(arg, "--print=") {
+			if strings.TrimSpace(promptSHA256) != "" {
+				out = append(out, "--print=<redacted:sha256:"+promptSHA256+">")
+			} else {
+				out = append(out, "--print=<redacted>")
+			}
+			continue
+		}
+		sanitized, _ := SanitizeDiagnosticText(arg, 512)
+		out = append(out, sanitized)
+	}
+	return out
 }
 
 func (p *AntigravityCLIProvider) hostEnv() []string {
@@ -1016,14 +1079,15 @@ func ClassifyProviderDiagnosticError(runErr error, stdout, stderr string) ErrorK
 		strings.Contains(combined, "not authenticated") || strings.Contains(combined, "invalid credentials") ||
 		strings.Contains(combined, "unauthorized") || strings.Contains(combined, "api key"):
 		return ErrKindAuthRequired
+	case strings.Contains(combined, "unknown flag") || strings.Contains(combined, "flag provided but not defined") ||
+		strings.Contains(combined, "invalid flag") || strings.Contains(combined, "invalid argument") ||
+		strings.Contains(combined, "bad flag") || strings.Contains(combined, "conflicts with") ||
+		strings.Contains(combined, "invalid model selection"):
+		return ErrKindInvalidArgument
 	case strings.Contains(combined, "model not found") || strings.Contains(combined, "unknown model") ||
 		strings.Contains(combined, "model unavailable") || strings.Contains(combined, "unsupported model") ||
 		strings.Contains(combined, "invalid model"):
 		return ErrKindModelUnavailable
-	case strings.Contains(combined, "unknown flag") || strings.Contains(combined, "flag provided but not defined") ||
-		strings.Contains(combined, "invalid flag") || strings.Contains(combined, "invalid argument") ||
-		strings.Contains(combined, "bad flag"):
-		return ErrKindInvalidArgument
 	case strings.Contains(combined, "sandbox") && (strings.Contains(combined, "init") ||
 		strings.Contains(combined, "failed") || strings.Contains(combined, "namespace") ||
 		strings.Contains(combined, "bwrap") || strings.Contains(combined, "seccomp") ||

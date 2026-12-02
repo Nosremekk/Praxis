@@ -60,6 +60,9 @@ type ExternalContributionReport struct {
 	ProviderID                          string                             `json:"provider_id"`
 	ProviderVersion                     string                             `json:"provider_version"`
 	RequestedModel                      string                             `json:"requested_model"`
+	RequestedEffort                     string                             `json:"requested_effort,omitempty"`
+	EffectiveEffortMode                 string                             `json:"effective_effort_mode,omitempty"`
+	PreparedSanitizedArgs               []string                           `json:"prepared_sanitized_args,omitempty"`
 	Timeout                             string                             `json:"timeout"`
 	Settings                            provider.SettingsEnforcementStatus `json:"settings"`
 	ConfinementCheck                    selfcycle.AgentConfinementCheck    `json:"confinement_check"`
@@ -94,12 +97,12 @@ func ComputeExternalExecutionFingerprint(
 		projectID, targetRepo, baseCommit, taskID,
 		allowedScope, promptSHA256, profile,
 		pythonVenv, pythonFW, nil,
-		model, authLevel, timeoutStr, execMode, specFP,
+		model, "", authLevel, timeoutStr, execMode, specFP,
 	)
 }
 
 // ComputeExternalExecutionFingerprintWithDocPolicy estende ComputeExternalExecutionFingerprint
-// vinculando também a política documental (seções obrigatórias, extensões e limites) quando ativa.
+// vinculando também a política documental (seções obrigatórias, extensões e limites) e a seleção efetiva de esforço.
 func ComputeExternalExecutionFingerprintWithDocPolicy(
 	projectID, targetRepo, baseCommit, taskID string,
 	allowedScope []string,
@@ -107,7 +110,7 @@ func ComputeExternalExecutionFingerprintWithDocPolicy(
 	profile validator.ValidationProfile,
 	pythonVenv, pythonFW string,
 	docPolicy *validator.DocValidationPolicy,
-	model, authLevel, timeoutStr, execMode, specFP string,
+	model, effort, authLevel, timeoutStr, execMode, specFP string,
 ) string {
 	payload := struct {
 		Project   string                         `json:"project"`
@@ -121,6 +124,7 @@ func ComputeExternalExecutionFingerprintWithDocPolicy(
 		PyFW      string                         `json:"py_fw,omitempty"`
 		DocPolicy *validator.DocValidationPolicy `json:"doc_policy,omitempty"`
 		Model     string                         `json:"model"`
+		Effort    string                         `json:"effort,omitempty"`
 		AuthLevel string                         `json:"auth_level"`
 		Timeout   string                         `json:"timeout"`
 		ExecMode  string                         `json:"exec_mode"`
@@ -137,6 +141,7 @@ func ComputeExternalExecutionFingerprintWithDocPolicy(
 		PyFW:      pythonFW,
 		DocPolicy: docPolicy,
 		Model:     model,
+		Effort:    effort,
 		AuthLevel: authLevel,
 		Timeout:   timeoutStr,
 		ExecMode:  execMode,
@@ -165,6 +170,7 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 		pythonVenvDir           string
 		pythonFramework         string
 		model                   string
+		effort                  string
 		timeout                 time.Duration
 		binaryPath              string
 		podmanBinary            string
@@ -194,6 +200,7 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&pythonVenvDir, "python-venv", "", "caminho absoluto do virtualenv Python montado :ro (opcional)")
 	fs.StringVar(&pythonFramework, "python-framework", "", "framework de testes Python explícito: unittest ou pytest (auto via config se vazio)")
 	fs.StringVar(&model, "model", selfContributeDefaultModel, "modelo explicitamente selecionado (sem substituição automática)")
+	fs.StringVar(&effort, "effort", "", "nível de esforço opcional (low|medium|high|xhigh|max; omitido por padrão quando o ID do modelo já define o esforço)")
 	fs.DurationVar(&timeout, "timeout", selfContributeDefaultTimeout, "timeout explícito da execução única (ex.: 120s)")
 	fs.StringVar(&binaryPath, "binary", "", "caminho opcional para o executável oficial agy (padrão: PATH)")
 	fs.StringVar(&podmanBinary, "podman-binary", isolation.DefaultPodmanBinary, "caminho opcional para o executável podman")
@@ -311,6 +318,8 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 		})
 	}
 
+	effEffort, effEffortMode, effortErr := provider.ResolveModelEffort(strings.TrimSpace(model), strings.TrimSpace(effort))
+
 	// Protege tanto o repositório alvo (caminho informado e canônico) quanto o supervisor Praxis contra mounts no container.
 	forbidden := []string{absRepo, canonRepo, absSup, canonSup}
 	limits := isolation.ResourceLimits{MemoryMB: memoryMB, PIDsMax: pidsMax, CPUs: cpus}
@@ -321,6 +330,7 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 		ProviderVersion:  agyVersion,
 		TaskID:           strings.TrimSpace(taskID),
 		Model:            strings.TrimSpace(model),
+		Effort:           effEffort,
 		Timeout:          timeout,
 		Prompt:           string(promptBytes),
 		Image:            strings.TrimSpace(image),
@@ -380,12 +390,15 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 	execFP := ComputeExternalExecutionFingerprintWithDocPolicy(
 		strings.TrimSpace(projectID), canonRepo, baseCommit, strings.TrimSpace(taskID),
 		allowedScope, promptSHA, profile, strings.TrimSpace(pythonVenvDir), string(pyFW), docPolicy,
-		strings.TrimSpace(model), "N2", timeout.String(), selfContributeDefaultExecMode, confCheck.ConfigFingerprint,
+		strings.TrimSpace(model), effEffort, "N2", timeout.String(), selfContributeDefaultExecMode, confCheck.ConfigFingerprint,
 	)
 	contribAuth := EvaluateContributionAuthorization(
 		strings.TrimSpace(taskID), allowedScope, execFP, authorizeFingerprint, acceptContributionRisks,
 	)
 
+	if effortErr != nil {
+		blocking = append(blocking, fmt.Sprintf("seleção de modelo/esforço inválida: %v", effortErr))
+	}
 	if baseCommit == "unknown" {
 		blocking = append(blocking, fmt.Sprintf("repositório alvo %q não é um repositório Git acessível", absRepo))
 	}
@@ -437,6 +450,9 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 		ProviderID:               implCfg.ProviderID,
 		ProviderVersion:          agyVersion,
 		RequestedModel:           implCfg.Model,
+		RequestedEffort:          strings.TrimSpace(effort),
+		EffectiveEffortMode:      effEffortMode,
+		PreparedSanitizedArgs:    provider.SanitizeCommandArgsForReport(spec.Command, promptSHA),
 		Timeout:                  timeout.String(),
 		Settings: provider.SettingsEnforcementStatus{
 			Requested:           `{"useG1Credits":false}`,
@@ -469,7 +485,7 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 		return ExitOK
 	}
 
-	if capErr != nil || agyErr != nil || !contribAuth.AllAuthorized || strings.TrimSpace(dedicatedHomeDir) == "" || baseCommit == "unknown" || (profile == validator.ProfilePython && strings.TrimSpace(pythonVenvDir) != "" && venvInfo == nil) {
+	if effortErr != nil || capErr != nil || agyErr != nil || !contribAuth.AllAuthorized || strings.TrimSpace(dedicatedHomeDir) == "" || baseCommit == "unknown" || (profile == validator.ProfilePython && strings.TrimSpace(pythonVenvDir) != "" && venvInfo == nil) {
 		if !contribAuth.AllAuthorized {
 			rep.FailureClass = selfcycle.FailureAuthorization
 		} else {
@@ -638,6 +654,7 @@ Opções principais:
   -python-venv <dir>                Virtualenv Python somente leitura (perfil python)
   -python-framework <unittest|pytest> Framework de testes Python explícito
   -model <id>                       Modelo selecionado (padrão: gemini-4-hydrogen-low)
+  -effort <nivel>                   Esforço opcional (low|medium|high|xhigh|max; omitido por padrão)
   -timeout <dur>                    Timeout explícito (padrão: 120s)
   -dedicated-home <dir>             HOME dedicado do perfil de autenticação
   -authorize-fingerprint <sha256>   execution_fingerprint exato do dry-run

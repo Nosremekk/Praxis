@@ -183,6 +183,7 @@ type ProviderImplementerConfig struct {
 	Financial           provider.FinancialStatus
 	TaskID              string
 	Model               string
+	Effort              string // opcional: omitido por padrão para respeitar o esforço definido pelo ID do modelo
 	Timeout             time.Duration
 	Prompt              string
 	Image               string
@@ -246,7 +247,7 @@ func BuildAgentExecutionSpec(cfg ProviderImplementerConfig, exportDir string) is
 	}
 	cliProv := provider.NewAntigravityCLIProvider(provider.AntigravityCLIConfig{
 		Mode:             execMode,
-		Effort:           provider.DefaultCLIEffort,
+		Effort:           strings.TrimSpace(cfg.Effort),
 		EnableSandbox:    true,
 		DisableG1Credits: true,
 		DisableSlashCmds: false, // evita anulação de --mode por incompatibilidade conhecida com --disable-slash-commands

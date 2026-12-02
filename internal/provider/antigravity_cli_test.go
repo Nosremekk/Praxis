@@ -41,7 +41,6 @@ func TestAntigravityCLI_BuildArgsSyntaxAndSpecialChars(t *testing.T) {
 
 	want := []string{
 		"--model", "gemini-4-hydrogen-low",
-		"--effort", "low",
 		"--mode", "plan",
 		"--sandbox",
 		"--disable-slash-commands",
@@ -91,8 +90,8 @@ echo '{"result":"PRAXIS_OK","model":"gemini-4-hydrogen-low","tool_calls":[]}'
 	if err != nil {
 		t.Fatalf("read argc: %v", err)
 	}
-	if strings.TrimSpace(string(argcBytes)) != "15" {
-		t.Fatalf("expected exactly 15 argv elements, got %q", strings.TrimSpace(string(argcBytes)))
+	if strings.TrimSpace(string(argcBytes)) != "13" {
+		t.Fatalf("expected exactly 13 argv elements, got %q", strings.TrimSpace(string(argcBytes)))
 	}
 	lastBytes, err := os.ReadFile(lastArgFile)
 	if err != nil {
