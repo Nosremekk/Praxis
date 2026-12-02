@@ -1,110 +1,193 @@
 # Praxis
 
-**Praxis** é um orquestrador autônomo open source de agentes de desenvolvimento de software, escrito em **Go**, independente de fornecedor e projetado para operar com baixo consumo de recursos em computadores pessoais e servidores VPS modestos.
+**Deterministic by default. Artificial intelligence when necessary. Human supervision when indispensable.**
 
-O objetivo do projeto é reduzir a intervenção humana repetitiva no ciclo de engenharia de software — elaboração de prompts, planejamento, decomposição de tarefas, implementação isolada, execução independente de testes, revisão, integração e relatórios — mantendo controle rigoroso sobre **custos financeiros**, **cotas de utilização**, **autorizações operacionais** e **qualidade verificável**.
-
-> **Estado atual — Fase 1.0 (Fundação Arquitetural e Técnica Mínima):**
-> O repositório encontra-se na fase fundacional. A arquitetura, o modelo de segurança, as decisões iniciais (ADRs) e o esqueleto mínimo da CLI em Go (`help` e `version`) estão estabelecidos. O motor de orquestração e a comunicação real via ACP **ainda não estão implementados**.
+Praxis is a modular Go orchestrator for supervised software development agents. It is designed to run coding and documentation tasks on Git repositories with strict financial fail-closed guards, isolated execution environments, independent deterministic validation, cryptographic evidence bundles, and mandatory human approval before any change is promoted.
 
 ---
 
-## Princípios Fundamentais
+## Motivation
 
-1. **Segurança Financeira Inegociável (*Fail-Closed*):** Utiliza exclusivamente recursos autorizados pelo usuário. Nunca compra créditos, nunca habilita cobrança adicional, nunca recorre automaticamente a APIs pagas como fallback e suspende a execução sempre que não puder confirmar uma condição financeira segura.
-2. **Independência de Fornecedor:** Arquitetura desacoplada de agentes específicos. O **Antigravity CLI (`agy`)** é o primeiro alvo de integração (com **ACP** sobre `stdio` como candidato preferencial e CLI estruturada como alternativa), mantendo caminho aberto para **Codex** e outros fornecedores.
-3. **Economia Determinística:** Operações determinísticas (manipulação de `git worktree`, execução de testes, inspeção de diffs, agendamento, validação de integridade e relatórios) são executadas diretamente pelo binário Go, sem desperdiçar tokens de IA.
-4. **Validação Independente:** O Praxis não confia apenas no auto-relato dos agentes. Alterações passarão por verificação determinística independente antes de qualquer avanço de estado.
-5. **Autorização Separada de Prioridade:** A urgência de uma tarefa jamais amplia suas permissões. As ações seguem níveis explícitos de autorização (Nível 0 a Nível 5) e escopos revogáveis por tarefa.
-6. **Frugalidade de Recursos:** Monólito modular em Go com preferência pela biblioteca padrão, desenhado para operar em Linux `amd64` incluindo VPS compartilhadas com **4 GB de RAM**.
+AI coding agents are useful for bounded implementation and documentation tasks, but running them directly against a developer's host environment introduces avoidable risks: unintended edits outside scope, silent test weakening, unverified billing or paid API fallbacks, and opaque failures.
 
----
+Praxis separates responsibilities cleanly:
 
-## Requisitos de Ambiente (Fase 1.0)
-
-- **Sistema Operacional:** Linux `amd64` (alvo inicial suportado)
-- **Go:** `1.22+` (validado localmente com `go1.26.11`)
-- **GNU Make:** opcional, para atalhos de automação local
+- **Deterministic Go code** handles repository inventory, workspace export, AST and Git auditing, validation, diff hashing, recovery, and promotion.
+- **Confined AI agents** operate only inside disposable workspaces without `.git` metadata or access to host credentials.
+- **Independent validation** runs outside the agent's control, producing verifiable evidence bundles.
+- **Human supervision** explicitly reviews and promotes approved candidates.
 
 ---
 
-## Uso Inicial (CLI Mínima)
+## Architecture
 
-Compilar o binário:
+Praxis is structured as a lightweight, single-binary modular monolith written in Go (`linux/amd64`, standard library first, pure-Go SQLite via `modernc.org/sqlite`):
 
-```bash
-make build
-# ou diretamente:
-go build -o bin/praxis ./cmd/praxis
+```text
+cmd/praxis/           CLI entry point
+internal/
+  authz/              Authorization levels (N0–N2) and scope evaluation
+  cli/                Subcommands (contribute, inventory, self-revalidate, self-promote, etc.)
+  config/             Configuration loading and validation
+  engine/             Task execution engine
+  isolation/          Podman rootless backend (agents) & Bubblewrap offline sandbox (validation)
+  project/            Project registration and validation
+  provider/           Provider-agnostic contract, financial fail-closed gate, Antigravity CLI adapter
+  selfcycle/          End-to-end supervised cycle, deterministic recovery, supervised promotion
+  selfguard/          Protection of supervisor code, policies, and validator integrity
+  storage/            Local SQLite persistence for projects, tasks, and events
+  task/               Task state machine and transitions
+  tools/              Deterministic tools (Git repository inventory, bounded command execution)
+  validator/          Independent Go, Python, and documentation validators + evidence manifests
+  workspace/          Isolated Git worktree management
 ```
 
-Comandos disponíveis nesta fase:
+Detailed architectural documentation is available in [`docs/architecture/overview.md`](docs/architecture/overview.md), [`docs/architecture/security-model.md`](docs/architecture/security-model.md), and [`docs/decisions/README.md`](docs/decisions/README.md).
+
+---
+
+## Implemented Features
+
+- **Provider-agnostic contract & financial fail-closed gate (`internal/provider`):**
+  - Blocks paid API key fallbacks and ambiguous billing states by default.
+  - Integrates with the official **Antigravity CLI** (`agy --print=...`, `--output-format json`, `--sandbox`, ephemeral `--settings '{"useG1Credits":false}'`).
+  - Preserves sanitized diagnostics and provider responses (redacting tokens, API keys, and cookies).
+- **Confinement & isolation (`internal/isolation`, `internal/workspace`):**
+  - Agents run inside rootless **Podman** containers (`PodmanRootlessBackend`) with read-only rootfs, resource limits (memory, PIDs, CPU), dedicated auth profile mount, and a disposable exported workspace containing only Git-tracked files (no `.git` directory).
+  - Independent code validation runs offline inside **Bubblewrap** (`bwrap`).
+- **Independent deterministic validation (`internal/validator`):**
+  - **Go profile (`go`):** `gofmt`, `go vet`, incremental NDJSON `go test -json`, `go test -race`, `go build`, plus Go AST inspection against test removal or `t.Skip` injection.
+  - **Python profile (`python`):** Python AST inspection, syntax validation, offline `unittest`/`pytest` under Bubblewrap with read-only virtualenv mounts.
+  - **Documentation profile (`documentation`):** Language-agnostic Markdown validation verifying structure, required sections, local links, and file/line-range references directly against the authorized Git baseline without executing target project code.
+- **Deterministic repository inventory (`praxis inventory`):**
+  - Read-only Git repository inspection classifying files, extensions, directories, categories, and optional SHA-256 hashes without executing target code.
+- **Supervised lifecycle (`internal/selfcycle`):**
+  - Single-run execution fingerprints binding project, canonical repository path, baseline commit, scope, prompt hash, validation profile/policy, model/effort, timeout, and backend spec.
+  - Deterministic candidate recovery without re-running inference (`praxis self-revalidate`).
+  - Human-approved local promotion with cryptographic provenance trailers and anti-reuse approval ledger (`praxis self-promote`).
+
+---
+
+## Installation & Build
+
+### Prerequisites
+
+- **Go 1.26+**
+- **Git**
+- Optional (required only for real confined agent execution and offline sandboxed validation on Linux):
+  - **Podman** (rootless mode) for `PodmanRootlessBackend`
+  - **Bubblewrap (`bwrap`)** for offline Go/Python validation
+
+### Build from Source
 
 ```bash
-# Exibir ajuda e opções globais
-./bin/praxis help
-
-# Exibir informações da versão e plataforma
-./bin/praxis version
-./bin/praxis version --json
+git clone https://github.com/Nosremekk/Praxis.git
+cd Praxis
+go build -o ./praxis ./cmd/praxis
 ```
 
-Opções globais suportadas na fundação:
-
-- `-config <arquivo>`: caminho opcional para arquivo JSON de configuração mínima.
-- `-log-level <debug|info|warn|error>`: nível de logging estruturado (`log/slog`).
-- `-log-format <text|json>`: formato de saída de logs.
-
-Executar validações e testes locais:
-
-```bash
-make check
-```
-
-Ou individualmente:
+### Run Tests
 
 ```bash
 go fmt ./...
 go vet ./...
-go test ./...
-go test -race ./...
-go build ./cmd/praxis
+go test -count=1 ./...
+go test -race -count=1 ./...
+```
+
+Host-dependent real Bubblewrap tests are opt-in and skipped unless explicitly enabled on a Linux host with unprivileged user namespaces:
+
+```bash
+PRAXIS_REAL_BWRAP_TEST=1 go test -v -count=1 ./internal/validator -run TestPythonProfile_RealBubblewrapIsolation
 ```
 
 ---
 
-## Estrutura do Repositório
+## Command Examples
 
-```text
-.
-├── AGENTS.md                        # Diretrizes e restrições obrigatórias para agentes de IA
-├── Makefile                         # Automação determinística de build, formatação e testes
-├── cmd/
-│   └── praxis/                      # Ponto de entrada da CLI do Praxis
-├── internal/
-│   ├── cli/                         # Despacho dos comandos iniciais (help, version) e flags
-│   ├── config/                      # Configuração mínima tipada e validação
-│   ├── logging/                     # Inicialização de logging estruturado (log/slog)
-│   └── version/                     # Metadados de versão e build
-├── docs/
-│   ├── architecture/                # Especificações arquiteturais e modelos de domínio
-│   │   ├── overview.md              # Visão geral do monólito modular
-│   │   ├── requirements.md          # Requisitos funcionais, não-funcionais e restrições
-│   │   ├── security-model.md        # Segurança financeira, níveis N0-N5 e isolamento
-│   │   ├── provider-interface.md    # Abstração de fornecedores (ACP e CLI estruturada)
-│   │   ├── quota-management.md      # Gestão conservadora de cotas e reservas manuais
-│   │   └── validation-strategy.md   # Validação independente e detecção de regressões
-│   ├── decisions/                   # Architecture Decision Records (ADRs) numeradas
-│   ├── research/                    # Evidências coletadas e questões abertas
-│   │   ├── antigravity/             # Capturas reais do Antigravity CLI 1.5.20 e findings
-│   │   └── open-questions.md        # Questões técnicas e de produto pendentes
-│   └── roadmap.md                   # Planejamento incremental por fases
-└── experiments/
-    └── acp/                         # Evidências experimentais brutas do handshake ACP
+```bash
+# Show version and available commands
+./praxis version
+./praxis help
+
+# Inspect a Git repository read-only (deterministic inventory)
+./praxis inventory -repo /path/to/repo -include-hashes
+
+# Inspect local isolation capabilities (Bubblewrap, namespaces, cgroups)
+./praxis isolation
+
+# Plan a supervised external contribution (dry-run, zero inference)
+./praxis contribute \
+  -dry-run \
+  -project my-project \
+  -repo /path/to/repo \
+  -task-id doc-001 \
+  -objective "Technical architecture documentation" \
+  -scope docs/architecture.md \
+  -prompt-file prompt.md \
+  -profile documentation \
+  -model gemini-4-carbon-high \
+  -timeout 600s \
+  -dedicated-home ~/.local/share/praxis/profiles/antigravity
+
+# Verify promotion eligibility of an approved candidate (dry-run)
+./praxis self-promote \
+  -dry-run \
+  -repo /path/to/repo \
+  -source-evidence /path/to/evidence/val-... \
+  -source-worktree /path/to/worktree \
+  -manifest-hash <sha256> \
+  -candidate-hash <sha256> \
+  -approved-by <your-name>
 ```
 
 ---
 
-## Licença
+## Security & Authorization Model
 
-Licenciado sob a **Licença MIT** (`[CONFIRMADO]` — ver [LICENSE](./LICENSE)).
+- **Fail-closed financial protection:** Praxis never enables paid API fallbacks or bypasses provider quota limits. Real inference requires explicit single-run flags (`-authorize-real-inference`, `-confirm-no-paid-fallback`, `-authorize-fingerprint`, and explicit residual risk acceptance).
+- **Supervisor self-protection (`SelfGuard`):** Candidates cannot silently modify supervisor security, validation, or policy components.
+- **No unrestricted flags:** Dangerous flags such as `--dangerously-skip-permissions` are prohibited.
+- **Human-in-the-loop promotion:** Technical validation (`approved_technical`) never auto-merges or pushes; promotion requires explicit human authorization linked to the manifest, candidate, and diff SHA-256 hashes.
+
+See [`SECURITY.md`](SECURITY.md) for full details.
+
+---
+
+## Current Antigravity Integration
+
+Praxis currently integrates with the **Antigravity CLI** (`agy 1.5.22`) over its non-interactive `--print` JSON transport inside rootless Podman containers. Both a real code contribution to Praxis itself and a real documentation contribution to an external GameMaker/GML repository have been validated and promoted under human supervision.
+
+---
+
+## Known Limitations
+
+- **External billing confirmation:** Ephemeral `--settings '{"useG1Credits":false}'` is applied locally, but server-side billing state is not externally verifiable through CLI output (`confirmed_externally: "unknown"`).
+- **Egress filtering:** Rootless Podman with `pasta` isolates host loopback but does not provide full domain-level egress filtering yet.
+- **Non-interactive `accept-edits` mode:** Native file tools (`read_file`, `write_file`, `edit_file`) work non-interactively, while shell commands (`run_command`) are canceled in non-interactive `accept-edits` mode.
+- **Structural vs. semantic validation:** In the `documentation` profile, `approved_technical` proves structural integrity and baseline reference validity; architectural and editorial accuracy still require human review.
+
+---
+
+## Roadmap
+
+### Completed (Phases 1.0–1.7)
+- Modular Go foundation, SQLite persistence, Podman/Bubblewrap isolation, independent Go/Python/documentation validators, deterministic inventory, first supervised self-contribution, and first supervised external contribution.
+
+### Planned
+- **2.0:** Persistent project registry and operational task queue.
+- **2.1:** Reusable deterministic tools and pre-inference context preparation.
+- **2.2:** Dynamic model discovery, read-only quota observation, and additional provider adapters (such as Codex).
+- **2.3:** Task planning, decomposition, and evidence-based model routing.
+- **2.4:** Autonomous scheduling, deterministic recovery, and overnight execution workflows.
+- **3.0:** Experimental deployment on a 4 GB RAM Linux VPS (`systemd`/cgroups v2).
+- **3.1:** Private web interface for queues, diffs, reports, and human approvals.
+- **3.2:** First supervised recurring overnight routine.
+
+See [`docs/roadmap.md`](docs/roadmap.md) for details.
+
+---
+
+## License
+
+MIT License — see [`LICENSE`](LICENSE).

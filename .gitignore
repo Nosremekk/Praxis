@@ -1,23 +1,31 @@
-# Binários compilados
+# Compiled binaries
 /bin/
 /praxis
 *.exe
 *.test
 
-# Artefatos de cobertura e profiling Go
+# Go coverage and profiling artifacts
 *.out
 coverage.html
 
-# Diretório local futuro de estado/evidências em tempo de execução
+# Local runtime state, SQLite databases, and approval ledgers
 /.praxis/
+*.db
+*.db-wal
+*.db-shm
+*.db.lock
+*.sqlite
+*.sqlite3
+approval-ledger.json
+promotion-ledger.json
 
-# Variáveis de ambiente locais e segredos acidentais (defesa adicional)
+# Local environment files, credentials, and private keys
 .env
 .env.*
 *.pem
 *.key
 
-# Arquivos temporários de editores e sistema operacional
+# Editor and OS temporary files
 *~
 *.swp
 *.swo

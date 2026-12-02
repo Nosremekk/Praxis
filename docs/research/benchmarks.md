@@ -121,9 +121,26 @@ Histórico completo do primeiro ciclo real de desenvolvimento supervisionado (`s
 - **Encerramento formal da Fase 1.5 — Primeira Promoção Supervisionada Concluída:**
   - **Baseline final revalidada:** `affbcbcdd69e5295f1c33ed6c0b61a86efcaa3ae` (revalidação determinística com `0` novas inferências e `0` novos tokens).
   - **Manifesto aprovado:** `98cb235dcbbc2e71555bfbb75230d24851f77bab37770b0f3d44b5201760e927` | **Candidate hash:** `210fb2a4764c91c552f03878c4dd00b4431bc183715cf0acdb2b275c05a31263` | **Veredito:** `approved_technical`.
-  - **Aprovação humana:** `approved_by: vini`, `approval_hash: 470a0e3a12c0f129d802c31be3054b5455f362f76f196c24c7b3a2474e74d492`, registrada em ledger persistente (`0600`) em `/home/vini/.local/share/praxis/approvals/promotion-ledger.json`.
+  - **Aprovação humana:** `approved_by: vini`, `approval_hash: 470a0e3a12c0f129d802c31be3054b5455f362f76f196c24c7b3a2474e74d492`, registrada em ledger persistente (`0600`) em `~/.local/share/praxis/approvals/promotion-ledger.json`.
   - **Commit promovido na `main`:** `7fd2d17503f5e5bbc506c6d3fb88abc3c6eb7256` (`feat(version): add Info.Short and TestInfoShort`, com todos os trailers de proveniência verificados; testes pós-promoção `3/3` aprovados e compilação aprovada).
-  - **Evidências preservadas (armazenamento privado fora do Git, SHA-256 verificados antes e depois da cópia):** `/home/vini/.local/share/praxis/evidence-archive/phase-1.5-first-real-cycle/`.
+  - **Evidências preservadas (armazenamento privado fora do Git, SHA-256 verificados antes e depois da cópia):** `~/.local/share/praxis/evidence-archive/phase-1.5-first-real-cycle/`.
+
+### Fase 1.6D / 1.6E — Primeira Contribuição Documental Real em Projeto Externo (INAOMI / GameMaker) — `[CONCLUÍDA E PROMOVIDA]`
+Evidências reais arquivadas fora do Git em `~/.local/share/praxis/evidence-archive/phase-1.6-first-external-cycle/` (supervisor commit `704e315`, baseline INAOMI `fbd89381921067206ab66dbc0e92516f91207e02`, manifesto histórico `344e7ac5c9295a60530b0310a61aafed820c096c2484ca18267de61d82526be0`):
+- **Projeto / Escopo:** `inaomi` (2.144 arquivos rastreados, `63.799.466` bytes), perfil `documentation`, escopo exclusivo `docs/architecture.md` (6 seções obrigatórias + título H1).
+- **Fornecedor / Backend:** `antigravity-cli` (`1.5.22`), `podman_rootless` (`5.8.9`), modelo solicitado `gemini-4-carbon-high` (esforço omitido; `--mode accept-edits`, `--sandbox`, `--settings '{"useG1Credits":false}'`, timeout `600s`).
+- **Resultado da inferência:** `provider_status: SUCCESS`, `workspace_state: modified`, `docs/architecture.md` criado com **42.916 bytes / 204 linhas**, **55 referências verificadas** e **146 links locais verificados**, rejeitado exclusivamente por 3 strings literais de metadados `.yyp`/`.yy` formatadas em crases (`folders/Rooms/inicio.yy`, `rooms/rm_frase_inicio/RoomCreationCode.gml`, `rooms/rm_1_praia/RoomCreationCode.gml`).
+- **Métricas observadas (separando consumo reportado, duração e recursos):**
+  - **Duração total externa:** `9min21s` (`561s`) | **Validação documental independente:** `309,13 ms`.
+  - **Tokens brutos reportados pelo fornecedor:** `total_tokens: 411919` | `cache_read_tokens: 2954494` *(mesmas ressalvas metodológicas: não presumir economia financeira ou de cota proporcional, nem subtrair `cache_read_tokens` de `total_tokens`)*.
+  - **Memória:** RSS do processo supervisor `praxis` não captura o consumo agregado interno do container Podman (`consumo agregado do container permanece desconhecido` quando cgroup memory peak não é exposto).
+- **Curadoria determinística e promoção externa concluída (Fase 1.6E / 1.7, `0` novas inferências, `0` novos tokens):**
+  - Candidato derivado `inaomi-doc-004-curated` com ajuste mínimo em 2 linhas (crases → aspas nas 3 strings de metadados virtuais/ausentes), preservando integralmente o conteúdo arquitetural original.
+  - Validação independente: `verdict: approved_technical`, `files_checked: 1`, `references_verified: 55`, `local_links_verified: 147`, `violations_count: 0`, manifesto `84b7c12515528ce82d04227982f3eb643a2bbe7644a8ae493fa3b20ac226ebf9`, candidato `8bab0a08895fa624d757e563d0853c30d4abd560608c584a2ebe51fee1230f4e`, `diff_sha256: a42880c6f6f3c7df6db62cec57eaa024a769afd9314e62d4899650cbc1e652c0`.
+  - **Promoção supervisionada concluída no INAOMI:** commit `5fad679291d4cc3329d2a27940c22c8386273a3b` (`docs(inaomi): add technical architecture documentation`), `docs/architecture.md` SHA-256 `d73e5a58a29fd5c563eb8f96bf2dacb101486fcd2ba74f158fccdeff9a590257`, `Praxis-Approval-Hash: f54a1bc2d9c73dae50f7734fa3b23319d83168831e0d88172abeb6ed2613f7e0`, repositório INAOMI íntegro e limpo.
+- **Prioridades futuras registradas a partir desta evidência:**
+  1. **Preparação determinística de contexto** pré-inferência (síntese estrutural via ferramentas Go) para reduzir leituras exploratórias repetidas e o volume de tokens/cache em repositórios médios e grandes.
+  2. **Recuperação determinística e curadoria supervisionada de contribuições** sem novas inferências quando o artefato gerado falha apenas por pequenos ajustes verificáveis.
 
 ---
 
