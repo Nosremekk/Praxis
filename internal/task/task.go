@@ -38,10 +38,12 @@ const (
 type Priority int
 
 const (
-	PriorityLow      Priority = 1
-	PriorityNormal   Priority = 2
-	PriorityHigh     Priority = 3
-	PriorityCritical Priority = 4
+	PriorityLow                Priority = 1
+	PriorityNormal             Priority = 2
+	PriorityHigh               Priority = 3
+	PriorityCritical           Priority = 4
+	PriorityUrgent             Priority = 5
+	DefaultOperationalPriority Priority = 4
 )
 
 // AuthLevel representa os níveis graduais de autorização N0..N5.
@@ -79,26 +81,32 @@ type Result struct {
 
 // Task representa uma unidade rastreável de trabalho no Praxis.
 type Task struct {
-	ID           string                     `json:"id"`
-	ProjectID    string                     `json:"project_id"`
-	Title        string                     `json:"title"`
-	Objective    string                     `json:"objective"`
-	Kind         Kind                       `json:"kind"`
-	Priority     Priority                   `json:"priority"`
-	AuthLevel    AuthLevel                  `json:"auth_level"`
-	Dependencies []string                   `json:"dependencies,omitempty"`
-	State        State                      `json:"state"`
-	Attempts     int                        `json:"attempts"`
-	MaxAttempts  int                        `json:"max_attempts"`
-	Timeout      time.Duration              `json:"timeout"`
-	CreatedAt    time.Time                  `json:"created_at"`
-	UpdatedAt    time.Time                  `json:"updated_at"`
-	ToolID       string                     `json:"tool_id,omitempty"`
-	ToolInput    map[string]any             `json:"tool_input,omitempty"`
-	AgentRequest *provider.ExecutionRequest `json:"agent_request,omitempty"`
-	Result       *Result                    `json:"result,omitempty"`
-	EvidenceRefs []string                   `json:"evidence_refs,omitempty"`
-	BlockReason  string                     `json:"block_reason,omitempty"`
+	ID                 string                     `json:"id"`
+	ProjectID          string                     `json:"project_id"`
+	Title              string                     `json:"title"`
+	Objective          string                     `json:"objective"`
+	Kind               Kind                       `json:"kind"`
+	Priority           Priority                   `json:"priority"`
+	AuthLevel          AuthLevel                  `json:"auth_level"`
+	Scope              []string                   `json:"scope,omitempty"`
+	ValidationProfile  string                     `json:"validation_profile,omitempty"`
+	RequestedModel     string                     `json:"requested_model,omitempty"`
+	Dependencies       []string                   `json:"dependencies,omitempty"`
+	State              State                      `json:"state"`
+	Attempts           int                        `json:"attempts"`
+	MaxAttempts        int                        `json:"max_attempts"`
+	Timeout            time.Duration              `json:"timeout"`
+	CreatedAt          time.Time                  `json:"created_at"`
+	UpdatedAt          time.Time                  `json:"updated_at"`
+	StartedAt          *time.Time                 `json:"started_at,omitempty"`
+	CompletedAt        *time.Time                 `json:"completed_at,omitempty"`
+	ToolID             string                     `json:"tool_id,omitempty"`
+	ToolInput          map[string]any             `json:"tool_input,omitempty"`
+	AgentRequest       *provider.ExecutionRequest `json:"agent_request,omitempty"`
+	Result             *Result                    `json:"result,omitempty"`
+	OperationalOutcome string                     `json:"operational_outcome,omitempty"`
+	EvidenceRefs       []string                   `json:"evidence_refs,omitempty"`
+	BlockReason        string                     `json:"block_reason,omitempty"`
 }
 
 // Validate verifica invariantes estruturais obrigatórias da tarefa.
@@ -136,8 +144,8 @@ func (t Task) Validate() error {
 			return fmt.Errorf("%w: deterministic task cannot carry agent_request", ErrInvalidTask)
 		}
 	case KindAgent:
-		if t.AgentRequest == nil {
-			return fmt.Errorf("%w: agent task requires agent_request", ErrInvalidTask)
+		if t.AgentRequest == nil && t.State != StatePending && t.State != StateBlocked && t.State != StateCanceled {
+			return fmt.Errorf("%w: agent task requires agent_request when state=%s", ErrInvalidTask, t.State)
 		}
 		if strings.TrimSpace(t.ToolID) != "" {
 			return fmt.Errorf("%w: agent task cannot carry deterministic tool_id", ErrInvalidTask)
@@ -158,6 +166,17 @@ func (t Task) Clone() Task {
 	cp := t
 	if len(t.Dependencies) > 0 {
 		cp.Dependencies = append([]string(nil), t.Dependencies...)
+	}
+	if len(t.Scope) > 0 {
+		cp.Scope = append([]string(nil), t.Scope...)
+	}
+	if t.StartedAt != nil {
+		ts := *t.StartedAt
+		cp.StartedAt = &ts
+	}
+	if t.CompletedAt != nil {
+		ts := *t.CompletedAt
+		cp.CompletedAt = &ts
 	}
 	if len(t.EvidenceRefs) > 0 {
 		cp.EvidenceRefs = append([]string(nil), t.EvidenceRefs...)

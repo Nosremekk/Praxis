@@ -30,9 +30,17 @@ type Project struct {
 	ID                 string            `json:"id"`
 	Name               string            `json:"name"`
 	RootPath           string            `json:"root_path"`
+	TargetBranch       string            `json:"target_branch,omitempty"`
 	Active             bool              `json:"active"`
 	MaxAuthLevel       task.AuthLevel    `json:"max_auth_level"`
+	ValidationProfile  string            `json:"validation_profile,omitempty"`
+	ValidationEnv      map[string]string `json:"validation_env,omitempty"`
+	AllowedScopes      []string          `json:"allowed_scopes,omitempty"`
+	ProtectedScopes    []string          `json:"protected_scopes,omitempty"`
 	AllowedTools       []string          `json:"allowed_tools,omitempty"`
+	DefaultProvider    string            `json:"default_provider,omitempty"`
+	DefaultModel       string            `json:"default_model,omitempty"`
+	PromotionPolicy    string            `json:"promotion_policy,omitempty"`
 	MaxConcurrentTasks int               `json:"max_concurrent_tasks"`
 	DefaultTimeout     time.Duration     `json:"default_timeout"`
 	Policies           map[string]string `json:"policies,omitempty"`
@@ -78,6 +86,12 @@ func (p *Project) Validate() error {
 	if p.DefaultTimeout <= 0 {
 		p.DefaultTimeout = 30 * time.Second
 	}
+	if strings.TrimSpace(p.TargetBranch) == "" {
+		p.TargetBranch = "main"
+	}
+	if strings.TrimSpace(p.PromotionPolicy) == "" {
+		p.PromotionPolicy = "human_approval_required"
+	}
 	return nil
 }
 
@@ -119,6 +133,18 @@ func (p Project) Clone() Project {
 	cp := p
 	if len(p.AllowedTools) > 0 {
 		cp.AllowedTools = append([]string(nil), p.AllowedTools...)
+	}
+	if len(p.AllowedScopes) > 0 {
+		cp.AllowedScopes = append([]string(nil), p.AllowedScopes...)
+	}
+	if len(p.ProtectedScopes) > 0 {
+		cp.ProtectedScopes = append([]string(nil), p.ProtectedScopes...)
+	}
+	if len(p.ValidationEnv) > 0 {
+		cp.ValidationEnv = make(map[string]string, len(p.ValidationEnv))
+		for k, v := range p.ValidationEnv {
+			cp.ValidationEnv[k] = v
+		}
 	}
 	if len(p.Policies) > 0 {
 		cp.Policies = make(map[string]string, len(p.Policies))

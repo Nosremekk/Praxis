@@ -323,7 +323,41 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		}
 	}
 
+	if current < 3 {
+		v3Stmts := []string{
+			`ALTER TABLE projects ADD COLUMN target_branch TEXT NOT NULL DEFAULT 'main'`,
+			`ALTER TABLE projects ADD COLUMN validation_profile TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE projects ADD COLUMN validation_env_json TEXT NOT NULL DEFAULT '{}'`,
+			`ALTER TABLE projects ADD COLUMN allowed_scopes_json TEXT NOT NULL DEFAULT '[]'`,
+			`ALTER TABLE projects ADD COLUMN protected_scopes_json TEXT NOT NULL DEFAULT '[]'`,
+			`ALTER TABLE projects ADD COLUMN default_provider TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE projects ADD COLUMN default_model TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE projects ADD COLUMN promotion_policy TEXT NOT NULL DEFAULT 'human_approval_required'`,
+			`ALTER TABLE tasks ADD COLUMN scope_json TEXT NOT NULL DEFAULT '[]'`,
+			`ALTER TABLE tasks ADD COLUMN validation_profile TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE tasks ADD COLUMN requested_model TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE tasks ADD COLUMN operational_outcome TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE tasks ADD COLUMN started_at TEXT NOT NULL DEFAULT ''`,
+			`ALTER TABLE tasks ADD COLUMN completed_at TEXT NOT NULL DEFAULT ''`,
+		}
+		for _, stmt := range v3Stmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("migration v3 failed (%s): %w", stmt, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (3, ?)`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return fmt.Errorf("record migration v3: %w", err)
+		}
+	}
+
 	return tx.Commit()
+}
+
+// SchemaVersion retorna a maior versão aplicada em schema_migrations.
+func (s *SQLiteStore) SchemaVersion(ctx context.Context) (int, error) {
+	var v int
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&v)
+	return v, err
 }
 
 func (s *SQLiteStore) registerInstance(ctx context.Context) error {
@@ -358,14 +392,21 @@ func (s *SQLiteStore) CreateProject(ctx context.Context, p project.Project) erro
 	if err != nil {
 		return err
 	}
+	valEnvJSON, _ := json.Marshal(p.ValidationEnv)
+	allowedScopesJSON, _ := json.Marshal(p.AllowedScopes)
+	protectedScopesJSON, _ := json.Marshal(p.ProtectedScopes)
 
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO projects(
-			id, name, root_path, active, max_auth_level, allowed_tools_json,
+			id, name, root_path, target_branch, active, max_auth_level,
+			validation_profile, validation_env_json, allowed_scopes_json, protected_scopes_json,
+			allowed_tools_json, default_provider, default_model, promotion_policy,
 			max_concurrent_tasks, default_timeout_ns, policies_json, git_repo,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, p.ID, p.Name, p.RootPath, boolToInt(p.Active), int(p.MaxAuthLevel), string(toolsJSON),
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, p.ID, p.Name, p.RootPath, p.TargetBranch, boolToInt(p.Active), int(p.MaxAuthLevel),
+		p.ValidationProfile, string(valEnvJSON), string(allowedScopesJSON), string(protectedScopesJSON),
+		string(toolsJSON), p.DefaultProvider, p.DefaultModel, p.PromotionPolicy,
 		p.MaxConcurrentTasks, int64(p.DefaultTimeout), string(policiesJSON), boolToInt(p.GitRepo),
 		p.CreatedAt.UTC().Format(time.RFC3339Nano), p.UpdatedAt.UTC().Format(time.RFC3339Nano))
 	if err != nil {
@@ -379,7 +420,9 @@ func (s *SQLiteStore) CreateProject(ctx context.Context, p project.Project) erro
 
 func (s *SQLiteStore) GetProject(ctx context.Context, id string) (project.Project, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, root_path, active, max_auth_level, allowed_tools_json,
+		SELECT id, name, root_path, target_branch, active, max_auth_level,
+		       validation_profile, validation_env_json, allowed_scopes_json, protected_scopes_json,
+		       allowed_tools_json, default_provider, default_model, promotion_policy,
 		       max_concurrent_tasks, default_timeout_ns, policies_json, git_repo,
 		       created_at, updated_at
 		FROM projects WHERE id = ?
@@ -398,14 +441,21 @@ func (s *SQLiteStore) UpdateProject(ctx context.Context, p project.Project) erro
 	p.UpdatedAt = time.Now().UTC()
 	toolsJSON, _ := json.Marshal(p.AllowedTools)
 	policiesJSON, _ := json.Marshal(p.Policies)
+	valEnvJSON, _ := json.Marshal(p.ValidationEnv)
+	allowedScopesJSON, _ := json.Marshal(p.AllowedScopes)
+	protectedScopesJSON, _ := json.Marshal(p.ProtectedScopes)
 
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE projects SET
-			name = ?, root_path = ?, active = ?, max_auth_level = ?,
-			allowed_tools_json = ?, max_concurrent_tasks = ?, default_timeout_ns = ?,
+			name = ?, root_path = ?, target_branch = ?, active = ?, max_auth_level = ?,
+			validation_profile = ?, validation_env_json = ?, allowed_scopes_json = ?, protected_scopes_json = ?,
+			allowed_tools_json = ?, default_provider = ?, default_model = ?, promotion_policy = ?,
+			max_concurrent_tasks = ?, default_timeout_ns = ?,
 			policies_json = ?, git_repo = ?, updated_at = ?
 		WHERE id = ?
-	`, p.Name, p.RootPath, boolToInt(p.Active), int(p.MaxAuthLevel), string(toolsJSON),
+	`, p.Name, p.RootPath, p.TargetBranch, boolToInt(p.Active), int(p.MaxAuthLevel),
+		p.ValidationProfile, string(valEnvJSON), string(allowedScopesJSON), string(protectedScopesJSON),
+		string(toolsJSON), p.DefaultProvider, p.DefaultModel, p.PromotionPolicy,
 		p.MaxConcurrentTasks, int64(p.DefaultTimeout), string(policiesJSON), boolToInt(p.GitRepo),
 		p.UpdatedAt.UTC().Format(time.RFC3339Nano), p.ID)
 	if err != nil {
@@ -420,7 +470,9 @@ func (s *SQLiteStore) UpdateProject(ctx context.Context, p project.Project) erro
 
 func (s *SQLiteStore) ListProjects(ctx context.Context) ([]project.Project, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, root_path, active, max_auth_level, allowed_tools_json,
+		SELECT id, name, root_path, target_branch, active, max_auth_level,
+		       validation_profile, validation_env_json, allowed_scopes_json, protected_scopes_json,
+		       allowed_tools_json, default_provider, default_model, promotion_policy,
 		       max_concurrent_tasks, default_timeout_ns, policies_json, git_repo,
 		       created_at, updated_at
 		FROM projects ORDER BY id ASC
@@ -579,6 +631,109 @@ func (s *SQLiteStore) ClaimForExecution(ctx context.Context, id string, now time
 		return task.Task{}, err
 	}
 	return t, nil
+}
+
+// ClaimNextReady realiza claim atômico da próxima tarefa elegível na fila respeitando:
+// - concorrência máxima global de 1 tarefa em execução;
+// - dependências satisfeitas (todas em StateSucceeded);
+// - ordenação determinística por prioridade (Priority DESC, CreatedAt ASC, ID ASC);
+// - tarefas incompletas (ex.: KindAgent sem AgentRequest) permanecem pendentes sem execução automática.
+func (s *SQLiteStore) ClaimNextReady(ctx context.Context, now time.Time) (task.Task, bool, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return task.Task{}, false, err
+	}
+	defer tx.Rollback()
+
+	// Concorrência máxima global = 1: se já houver tarefa em execução, não realiza novo claim.
+	var runningCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE state = ?`, string(task.StateRunning)).Scan(&runningCount); err != nil {
+		return task.Task{}, false, err
+	}
+	if runningCount > 0 {
+		return task.Task{}, false, nil
+	}
+
+	allMap, err := loadTaskMapTx(ctx, tx)
+	if err != nil {
+		return task.Task{}, false, err
+	}
+
+	var ready []task.Task
+	for _, t := range allMap {
+		if t.State == task.StatePending {
+			// Tarefa incompleta (ex.: agente sem prompt/request) permanece pendente.
+			if t.Kind == task.KindAgent && t.AgentRequest == nil {
+				continue
+			}
+			depsOK := true
+			for _, depID := range t.Dependencies {
+				dep, ok := allMap[depID]
+				if !ok || dep.State != task.StateSucceeded {
+					depsOK = false
+					break
+				}
+			}
+			if depsOK {
+				if err := task.Transition(&t, task.StateReady, "", now); err == nil {
+					if err := updateTaskTx(ctx, tx, t, ""); err != nil {
+						return task.Task{}, false, err
+					}
+					allMap[t.ID] = t
+				}
+			}
+		}
+		if t.State == task.StateReady {
+			if t.Kind == task.KindAgent && t.AgentRequest == nil {
+				continue
+			}
+			depsOK := true
+			for _, depID := range t.Dependencies {
+				dep, ok := allMap[depID]
+				if !ok || dep.State != task.StateSucceeded {
+					depsOK = false
+					break
+				}
+			}
+			if depsOK {
+				ready = append(ready, t)
+			}
+		}
+	}
+
+	if len(ready) == 0 {
+		if err := tx.Commit(); err != nil {
+			return task.Task{}, false, err
+		}
+		return task.Task{}, false, nil
+	}
+
+	sort.Slice(ready, func(i, j int) bool {
+		if ready[i].Priority != ready[j].Priority {
+			return ready[i].Priority > ready[j].Priority
+		}
+		if !ready[i].CreatedAt.Equal(ready[j].CreatedAt) {
+			return ready[i].CreatedAt.Before(ready[j].CreatedAt)
+		}
+		return ready[i].ID < ready[j].ID
+	})
+
+	chosen := ready[0]
+	if err := task.Transition(&chosen, task.StateRunning, "", now); err != nil {
+		return task.Task{}, false, err
+	}
+	started := now.UTC()
+	chosen.StartedAt = &started
+	if err := updateTaskTx(ctx, tx, chosen, s.instanceID); err != nil {
+		return task.Task{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return task.Task{}, false, err
+	}
+	return chosen, true, nil
 }
 
 // RecoverInterrupted converte para StateInterrupted apenas tarefas em StateRunning cujo
@@ -811,9 +966,11 @@ func scanProject(sc scanner) (project.Project, error) {
 	var p project.Project
 	var activeInt, authInt, gitInt int
 	var timeoutNs int64
-	var toolsJSON, policiesJSON, createdStr, updatedStr string
+	var valEnvJSON, allowedScopesJSON, protectedScopesJSON, toolsJSON, policiesJSON, createdStr, updatedStr string
 	if err := sc.Scan(
-		&p.ID, &p.Name, &p.RootPath, &activeInt, &authInt, &toolsJSON,
+		&p.ID, &p.Name, &p.RootPath, &p.TargetBranch, &activeInt, &authInt,
+		&p.ValidationProfile, &valEnvJSON, &allowedScopesJSON, &protectedScopesJSON,
+		&toolsJSON, &p.DefaultProvider, &p.DefaultModel, &p.PromotionPolicy,
 		&p.MaxConcurrentTasks, &timeoutNs, &policiesJSON, &gitInt,
 		&createdStr, &updatedStr,
 	); err != nil {
@@ -825,9 +982,19 @@ func scanProject(sc scanner) (project.Project, error) {
 	p.GitRepo = gitInt != 0
 	p.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
 	p.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedStr)
+	_ = json.Unmarshal([]byte(valEnvJSON), &p.ValidationEnv)
+	_ = json.Unmarshal([]byte(allowedScopesJSON), &p.AllowedScopes)
+	_ = json.Unmarshal([]byte(protectedScopesJSON), &p.ProtectedScopes)
 	_ = json.Unmarshal([]byte(toolsJSON), &p.AllowedTools)
 	_ = json.Unmarshal([]byte(policiesJSON), &p.Policies)
 	return p, nil
+}
+
+func formatOptTime(t *time.Time) string {
+	if t == nil || t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
 }
 
 func insertTaskTx(ctx context.Context, tx *sql.Tx, t task.Task) error {
@@ -835,18 +1002,23 @@ func insertTaskTx(ctx context.Context, tx *sql.Tx, t task.Task) error {
 	agentReq, _ := json.Marshal(t.AgentRequest)
 	resJSON, _ := json.Marshal(t.Result)
 	evJSON, _ := json.Marshal(t.EvidenceRefs)
+	scopeJSON, _ := json.Marshal(t.Scope)
 
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO tasks(
 			id, project_id, title, objective, kind, priority, auth_level, state,
 			attempts, max_attempts, timeout_ns, created_at, updated_at,
 			tool_id, tool_input_json, agent_request_json, result_json,
-			evidence_refs_json, block_reason, owner_instance_id
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
+			evidence_refs_json, block_reason, owner_instance_id,
+			scope_json, validation_profile, requested_model, operational_outcome,
+			started_at, completed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)
 	`, t.ID, t.ProjectID, t.Title, t.Objective, string(t.Kind), int(t.Priority), int(t.AuthLevel), string(t.State),
 		t.Attempts, t.MaxAttempts, int64(t.Timeout),
 		t.CreatedAt.UTC().Format(time.RFC3339Nano), t.UpdatedAt.UTC().Format(time.RFC3339Nano),
-		t.ToolID, string(toolIn), string(agentReq), string(resJSON), string(evJSON), t.BlockReason)
+		t.ToolID, string(toolIn), string(agentReq), string(resJSON), string(evJSON), t.BlockReason,
+		string(scopeJSON), t.ValidationProfile, t.RequestedModel, t.OperationalOutcome,
+		formatOptTime(t.StartedAt), formatOptTime(t.CompletedAt))
 	if err != nil {
 		return err
 	}
@@ -858,19 +1030,24 @@ func updateTaskTx(ctx context.Context, tx *sql.Tx, t task.Task, ownerID string) 
 	agentReq, _ := json.Marshal(t.AgentRequest)
 	resJSON, _ := json.Marshal(t.Result)
 	evJSON, _ := json.Marshal(t.EvidenceRefs)
+	scopeJSON, _ := json.Marshal(t.Scope)
 
 	_, err := tx.ExecContext(ctx, `
 		UPDATE tasks SET
 			project_id = ?, title = ?, objective = ?, priority = ?, auth_level = ?,
 			state = ?, attempts = ?, max_attempts = ?, timeout_ns = ?, updated_at = ?,
 			tool_id = ?, tool_input_json = ?, agent_request_json = ?, result_json = ?,
-			evidence_refs_json = ?, block_reason = ?, owner_instance_id = ?
+			evidence_refs_json = ?, block_reason = ?, owner_instance_id = ?,
+			scope_json = ?, validation_profile = ?, requested_model = ?, operational_outcome = ?,
+			started_at = ?, completed_at = ?
 		WHERE id = ?
 	`, t.ProjectID, t.Title, t.Objective, int(t.Priority), int(t.AuthLevel),
 		string(t.State), t.Attempts, t.MaxAttempts, int64(t.Timeout),
 		t.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		t.ToolID, string(toolIn), string(agentReq), string(resJSON),
-		string(evJSON), t.BlockReason, ownerID, t.ID)
+		string(evJSON), t.BlockReason, ownerID,
+		string(scopeJSON), t.ValidationProfile, t.RequestedModel, t.OperationalOutcome,
+		formatOptTime(t.StartedAt), formatOptTime(t.CompletedAt), t.ID)
 	if err != nil {
 		return err
 	}
@@ -894,7 +1071,9 @@ func getTaskTx(ctx context.Context, tx *sql.Tx, id string) (task.Task, error) {
 		SELECT id, project_id, title, objective, kind, priority, auth_level, state,
 		       attempts, max_attempts, timeout_ns, created_at, updated_at,
 		       tool_id, tool_input_json, agent_request_json, result_json,
-		       evidence_refs_json, block_reason
+		       evidence_refs_json, block_reason,
+		       scope_json, validation_profile, requested_model, operational_outcome,
+		       started_at, completed_at
 		FROM tasks WHERE id = ?
 	`, id)
 	t, err := scanTask(row)
@@ -917,7 +1096,9 @@ func loadTaskMapTx(ctx context.Context, tx *sql.Tx) (map[string]task.Task, error
 		SELECT id, project_id, title, objective, kind, priority, auth_level, state,
 		       attempts, max_attempts, timeout_ns, created_at, updated_at,
 		       tool_id, tool_input_json, agent_request_json, result_json,
-		       evidence_refs_json, block_reason
+		       evidence_refs_json, block_reason,
+		       scope_json, validation_profile, requested_model, operational_outcome,
+		       started_at, completed_at
 		FROM tasks
 	`)
 	if err != nil {
@@ -975,15 +1156,17 @@ func loadDepsTx(ctx context.Context, tx *sql.Tx, taskID string) ([]string, error
 
 func scanTask(sc scanner) (task.Task, error) {
 	var t task.Task
-	var kindStr, stateStr, createdStr, updatedStr string
+	var kindStr, stateStr, createdStr, updatedStr, startedStr, completedStr string
 	var prioInt, authInt int
 	var timeoutNs int64
-	var toolInJSON, agentReqJSON, resJSON, evJSON string
+	var toolInJSON, agentReqJSON, resJSON, evJSON, scopeJSON string
 
 	if err := sc.Scan(
 		&t.ID, &t.ProjectID, &t.Title, &t.Objective, &kindStr, &prioInt, &authInt, &stateStr,
 		&t.Attempts, &t.MaxAttempts, &timeoutNs, &createdStr, &updatedStr,
 		&t.ToolID, &toolInJSON, &agentReqJSON, &resJSON, &evJSON, &t.BlockReason,
+		&scopeJSON, &t.ValidationProfile, &t.RequestedModel, &t.OperationalOutcome,
+		&startedStr, &completedStr,
 	); err != nil {
 		return task.Task{}, err
 	}
@@ -995,6 +1178,16 @@ func scanTask(sc scanner) (task.Task, error) {
 	t.Timeout = time.Duration(timeoutNs)
 	t.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdStr)
 	t.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedStr)
+	if startedStr != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, startedStr); err == nil {
+			t.StartedAt = &ts
+		}
+	}
+	if completedStr != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, completedStr); err == nil {
+			t.CompletedAt = &ts
+		}
+	}
 
 	if toolInJSON != "" && toolInJSON != "null" {
 		_ = json.Unmarshal([]byte(toolInJSON), &t.ToolInput)
@@ -1013,6 +1206,9 @@ func scanTask(sc scanner) (task.Task, error) {
 	}
 	if evJSON != "" && evJSON != "null" {
 		_ = json.Unmarshal([]byte(evJSON), &t.EvidenceRefs)
+	}
+	if scopeJSON != "" && scopeJSON != "null" {
+		_ = json.Unmarshal([]byte(scopeJSON), &t.Scope)
 	}
 	return t, nil
 }

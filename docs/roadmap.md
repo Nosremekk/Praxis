@@ -34,8 +34,8 @@ flowchart LR
 
 ## Roadmap Operacional (MVP Utilizável)
 
-### Fase 2.0 — Cadastro Persistente de Projetos e Fila Operacional `[PLANEJADA]`
-- Fluxo operacional unificado para registrar projetos externos (Go, Python, documentação), perfis de validação, escopos padrão e fila persistente de tarefas em SQLite.
+### Fase 2.0 — Cadastro Persistente de Projetos e Fila Operacional `[CONCLUÍDA — AGUARDANDO REVISÃO]`
+- Estrutura persistente seguindo XDG Base Directory Specification (`internal/config/dirs.go`), migração SQLite v3 (`internal/storage/sqlite.go`), CLI completo para projetos (`praxis project add|list|show|update|disable|enable`), tarefas (`praxis task add|list|show|cancel|retry`) e fila operacional (`praxis queue list|status|run [-once] [-dry-run] [-json]`) com claim atômico, concorrência máxima 1, respeito a dependências, recuperação pós-queda e integração com `selfcycle.RunCycle`.
 
 ### Fase 2.1 — Ferramentas Determinísticas Reutilizáveis e Preparação de Contexto `[PLANEJADA]`
 - Catálogo reutilizável de ferramentas determinísticas em Go (inventário, extração estrutural, resumos de baseline) para preparar contexto enxuto antes da inferência e reduzir consumo de tokens.

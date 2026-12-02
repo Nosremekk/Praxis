@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"path/filepath"
 	"strings"
 
 	"praxis/internal/config"
@@ -100,8 +99,9 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 	subcmd := remaining[0]
 	subargs := remaining[1:]
 
+	appPaths := config.ResolveAppPaths(cfg, getenv)
 	if strings.TrimSpace(dbPath) == "" {
-		dbPath = filepath.Join(cfg.DataDir, "praxis.db")
+		dbPath = appPaths.DBPath
 	}
 
 	switch subcmd {
@@ -123,6 +123,8 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return runProject(subargs, dbPath, stdout, stderr, logger)
 	case "task":
 		return runTask(subargs, dbPath, stdout, stderr, logger)
+	case "queue":
+		return runQueue(subargs, appPaths, dbPath, stdout, stderr)
 	case "recover":
 		return runRecover(subargs, dbPath, stdout, stderr, logger)
 	case "isolation":

@@ -1,0 +1,642 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"praxis/internal/authz"
+	"praxis/internal/config"
+	"praxis/internal/isolation"
+	"praxis/internal/project"
+	"praxis/internal/selfcycle"
+	"praxis/internal/storage"
+	"praxis/internal/task"
+	"praxis/internal/tools"
+	"praxis/internal/validator"
+)
+
+// QueueStatusReport consolida o estado observável da fila persistente.
+type QueueStatusReport struct {
+	DBPath           string         `json:"db_path"`
+	TotalTasks       int            `json:"total_tasks"`
+	CountsByState    map[string]int `json:"counts_by_state"`
+	RunningTaskID    string         `json:"running_task_id,omitempty"`
+	NextEligibleID   string         `json:"next_eligible_id,omitempty"`
+	RecoveredOnCheck []string       `json:"recovered_on_check,omitempty"`
+	CheckedAt        time.Time      `json:"checked_at"`
+}
+
+// QueueExecutionItem registra o resultado factual de uma tarefa processada pela fila.
+type QueueExecutionItem struct {
+	TaskID             string        `json:"task_id"`
+	ProjectID          string        `json:"project_id"`
+	Kind               task.Kind     `json:"kind"`
+	Priority           task.Priority `json:"priority"`
+	FinalState         task.State    `json:"final_state"`
+	OperationalOutcome string        `json:"operational_outcome"`
+	TechnicalVerdict   string        `json:"technical_verdict,omitempty"`
+	RequestedModel     string        `json:"requested_model,omitempty"`
+	ObservedModel      string        `json:"observed_model,omitempty"`
+	Duration           string        `json:"duration"`
+	EvidenceRefs       []string      `json:"evidence_refs,omitempty"`
+	ReportPath         string        `json:"report_path,omitempty"`
+	Reason             string        `json:"reason,omitempty"`
+}
+
+// QueueRunReport consolida uma rodada operacional da fila (`praxis queue run`).
+type QueueRunReport struct {
+	Mode             string               `json:"mode"` // "run", "once", "dry_run"
+	RecoveredTasks   []string             `json:"recovered_tasks,omitempty"`
+	Processed        []QueueExecutionItem `json:"processed,omitempty"`
+	RemainingReady   int                  `json:"remaining_ready"`
+	RemainingPending int                  `json:"remaining_pending"`
+	ExecutedAt       time.Time            `json:"executed_at"`
+}
+
+func runQueue(args []string, appPaths config.AppPaths, dbPath string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		writeQueueHelp(stdout)
+		return ExitOK
+	}
+	sub := args[0]
+	rest := args[1:]
+	ctx := context.Background()
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("praxis queue list", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		var asJSON bool
+		fs.BoolVar(&asJSON, "json", false, "exibe saída em JSON estruturado")
+		if err := fs.Parse(rest); err != nil {
+			fmt.Fprintf(stderr, "praxis queue list: %v\n", err)
+			return ExitUsage
+		}
+
+		store, err := storage.Open(ctx, dbPath, storage.Options{})
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis queue list: %v\n", err)
+			return ExitError
+		}
+		defer store.Close()
+
+		tasks, err := store.List(ctx)
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis queue list: %v\n", err)
+			return ExitError
+		}
+		sortQueueOrder(tasks)
+		if asJSON {
+			_ = encodeJSONIndented(stdout, tasks)
+			return ExitOK
+		}
+		if len(tasks) == 0 {
+			fmt.Fprintln(stdout, "Fila vazia.")
+			return ExitOK
+		}
+		for _, t := range tasks {
+			fmt.Fprintf(stdout, "  [%s] prio=%d | %s | project=%s | kind=%s | auth=N%d | deps=%v | outcome=%s\n",
+				t.State, t.Priority, t.ID, t.ProjectID, t.Kind, t.AuthLevel, t.Dependencies, t.OperationalOutcome)
+		}
+		return ExitOK
+
+	case "status":
+		fs := flag.NewFlagSet("praxis queue status", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		var asJSON bool
+		fs.BoolVar(&asJSON, "json", false, "exibe saída em JSON estruturado")
+		if err := fs.Parse(rest); err != nil {
+			fmt.Fprintf(stderr, "praxis queue status: %v\n", err)
+			return ExitUsage
+		}
+
+		store, err := storage.Open(ctx, dbPath, storage.Options{})
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis queue status: %v\n", err)
+			return ExitError
+		}
+		defer store.Close()
+
+		tasks, err := store.List(ctx)
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis queue status: %v\n", err)
+			return ExitError
+		}
+		sortQueueOrder(tasks)
+		counts := make(map[string]int)
+		var runningID, nextEligible string
+		byID := make(map[string]task.Task, len(tasks))
+		for _, t := range tasks {
+			counts[string(t.State)]++
+			byID[t.ID] = t
+			if t.State == task.StateRunning && runningID == "" {
+				runningID = t.ID
+			}
+		}
+		for _, t := range tasks {
+			if nextEligible == "" && isQueueEligible(t, byID) {
+				nextEligible = t.ID
+			}
+		}
+		rep := QueueStatusReport{
+			DBPath:         dbPath,
+			TotalTasks:     len(tasks),
+			CountsByState:  counts,
+			RunningTaskID:  runningID,
+			NextEligibleID: nextEligible,
+			CheckedAt:      time.Now().UTC(),
+		}
+		if asJSON {
+			_ = encodeJSONIndented(stdout, rep)
+			return ExitOK
+		}
+		fmt.Fprintf(stdout, "Fila Praxis (%s): total=%d | running=%s | next_eligible=%s | states=%v\n",
+			rep.DBPath, rep.TotalTasks, emptyDash(rep.RunningTaskID), emptyDash(rep.NextEligibleID), rep.CountsByState)
+		return ExitOK
+
+	case "run":
+		fs := flag.NewFlagSet("praxis queue run", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		var (
+			once           bool
+			dryRun         bool
+			asJSON         bool
+			simulatedAgent bool
+			supervisorRoot string
+		)
+		fs.BoolVar(&once, "once", false, "executa no máximo uma tarefa elegível da fila")
+		fs.BoolVar(&dryRun, "dry-run", false, "inspeciona a ordem de execução sem alterar o banco nem executar tarefas")
+		fs.BoolVar(&asJSON, "json", false, "exibe saída em JSON estruturado")
+		fs.BoolVar(&simulatedAgent, "simulated-agent", false, "usa implementador simulado determinístico em worktree descartável para tarefas kind=agent (sem inferência real)")
+		fs.StringVar(&supervisorRoot, "supervisor-root", ".", "diretório raiz do supervisor Praxis protegido pelo SelfGuard")
+		if err := fs.Parse(rest); err != nil {
+			fmt.Fprintf(stderr, "praxis queue run: %v\n", err)
+			return ExitUsage
+		}
+
+		if !dryRun {
+			if err := appPaths.EnsureDirs(); err != nil {
+				fmt.Fprintf(stderr, "praxis queue run: %v\n", err)
+				return ExitError
+			}
+		}
+
+		store, err := storage.Open(ctx, dbPath, storage.Options{})
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis queue run: %v\n", err)
+			return ExitError
+		}
+		defer store.Close()
+
+		rep := QueueRunReport{
+			Mode:       "run",
+			ExecutedAt: time.Now().UTC(),
+		}
+		if once {
+			rep.Mode = "once"
+		}
+		if dryRun {
+			rep.Mode = "dry_run"
+		}
+
+		if dryRun {
+			tasks, err := store.List(ctx)
+			if err != nil {
+				fmt.Fprintf(stderr, "praxis queue run: %v\n", err)
+				return ExitError
+			}
+			sortQueueOrder(tasks)
+			byID := make(map[string]task.Task, len(tasks))
+			for _, t := range tasks {
+				byID[t.ID] = t
+			}
+			for _, t := range tasks {
+				if isQueueEligible(t, byID) {
+					rep.Processed = append(rep.Processed, QueueExecutionItem{
+						TaskID:             t.ID,
+						ProjectID:          t.ProjectID,
+						Kind:               t.Kind,
+						Priority:           t.Priority,
+						FinalState:         t.State,
+						OperationalOutcome: "dry_run_eligible",
+						RequestedModel:     t.RequestedModel,
+						Duration:           "0s",
+					})
+					if once {
+						break
+					}
+				}
+			}
+			if asJSON {
+				_ = encodeJSONIndented(stdout, rep)
+				return ExitOK
+			}
+			fmt.Fprintf(stdout, "Dry-run da fila: %d tarefa(s) elegível(is).\n", len(rep.Processed))
+			for _, it := range rep.Processed {
+				fmt.Fprintf(stdout, "  -> prio=%d | %s (%s) | project=%s\n", it.Priority, it.TaskID, it.Kind, it.ProjectID)
+			}
+			return ExitOK
+		}
+
+		// Recupera tarefas interrompidas de instâncias anteriores encerradas abruptamente.
+		recovered, err := store.RecoverInterrupted(ctx, "supervisor restarted while task was running", time.Now().UTC())
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis queue run: recover interrupted: %v\n", err)
+			return ExitError
+		}
+		rep.RecoveredTasks = recovered
+
+		absSup, _ := filepath.Abs(strings.TrimSpace(supervisorRoot))
+		for {
+			claimed, ok, claimErr := store.ClaimNextReady(ctx, time.Now().UTC())
+			if claimErr != nil {
+				fmt.Fprintf(stderr, "praxis queue run: claim: %v\n", claimErr)
+				return ExitError
+			}
+			if !ok {
+				break
+			}
+			item := executeClaimedQueueTask(ctx, store, appPaths, absSup, claimed, simulatedAgent)
+			rep.Processed = append(rep.Processed, item)
+			if once {
+				break
+			}
+		}
+
+		remaining, _ := store.List(ctx)
+		for _, t := range remaining {
+			switch t.State {
+			case task.StateReady:
+				rep.RemainingReady++
+			case task.StatePending:
+				rep.RemainingPending++
+			}
+		}
+
+		if asJSON {
+			_ = encodeJSONIndented(stdout, rep)
+			return ExitOK
+		}
+		fmt.Fprintf(stdout, "Fila executada (%s): processadas=%d | recuperadas=%d | ready=%d | pending=%d\n",
+			rep.Mode, len(rep.Processed), len(rep.RecoveredTasks), rep.RemainingReady, rep.RemainingPending)
+		for _, it := range rep.Processed {
+			fmt.Fprintf(stdout, "  [%s] %s | outcome=%s | dur=%s | %s\n",
+				it.FinalState, it.TaskID, it.OperationalOutcome, it.Duration, it.Reason)
+		}
+		return ExitOK
+
+	default:
+		fmt.Fprintf(stderr, "praxis queue: subcomando desconhecido %q\n", sub)
+		return ExitUsage
+	}
+}
+
+func executeClaimedQueueTask(
+	ctx context.Context,
+	store *storage.SQLiteStore,
+	appPaths config.AppPaths,
+	supervisorRoot string,
+	claimed task.Task,
+	simulatedAgent bool,
+) QueueExecutionItem {
+	start := time.Now()
+	item := QueueExecutionItem{
+		TaskID:         claimed.ID,
+		ProjectID:      claimed.ProjectID,
+		Kind:           claimed.Kind,
+		Priority:       claimed.Priority,
+		RequestedModel: claimed.RequestedModel,
+	}
+
+	finish := func(finalState task.State, outcome, verdict, reason string, res *task.Result) QueueExecutionItem {
+		now := time.Now().UTC()
+		dur := time.Since(start)
+		_ = task.Transition(&claimed, finalState, reason, now)
+		claimed.OperationalOutcome = outcome
+		claimed.CompletedAt = &now
+		if res != nil {
+			claimed.Result = res
+		}
+		_ = store.Update(ctx, claimed)
+		exitCode := 0
+		if finalState != task.StateSucceeded && finalState != task.StateAwaitingApproval {
+			exitCode = 1
+		}
+		if res != nil {
+			exitCode = res.ExitCode
+		}
+		_ = store.RecordAttempt(ctx, storage.AttemptRecord{
+			TaskID:     claimed.ID,
+			Attempt:    claimed.Attempts,
+			FinalState: claimed.State,
+			ExitCode:   exitCode,
+			Duration:   dur,
+			Summary:    reason,
+			RecordedAt: now,
+		})
+		_ = store.RecordEvent(ctx, claimed.ID, string(claimed.State), reason)
+
+		item.FinalState = claimed.State
+		item.OperationalOutcome = outcome
+		item.TechnicalVerdict = verdict
+		item.Duration = dur.String()
+		item.EvidenceRefs = append([]string(nil), claimed.EvidenceRefs...)
+		item.Reason = reason
+		if repPath, wErr := saveQueueTaskReport(appPaths.ReportsDir, item); wErr == nil {
+			item.ReportPath = repPath
+		}
+		return item
+	}
+
+	proj, err := store.GetProject(ctx, claimed.ProjectID)
+	if err != nil {
+		return finish(task.StateBlocked, "authorization_failure", "", fmt.Sprintf("project not found: %v", err), nil)
+	}
+	if !proj.Active {
+		return finish(task.StateBlocked, "authorization_failure", "", fmt.Sprintf("project %q is disabled", proj.ID), nil)
+	}
+
+	// Verifica escopo da tarefa contra escopos permitidos/protegidos do projeto.
+	if err := validateTaskScopeAgainstProject(claimed.Scope, proj); err != nil {
+		return finish(task.StateBlocked, "authorization_failure", "", err.Error(), nil)
+	}
+
+	if claimed.Kind == task.KindDeterministic {
+		return executeDeterministicQueueTask(ctx, proj, &claimed, finish)
+	}
+	return executeAgentQueueTask(ctx, appPaths, supervisorRoot, proj, &claimed, simulatedAgent, finish)
+}
+
+func executeDeterministicQueueTask(
+	ctx context.Context,
+	proj project.Project,
+	claimed *task.Task,
+	finish func(task.State, string, string, string, *task.Result) QueueExecutionItem,
+) QueueExecutionItem {
+	// Ferramenta determinística de inventário Git (Fase 1.6C) ou catálogo padrão.
+	if claimed.ToolID == "git.repo.inventory" {
+		dec := authz.Evaluate(authz.Request{
+			SystemMaxLevel:    authz.MaxPhaseAutonomousLevel,
+			Project:           proj,
+			TaskAuthLevel:     claimed.AuthLevel,
+			ToolID:            claimed.ToolID,
+			ToolRequiredLevel: task.AuthLevelObserve,
+			Priority:          claimed.Priority,
+		})
+		if !dec.Allowed {
+			return finish(task.StateBlocked, "authorization_failure", "", dec.Reason, nil)
+		}
+		inv, err := tools.InspectGitRepository(ctx, tools.RepoInventoryOptions{
+			RepoDir:          proj.RootPath,
+			IncludeKeyHashes: true,
+		})
+		if err != nil {
+			return finish(task.StateFailed, "infrastructure_failure", "", err.Error(), &task.Result{
+				Summary:  err.Error(),
+				ExitCode: 1,
+			})
+		}
+		raw, _ := json.Marshal(inv)
+		claimed.EvidenceRefs = append(claimed.EvidenceRefs, fmt.Sprintf("tool:%s:attempt-%d", claimed.ToolID, claimed.Attempts))
+		return finish(task.StateSucceeded, "deterministic_succeeded", "",
+			fmt.Sprintf("inventory ok: %d tracked files", inv.TotalTrackedFiles),
+			&task.Result{
+				Summary:  fmt.Sprintf("inventory ok: %d tracked files", inv.TotalTrackedFiles),
+				ExitCode: 0,
+				Output:   string(raw),
+				Duration: inv.Duration,
+			})
+	}
+
+	reg := tools.NewDefaultRegistry()
+	spec, ok := reg.Get(claimed.ToolID)
+	if !ok {
+		return finish(task.StateBlocked, "authorization_failure", "", fmt.Sprintf("tool %q is not registered", claimed.ToolID), nil)
+	}
+	dec := authz.Evaluate(authz.Request{
+		SystemMaxLevel:    authz.MaxPhaseAutonomousLevel,
+		Project:           proj,
+		TaskAuthLevel:     claimed.AuthLevel,
+		ToolID:            claimed.ToolID,
+		ToolRequiredLevel: spec.RequiredAuthLevel,
+		Priority:          claimed.Priority,
+	})
+	if !dec.Allowed {
+		target := task.StateBlocked
+		if dec.RequiresHumanApproval {
+			target = task.StateAwaitingApproval
+		}
+		return finish(target, "authorization_failure", "", dec.Reason, nil)
+	}
+
+	out, execErr := reg.Execute(ctx, claimed.ToolID, dec.EffectiveLevel, proj.RootPath, claimed.Timeout, claimed.ToolInput)
+	res := &task.Result{
+		Summary:  out.Summary,
+		ExitCode: out.ExitCode,
+		Output:   out.Stdout,
+		Stderr:   out.Stderr,
+		Duration: out.Duration,
+		Data:     out.Data,
+	}
+	if execErr != nil {
+		return finish(task.StateFailed, "infrastructure_failure", "", execErr.Error(), res)
+	}
+	claimed.EvidenceRefs = append(claimed.EvidenceRefs, fmt.Sprintf("tool:%s:attempt-%d", claimed.ToolID, claimed.Attempts))
+	return finish(task.StateSucceeded, "deterministic_succeeded", "", out.Summary, res)
+}
+
+func executeAgentQueueTask(
+	ctx context.Context,
+	appPaths config.AppPaths,
+	supervisorRoot string,
+	proj project.Project,
+	claimed *task.Task,
+	simulatedAgent bool,
+	finish func(task.State, string, string, string, *task.Result) QueueExecutionItem,
+) QueueExecutionItem {
+	if claimed.AgentRequest == nil || strings.TrimSpace(claimed.AgentRequest.Prompt) == "" || len(claimed.Scope) == 0 {
+		return finish(task.StateBlocked, "authorization_failure", "", "incomplete agent task: prompt and explicit scope are required before execution", nil)
+	}
+	if claimed.AuthLevel > proj.MaxAuthLevel {
+		return finish(task.StateBlocked, "authorization_failure", "", fmt.Sprintf("task auth level N%d exceeds project ceiling N%d", claimed.AuthLevel, proj.MaxAuthLevel), nil)
+	}
+	if !simulatedAgent {
+		// Autorização persistente autônoma para inferência real permanece bloqueada fail-closed na Fase 2.0.
+		return finish(task.StateAwaitingApproval, "authorization_failure", "",
+			"autonomous real inference from persistent queue is blocked fail-closed; use 'praxis contribute' with single-run fingerprint authorization or pass -simulated-agent for deterministic cycle tests", nil)
+	}
+
+	profile, err := validator.NormalizeProfile(validator.ValidationProfile(claimed.ValidationProfile))
+	if err != nil {
+		return finish(task.StateBlocked, "authorization_failure", "", err.Error(), nil)
+	}
+
+	// Executa o ciclo supervisionado já validado (selfcycle.RunCycle) em banco auxiliar isolado para não colidir no flock do SQLite da fila.
+	cycleDB := filepath.Join(appPaths.StateDir, fmt.Sprintf("cycle-%s-%d.db", claimed.ID, time.Now().UTC().UnixNano()))
+	defer os.Remove(cycleDB)
+	defer os.Remove(cycleDB + ".lock")
+
+	var impl selfcycle.ImplementerFunc
+	switch profile {
+	case validator.ProfileDocumentation:
+		targetDoc := claimed.Scope[0]
+		impl = func(_ context.Context, wt string) error {
+			dst := filepath.Join(wt, filepath.FromSlash(targetDoc))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return err
+			}
+			body := fmt.Sprintf("# %s\n\n## Visão Geral\nDocumentação gerada em modo simulado para tarefa %s.\n", claimed.Title, claimed.ID)
+			return os.WriteFile(dst, []byte(body), 0o644)
+		}
+	default:
+		impl = selfcycle.DefaultFirstTaskImplementer
+	}
+
+	res, err := selfcycle.RunCycle(ctx, selfcycle.CycleRequest{
+		SupervisorRoot:     supervisorRoot,
+		TargetRepoDir:      proj.RootPath,
+		ProjectID:          proj.ID,
+		WorktreeBaseDir:    appPaths.WorktreesDir,
+		EvidenceDir:        appPaths.EvidenceDir,
+		DBPath:             cycleDB,
+		TaskID:             claimed.ID,
+		TaskTitle:          claimed.Title,
+		TaskObjective:      claimed.Objective,
+		AllowedScope:       claimed.Scope,
+		AuthLevel:          claimed.AuthLevel,
+		Timeout:            claimed.Timeout,
+		ValidatorProfile:   profile,
+		ProviderID:         "simulated-queue-implementer",
+		Implementer:        impl,
+		RequiredIsolation:  isolation.LevelSandbox,
+		AllowSimulatedRun:  profile != validator.ProfileDocumentation,
+		CleanupWorktreeEnd: false,
+	})
+	if err != nil {
+		fc := selfcycle.ClassifyCycleFailure(err, nil, nil)
+		return finish(task.StateFailed, deriveOperationalOutcome("", fc), "", err.Error(), &task.Result{Summary: err.Error(), ExitCode: 1})
+	}
+
+	claimed.EvidenceRefs = append(claimed.EvidenceRefs, res.Bundle.RunDir, "manifest:"+res.Bundle.Manifest.ManifestHash)
+	verdict := res.Report.Comparison.Verdict
+	outcome := deriveOperationalOutcome(verdict, res.FailureClass)
+	summary := fmt.Sprintf("verdict=%s manifest=%s", verdict, res.Bundle.Manifest.ManifestHash)
+	taskRes := &task.Result{Summary: summary, ExitCode: 0}
+	if verdict == validator.VerdictApprovedTechnical || verdict == validator.VerdictNeedsHumanReview {
+		return finish(task.StateAwaitingApproval, outcome, string(verdict), summary, taskRes)
+	}
+	taskRes.ExitCode = 1
+	return finish(task.StateFailed, outcome, string(verdict), summary+": "+strings.Join(res.Report.Comparison.Reasons, "; "), taskRes)
+}
+
+func validateTaskScopeAgainstProject(taskScope []string, proj project.Project) error {
+	if len(taskScope) == 0 {
+		return nil
+	}
+	for _, s := range taskScope {
+		clean := filepath.ToSlash(strings.TrimSpace(s))
+		for _, prot := range proj.ProtectedScopes {
+			p := filepath.ToSlash(strings.TrimSpace(prot))
+			if p != "" && (clean == p || strings.HasPrefix(clean, strings.TrimSuffix(p, "/")+"/")) {
+				return fmt.Errorf("scope %q overlaps protected project scope %q", clean, p)
+			}
+		}
+		if len(proj.AllowedScopes) > 0 {
+			matched := false
+			for _, allow := range proj.AllowedScopes {
+				a := filepath.ToSlash(strings.TrimSpace(allow))
+				if a == "" {
+					continue
+				}
+				if strings.HasSuffix(a, "/") {
+					if strings.HasPrefix(clean, a) {
+						matched = true
+						break
+					}
+				} else if clean == a {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return fmt.Errorf("scope %q is outside project allowed scopes %v", clean, proj.AllowedScopes)
+			}
+		}
+	}
+	return nil
+}
+
+func sortQueueOrder(tasks []task.Task) {
+	sort.Slice(tasks, func(i, j int) bool {
+		if tasks[i].Priority != tasks[j].Priority {
+			return tasks[i].Priority > tasks[j].Priority
+		}
+		if !tasks[i].CreatedAt.Equal(tasks[j].CreatedAt) {
+			return tasks[i].CreatedAt.Before(tasks[j].CreatedAt)
+		}
+		return tasks[i].ID < tasks[j].ID
+	})
+}
+
+func isQueueEligible(t task.Task, byID map[string]task.Task) bool {
+	if t.State != task.StateReady && t.State != task.StatePending {
+		return false
+	}
+	if t.Kind == task.KindAgent && t.AgentRequest == nil {
+		return false
+	}
+	for _, depID := range t.Dependencies {
+		dep, ok := byID[depID]
+		if !ok || dep.State != task.StateSucceeded {
+			return false
+		}
+	}
+	return true
+}
+
+func saveQueueTaskReport(reportsDir string, item QueueExecutionItem) (string, error) {
+	if strings.TrimSpace(reportsDir) == "" {
+		return "", errors.New("reportsDir empty")
+	}
+	if err := os.MkdirAll(reportsDir, 0o700); err != nil {
+		return "", err
+	}
+	safeID := strings.NewReplacer("/", "_", "\\", "_", "..", "_").Replace(item.TaskID)
+	path := filepath.Join(reportsDir, fmt.Sprintf("queue-%s-%d.json", safeID, time.Now().UTC().UnixNano()))
+	raw, err := json.MarshalIndent(item, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func emptyDash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return s
+}
+
+func writeQueueHelp(w io.Writer) {
+	fmt.Fprint(w, `Uso:
+  praxis queue <subcomando> [opções]
+
+Subcomandos:
+  list    Lista tarefas da fila ordenadas por prioridade e ordem determinística
+  status  Exibe contagens por estado, tarefa em execução e próxima elegível
+  run     Executa a fila persistente com claim atômico e concorrência máxima 1
+          Opções: -once, -dry-run, -json, -simulated-agent, -supervisor-root <dir>
+`)
+}

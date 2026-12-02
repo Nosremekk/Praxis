@@ -61,6 +61,9 @@ Detailed architectural documentation is available in [`docs/architecture/overvie
   - **Documentation profile (`documentation`):** Language-agnostic Markdown validation verifying structure, required sections, local links, and file/line-range references directly against the authorized Git baseline without executing target project code.
 - **Deterministic repository inventory (`praxis inventory`):**
   - Read-only Git repository inspection classifying files, extensions, directories, categories, and optional SHA-256 hashes without executing target code.
+- **Persistent project registry & operational queue (Phase 2.0):**
+  - XDG Base Directory layout (`~/.config/praxis`, `~/.local/share/praxis` for SQLite DB, worktrees, evidence bundles, reports, auth profiles, and approval ledgers with `0700`/`0600` permissions).
+  - Full project lifecycle CLI (`praxis project add|list|show|update|disable|enable`), persistent task CLI (`praxis task add|list|show|cancel|retry`), and SQLite-backed operational queue (`praxis queue list|status|run [-once] [-dry-run] [-json]`) with atomic single-task claiming, dependency ordering, and crash recovery.
 - **Supervised lifecycle (`internal/selfcycle`):**
   - Single-run execution fingerprints binding project, canonical repository path, baseline commit, scope, prompt hash, validation profile/policy, model/effort, timeout, and backend spec.
   - Deterministic candidate recovery without re-running inference (`praxis self-revalidate`).
@@ -171,11 +174,10 @@ Praxis currently integrates with the **Antigravity CLI** (`agy 1.5.22`) over its
 
 ## Roadmap
 
-### Completed (Phases 1.0–1.7)
-- Modular Go foundation, SQLite persistence, Podman/Bubblewrap isolation, independent Go/Python/documentation validators, deterministic inventory, first supervised self-contribution, and first supervised external contribution.
+### Completed (Phases 1.0–2.0)
+- Modular Go foundation, SQLite persistence (migrations v1–v3), XDG persistent directories, Podman/Bubblewrap isolation, independent Go/Python/documentation validators, deterministic inventory, persistent project/task registry, operational queue (`praxis queue`), first supervised self-contribution, and first supervised external contribution.
 
 ### Planned
-- **2.0:** Persistent project registry and operational task queue.
 - **2.1:** Reusable deterministic tools and pre-inference context preparation.
 - **2.2:** Dynamic model discovery, read-only quota observation, and additional provider adapters (such as Codex).
 - **2.3:** Task planning, decomposition, and evidence-based model routing.

@@ -17,11 +17,23 @@ import (
 	"praxis/internal/authz"
 	"praxis/internal/isolation"
 	"praxis/internal/project"
+	"praxis/internal/provider"
 	"praxis/internal/storage"
 	"praxis/internal/task"
 	"praxis/internal/tools"
+	"praxis/internal/validator"
 	"praxis/internal/workspace"
 )
+
+func splitCSV(raw string) []string {
+	var out []string
+	for _, item := range strings.Split(raw, ",") {
+		if t := strings.TrimSpace(item); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
 
 func runProject(args []string, dbPath string, stdout, stderr io.Writer, _ *slog.Logger) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
@@ -38,29 +50,46 @@ func runProject(args []string, dbPath string, stdout, stderr io.Writer, _ *slog.
 		fs := flag.NewFlagSet("praxis project add", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		var (
-			id       string
-			name     string
-			rootPath string
-			maxAuth  int
-			toolCSV  string
-			gitRepo  bool
+			id              string
+			name            string
+			rootPath        string
+			branch          string
+			maxAuth         int
+			profile         string
+			scopesCSV       string
+			protScopesCSV   string
+			toolCSV         string
+			defProvider     string
+			defModel        string
+			promotionPolicy string
+			timeout         time.Duration
+			gitRepo         bool
+			asJSON          bool
 		)
 		fs.StringVar(&id, "id", "", "identificador único do projeto")
 		fs.StringVar(&name, "name", "", "nome do projeto")
 		fs.StringVar(&rootPath, "path", "", "caminho do diretório autorizado")
-		fs.IntVar(&maxAuth, "max-auth", int(task.AuthLevelObserve), "nível máximo de autorização (0..2)")
+		fs.StringVar(&branch, "branch", "main", "branch principal alvo")
+		fs.IntVar(&maxAuth, "max-auth", int(task.AuthLevelObserve), "teto máximo de autorização (0..5; padrão conservador N0)")
+		fs.StringVar(&profile, "profile", "", "perfil de validação padrão (go|python|documentation)")
+		fs.StringVar(&scopesCSV, "scopes", "", "prefixos de escopo permitidos separados por vírgula")
+		fs.StringVar(&protScopesCSV, "protected-scopes", "", "prefixos de escopo protegidos separados por vírgula")
 		fs.StringVar(&toolCSV, "tools", "hash.sha256,git.inspect,exec.measure", "ferramentas permitidas separadas por vírgula")
+		fs.StringVar(&defProvider, "provider", "", "provedor padrão opcional (ex.: antigravity-cli)")
+		fs.StringVar(&defModel, "model", "", "modelo padrão opcional")
+		fs.StringVar(&promotionPolicy, "promotion-policy", "human_approval_required", "política de promoção")
+		fs.DurationVar(&timeout, "timeout", 60*time.Second, "timeout padrão de tarefas")
 		fs.BoolVar(&gitRepo, "git", false, "indica que o projeto é um repositório Git")
+		fs.BoolVar(&asJSON, "json", false, "exibe saída em JSON estruturado")
 
 		if err := fs.Parse(rest); err != nil {
 			fmt.Fprintf(stderr, "praxis project add: %v\n", err)
 			return ExitUsage
 		}
-
-		var allowedTools []string
-		for _, item := range strings.Split(toolCSV, ",") {
-			if t := strings.TrimSpace(item); t != "" {
-				allowedTools = append(allowedTools, t)
+		if strings.TrimSpace(profile) != "" {
+			if _, err := validator.NormalizeProfile(validator.ValidationProfile(profile)); err != nil {
+				fmt.Fprintf(stderr, "praxis project add: %v\n", err)
+				return ExitUsage
 			}
 		}
 
@@ -72,22 +101,45 @@ func runProject(args []string, dbPath string, stdout, stderr io.Writer, _ *slog.
 		defer store.Close()
 
 		proj := project.Project{
-			ID:           id,
-			Name:         name,
-			RootPath:     rootPath,
-			Active:       true,
-			MaxAuthLevel: task.AuthLevel(maxAuth),
-			AllowedTools: allowedTools,
-			GitRepo:      gitRepo,
+			ID:                strings.TrimSpace(id),
+			Name:              strings.TrimSpace(name),
+			RootPath:          strings.TrimSpace(rootPath),
+			TargetBranch:      strings.TrimSpace(branch),
+			Active:            true,
+			MaxAuthLevel:      task.AuthLevel(maxAuth),
+			ValidationProfile: strings.TrimSpace(profile),
+			AllowedScopes:     splitCSV(scopesCSV),
+			ProtectedScopes:   splitCSV(protScopesCSV),
+			AllowedTools:      splitCSV(toolCSV),
+			DefaultProvider:   strings.TrimSpace(defProvider),
+			DefaultModel:      strings.TrimSpace(defModel),
+			PromotionPolicy:   strings.TrimSpace(promotionPolicy),
+			DefaultTimeout:    timeout,
+			GitRepo:           gitRepo,
 		}
 		if err := store.CreateProject(ctx, proj); err != nil {
 			fmt.Fprintf(stderr, "praxis project add: %v\n", err)
 			return ExitUsage
 		}
-		fmt.Fprintf(stdout, "Projeto cadastrado: id=%s path=%s max_auth=N%d\n", proj.ID, proj.RootPath, proj.MaxAuthLevel)
+		saved, _ := store.GetProject(ctx, proj.ID)
+		if asJSON {
+			_ = encodeJSONIndented(stdout, saved)
+			return ExitOK
+		}
+		fmt.Fprintf(stdout, "Projeto cadastrado: id=%s path=%s branch=%s max_auth=N%d profile=%s\n",
+			saved.ID, saved.RootPath, saved.TargetBranch, saved.MaxAuthLevel, saved.ValidationProfile)
 		return ExitOK
 
 	case "list":
+		fs := flag.NewFlagSet("praxis project list", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		var asJSON bool
+		fs.BoolVar(&asJSON, "json", false, "exibe saída em JSON estruturado")
+		if err := fs.Parse(rest); err != nil {
+			fmt.Fprintf(stderr, "praxis project list: %v\n", err)
+			return ExitUsage
+		}
+
 		store, err := storage.Open(ctx, dbPath, storage.Options{})
 		if err != nil {
 			fmt.Fprintf(stderr, "praxis project list: %v\n", err)
@@ -100,14 +152,184 @@ func runProject(args []string, dbPath string, stdout, stderr io.Writer, _ *slog.
 			fmt.Fprintf(stderr, "praxis project list: %v\n", err)
 			return ExitError
 		}
+		if asJSON {
+			_ = encodeJSONIndented(stdout, projects)
+			return ExitOK
+		}
 		if len(projects) == 0 {
 			fmt.Fprintln(stdout, "Nenhum projeto cadastrado.")
 			return ExitOK
 		}
 		for _, p := range projects {
-			fmt.Fprintf(stdout, "  %s | %s | active=%v | max_auth=N%d | git=%v | tools=%v\n",
-				p.ID, p.Name, p.Active, p.MaxAuthLevel, p.GitRepo, p.AllowedTools)
+			fmt.Fprintf(stdout, "  %s | %s | active=%v | max_auth=N%d | profile=%s | branch=%s | git=%v\n",
+				p.ID, p.Name, p.Active, p.MaxAuthLevel, p.ValidationProfile, p.TargetBranch, p.GitRepo)
 		}
+		return ExitOK
+
+	case "show":
+		fs := flag.NewFlagSet("praxis project show", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		var (
+			id     string
+			asJSON bool
+		)
+		fs.StringVar(&id, "id", "", "identificador do projeto")
+		fs.BoolVar(&asJSON, "json", false, "exibe saída em JSON estruturado")
+		if err := fs.Parse(rest); err != nil || strings.TrimSpace(id) == "" {
+			fmt.Fprintln(stderr, "praxis project show: informe -id <project_id>")
+			return ExitUsage
+		}
+		store, err := storage.Open(ctx, dbPath, storage.Options{})
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis project show: %v\n", err)
+			return ExitError
+		}
+		defer store.Close()
+		p, err := store.GetProject(ctx, strings.TrimSpace(id))
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis project show: %v\n", err)
+			return ExitUsage
+		}
+		if asJSON {
+			_ = encodeJSONIndented(stdout, p)
+			return ExitOK
+		}
+		fmt.Fprintf(stdout, "Projeto: %s (%s)\n  root_path: %s\n  branch: %s\n  active: %v\n  max_auth: N%d\n  profile: %s\n  scopes: %v\n  protected_scopes: %v\n  tools: %v\n  default_provider: %s\n  default_model: %s\n  promotion_policy: %s\n  timeout: %s\n",
+			p.ID, p.Name, p.RootPath, p.TargetBranch, p.Active, p.MaxAuthLevel, p.ValidationProfile,
+			p.AllowedScopes, p.ProtectedScopes, p.AllowedTools, p.DefaultProvider, p.DefaultModel, p.PromotionPolicy, p.DefaultTimeout)
+		return ExitOK
+
+	case "update":
+		fs := flag.NewFlagSet("praxis project update", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		var (
+			id              string
+			name            string
+			branch          string
+			maxAuth         int
+			profile         string
+			scopesCSV       string
+			protScopesCSV   string
+			toolCSV         string
+			defProvider     string
+			defModel        string
+			promotionPolicy string
+			timeout         time.Duration
+			asJSON          bool
+		)
+		fs.StringVar(&id, "id", "", "identificador do projeto")
+		fs.StringVar(&name, "name", "", "novo nome do projeto")
+		fs.StringVar(&branch, "branch", "", "nova branch principal")
+		fs.IntVar(&maxAuth, "max-auth", -1, "novo teto de autorização (0..5)")
+		fs.StringVar(&profile, "profile", "", "novo perfil de validação (go|python|documentation)")
+		fs.StringVar(&scopesCSV, "scopes", "", "novos escopos permitidos separados por vírgula")
+		fs.StringVar(&protScopesCSV, "protected-scopes", "", "novos escopos protegidos separados por vírgula")
+		fs.StringVar(&toolCSV, "tools", "", "novas ferramentas permitidas separadas por vírgula")
+		fs.StringVar(&defProvider, "provider", "", "novo provedor padrão")
+		fs.StringVar(&defModel, "model", "", "novo modelo padrão")
+		fs.StringVar(&promotionPolicy, "promotion-policy", "", "nova política de promoção")
+		fs.DurationVar(&timeout, "timeout", 0, "novo timeout padrão")
+		fs.BoolVar(&asJSON, "json", false, "exibe saída em JSON estruturado")
+		if err := fs.Parse(rest); err != nil || strings.TrimSpace(id) == "" {
+			fmt.Fprintln(stderr, "praxis project update: informe -id <project_id>")
+			return ExitUsage
+		}
+		store, err := storage.Open(ctx, dbPath, storage.Options{})
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis project update: %v\n", err)
+			return ExitError
+		}
+		defer store.Close()
+		p, err := store.GetProject(ctx, strings.TrimSpace(id))
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis project update: %v\n", err)
+			return ExitUsage
+		}
+		if strings.TrimSpace(name) != "" {
+			p.Name = strings.TrimSpace(name)
+		}
+		if strings.TrimSpace(branch) != "" {
+			p.TargetBranch = strings.TrimSpace(branch)
+		}
+		if maxAuth >= 0 {
+			p.MaxAuthLevel = task.AuthLevel(maxAuth)
+		}
+		if strings.TrimSpace(profile) != "" {
+			if _, err := validator.NormalizeProfile(validator.ValidationProfile(profile)); err != nil {
+				fmt.Fprintf(stderr, "praxis project update: %v\n", err)
+				return ExitUsage
+			}
+			p.ValidationProfile = strings.TrimSpace(profile)
+		}
+		if strings.TrimSpace(scopesCSV) != "" {
+			p.AllowedScopes = splitCSV(scopesCSV)
+		}
+		if strings.TrimSpace(protScopesCSV) != "" {
+			p.ProtectedScopes = splitCSV(protScopesCSV)
+		}
+		if strings.TrimSpace(toolCSV) != "" {
+			p.AllowedTools = splitCSV(toolCSV)
+		}
+		if strings.TrimSpace(defProvider) != "" {
+			p.DefaultProvider = strings.TrimSpace(defProvider)
+		}
+		if strings.TrimSpace(defModel) != "" {
+			p.DefaultModel = strings.TrimSpace(defModel)
+		}
+		if strings.TrimSpace(promotionPolicy) != "" {
+			p.PromotionPolicy = strings.TrimSpace(promotionPolicy)
+		}
+		if timeout > 0 {
+			p.DefaultTimeout = timeout
+		}
+		if err := store.UpdateProject(ctx, p); err != nil {
+			fmt.Fprintf(stderr, "praxis project update: %v\n", err)
+			return ExitUsage
+		}
+		updated, _ := store.GetProject(ctx, p.ID)
+		if asJSON {
+			_ = encodeJSONIndented(stdout, updated)
+			return ExitOK
+		}
+		fmt.Fprintf(stdout, "Projeto atualizado: id=%s max_auth=N%d profile=%s active=%v\n",
+			updated.ID, updated.MaxAuthLevel, updated.ValidationProfile, updated.Active)
+		return ExitOK
+
+	case "disable", "enable":
+		fs := flag.NewFlagSet("praxis project "+sub, flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		var (
+			id     string
+			asJSON bool
+		)
+		fs.StringVar(&id, "id", "", "identificador do projeto")
+		fs.BoolVar(&asJSON, "json", false, "exibe saída em JSON estruturado")
+		if err := fs.Parse(rest); err != nil || strings.TrimSpace(id) == "" {
+			fmt.Fprintf(stderr, "praxis project %s: informe -id <project_id>\n", sub)
+			return ExitUsage
+		}
+		store, err := storage.Open(ctx, dbPath, storage.Options{})
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis project %s: %v\n", sub, err)
+			return ExitError
+		}
+		defer store.Close()
+		p, err := store.GetProject(ctx, strings.TrimSpace(id))
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis project %s: %v\n", sub, err)
+			return ExitUsage
+		}
+		p.Active = (sub == "enable")
+		if err := store.UpdateProject(ctx, p); err != nil {
+			fmt.Fprintf(stderr, "praxis project %s: %v\n", sub, err)
+			return ExitError
+		}
+		updated, _ := store.GetProject(ctx, p.ID)
+		if asJSON {
+			_ = encodeJSONIndented(stdout, updated)
+			return ExitOK
+		}
+		fmt.Fprintf(stdout, "Projeto %s: id=%s active=%v\n", sub, updated.ID, updated.Active)
 		return ExitOK
 
 	default:
@@ -127,90 +349,158 @@ func runTask(args []string, dbPath string, stdout, stderr io.Writer, _ *slog.Log
 	ctx := context.Background()
 
 	switch sub {
-	case "create":
-		fs := flag.NewFlagSet("praxis task create", flag.ContinueOnError)
+	case "add", "create":
+		fs := flag.NewFlagSet("praxis task "+sub, flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		var (
-			id        string
-			projectID string
-			title     string
-			objective string
-			toolID    string
-			inputJSON string
-			authLvl   int
-			depsCSV   string
+			id         string
+			projectID  string
+			title      string
+			objective  string
+			kindStr    string
+			priority   int
+			toolID     string
+			inputJSON  string
+			prompt     string
+			scopeCSV   string
+			profile    string
+			model      string
+			authLvl    int
+			depsCSV    string
+			timeout    time.Duration
+			incomplete bool
+			asJSON     bool
 		)
 		fs.StringVar(&id, "id", "", "identificador único da tarefa")
 		fs.StringVar(&projectID, "project", "", "identificador do projeto")
 		fs.StringVar(&title, "title", "", "título da tarefa")
 		fs.StringVar(&objective, "objective", "", "objetivo da tarefa (padrão: título)")
-		fs.StringVar(&toolID, "tool", "", "ferramenta determinística registrada")
+		fs.StringVar(&kindStr, "kind", string(task.KindDeterministic), "tipo da tarefa: deterministic ou agent")
+		fs.IntVar(&priority, "priority", int(task.DefaultOperationalPriority), "prioridade da fila (1..5; padrão 4)")
+		fs.StringVar(&toolID, "tool", "", "ferramenta determinística registrada (kind=deterministic)")
 		fs.StringVar(&inputJSON, "input", "", "parâmetros JSON opcionais da ferramenta")
-		fs.IntVar(&authLvl, "auth", int(task.AuthLevelObserve), "nível de autorização solicitado (0..2)")
+		fs.StringVar(&prompt, "prompt", "", "prompt da tarefa (kind=agent)")
+		fs.StringVar(&scopeCSV, "scope", "", "escopo autorizado separado por vírgula")
+		fs.StringVar(&profile, "profile", "", "perfil de validação (go|python|documentation)")
+		fs.StringVar(&model, "model", "", "modelo solicitado opcional")
+		fs.IntVar(&authLvl, "auth", int(task.AuthLevelObserve), "nível de autorização solicitado (0..5)")
 		fs.StringVar(&depsCSV, "deps", "", "dependências separadas por vírgula")
+		fs.DurationVar(&timeout, "timeout", 0, "timeout da tarefa (padrão: timeout do projeto)")
+		fs.BoolVar(&incomplete, "incomplete", false, "registra tarefa como pendente aguardando planejamento/autorização")
+		fs.BoolVar(&asJSON, "json", false, "exibe saída em JSON estruturado")
 
 		if err := fs.Parse(rest); err != nil {
-			fmt.Fprintf(stderr, "praxis task create: %v\n", err)
+			fmt.Fprintf(stderr, "praxis task %s: %v\n", sub, err)
 			return ExitUsage
 		}
+		if priority < 1 || priority > 5 {
+			fmt.Fprintf(stderr, "praxis task %s: priority deve estar entre 1 e 5 (recebido %d)\n", sub, priority)
+			return ExitUsage
+		}
+		if strings.TrimSpace(title) == "" {
+			title = strings.TrimSpace(objective)
+		}
 		if strings.TrimSpace(objective) == "" {
-			objective = title
+			objective = strings.TrimSpace(title)
 		}
 
 		var toolInput map[string]any
 		if strings.TrimSpace(inputJSON) != "" {
 			if err := json.Unmarshal([]byte(inputJSON), &toolInput); err != nil {
-				fmt.Fprintf(stderr, "praxis task create: invalid -input json: %v\n", err)
+				fmt.Fprintf(stderr, "praxis task %s: invalid -input json: %v\n", sub, err)
 				return ExitUsage
 			}
 		}
 
-		var deps []string
-		for _, d := range strings.Split(depsCSV, ",") {
-			if s := strings.TrimSpace(d); s != "" {
-				deps = append(deps, s)
+		deps := splitCSV(depsCSV)
+		scope := splitCSV(scopeCSV)
+
+		store, err := storage.Open(ctx, dbPath, storage.Options{})
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis task %s: %v\n", sub, err)
+			return ExitError
+		}
+		defer store.Close()
+
+		proj, err := store.GetProject(ctx, strings.TrimSpace(projectID))
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis task %s: %v\n", sub, err)
+			return ExitUsage
+		}
+
+		if timeout <= 0 {
+			timeout = proj.DefaultTimeout
+		}
+		if strings.TrimSpace(profile) == "" {
+			profile = proj.ValidationProfile
+		}
+		if strings.TrimSpace(model) == "" && task.Kind(kindStr) == task.KindAgent {
+			model = proj.DefaultModel
+		}
+
+		var agentReq *provider.ExecutionRequest
+		if task.Kind(kindStr) == task.KindAgent && strings.TrimSpace(prompt) != "" {
+			agentReq = &provider.ExecutionRequest{
+				TaskID:  strings.TrimSpace(id),
+				Model:   strings.TrimSpace(model),
+				Prompt:  strings.TrimSpace(prompt),
+				Timeout: timeout,
 			}
 		}
+
 		initialState := task.StateReady
-		if len(deps) > 0 {
+		if len(deps) > 0 || incomplete || (task.Kind(kindStr) == task.KindAgent && (agentReq == nil || len(scope) == 0)) {
 			initialState = task.StatePending
 		}
 
-		store, err := storage.Open(ctx, dbPath, storage.Options{})
-		if err != nil {
-			fmt.Fprintf(stderr, "praxis task create: %v\n", err)
-			return ExitError
-		}
-		defer store.Close()
-
-		if _, err := store.GetProject(ctx, projectID); err != nil {
-			fmt.Fprintf(stderr, "praxis task create: %v\n", err)
-			return ExitUsage
-		}
-
 		t := task.Task{
-			ID:           id,
-			ProjectID:    projectID,
-			Title:        title,
-			Objective:    objective,
-			Kind:         task.KindDeterministic,
-			Priority:     task.PriorityNormal,
-			AuthLevel:    task.AuthLevel(authLvl),
-			Dependencies: deps,
-			State:        initialState,
-			MaxAttempts:  2,
-			Timeout:      30 * time.Second,
-			ToolID:       toolID,
-			ToolInput:    toolInput,
+			ID:                strings.TrimSpace(id),
+			ProjectID:         proj.ID,
+			Title:             strings.TrimSpace(title),
+			Objective:         strings.TrimSpace(objective),
+			Kind:              task.Kind(strings.TrimSpace(kindStr)),
+			Priority:          task.Priority(priority),
+			AuthLevel:         task.AuthLevel(authLvl),
+			Scope:             scope,
+			ValidationProfile: strings.TrimSpace(profile),
+			RequestedModel:    strings.TrimSpace(model),
+			Dependencies:      deps,
+			State:             initialState,
+			MaxAttempts:       2,
+			Timeout:           timeout,
+			ToolID:            strings.TrimSpace(toolID),
+			ToolInput:         toolInput,
+			AgentRequest:      agentReq,
 		}
 		if err := store.Create(ctx, t); err != nil {
-			fmt.Fprintf(stderr, "praxis task create: %v\n", err)
+			fmt.Fprintf(stderr, "praxis task %s: %v\n", sub, err)
 			return ExitUsage
 		}
-		fmt.Fprintf(stdout, "Tarefa criada: id=%s project=%s tool=%s state=%s\n", t.ID, t.ProjectID, t.ToolID, t.State)
+		saved, _ := store.Get(ctx, t.ID)
+		if asJSON {
+			_ = encodeJSONIndented(stdout, saved)
+			return ExitOK
+		}
+		fmt.Fprintf(stdout, "Tarefa criada: id=%s project=%s kind=%s priority=%d auth=N%d state=%s\n",
+			saved.ID, saved.ProjectID, saved.Kind, saved.Priority, saved.AuthLevel, saved.State)
 		return ExitOK
 
 	case "list":
+		fs := flag.NewFlagSet("praxis task list", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		var (
+			projectFilter string
+			stateFilter   string
+			asJSON        bool
+		)
+		fs.StringVar(&projectFilter, "project", "", "filtra por project_id")
+		fs.StringVar(&stateFilter, "state", "", "filtra por estado")
+		fs.BoolVar(&asJSON, "json", false, "exibe saída em JSON estruturado")
+		if err := fs.Parse(rest); err != nil {
+			fmt.Fprintf(stderr, "praxis task list: %v\n", err)
+			return ExitUsage
+		}
+
 		store, err := storage.Open(ctx, dbPath, storage.Options{})
 		if err != nil {
 			fmt.Fprintf(stderr, "praxis task list: %v\n", err)
@@ -218,19 +508,132 @@ func runTask(args []string, dbPath string, stdout, stderr io.Writer, _ *slog.Log
 		}
 		defer store.Close()
 
-		tasks, err := store.List(ctx)
+		allTasks, err := store.List(ctx)
 		if err != nil {
 			fmt.Fprintf(stderr, "praxis task list: %v\n", err)
 			return ExitError
+		}
+		var tasks []task.Task
+		for _, t := range allTasks {
+			if projectFilter != "" && t.ProjectID != projectFilter {
+				continue
+			}
+			if stateFilter != "" && string(t.State) != stateFilter {
+				continue
+			}
+			tasks = append(tasks, t)
+		}
+		if asJSON {
+			_ = encodeJSONIndented(stdout, tasks)
+			return ExitOK
 		}
 		if len(tasks) == 0 {
 			fmt.Fprintln(stdout, "Nenhuma tarefa cadastrada.")
 			return ExitOK
 		}
 		for _, t := range tasks {
-			fmt.Fprintf(stdout, "  [%s] %s | project=%s | kind=%s | tool=%s | auth=N%d | attempts=%d/%d\n",
-				t.State, t.ID, t.ProjectID, t.Kind, t.ToolID, t.AuthLevel, t.Attempts, t.MaxAttempts)
+			fmt.Fprintf(stdout, "  [%s] %s | project=%s | kind=%s | prio=%d | auth=N%d | attempts=%d/%d | outcome=%s\n",
+				t.State, t.ID, t.ProjectID, t.Kind, t.Priority, t.AuthLevel, t.Attempts, t.MaxAttempts, t.OperationalOutcome)
 		}
+		return ExitOK
+
+	case "cancel":
+		fs := flag.NewFlagSet("praxis task cancel", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		var (
+			id     string
+			reason string
+			asJSON bool
+		)
+		fs.StringVar(&id, "id", "", "identificador da tarefa")
+		fs.StringVar(&reason, "reason", "canceled by operator", "motivo do cancelamento")
+		fs.BoolVar(&asJSON, "json", false, "exibe saída em JSON estruturado")
+		if err := fs.Parse(rest); err != nil || strings.TrimSpace(id) == "" {
+			fmt.Fprintln(stderr, "praxis task cancel: informe -id <task_id>")
+			return ExitUsage
+		}
+		store, err := storage.Open(ctx, dbPath, storage.Options{})
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis task cancel: %v\n", err)
+			return ExitError
+		}
+		defer store.Close()
+		t, err := store.Get(ctx, strings.TrimSpace(id))
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis task cancel: %v\n", err)
+			return ExitUsage
+		}
+		now := time.Now().UTC()
+		if err := task.Transition(&t, task.StateCanceled, reason, now); err != nil {
+			fmt.Fprintf(stderr, "praxis task cancel: %v\n", err)
+			return ExitUsage
+		}
+		t.OperationalOutcome = "canceled"
+		t.CompletedAt = &now
+		if err := store.Update(ctx, t); err != nil {
+			fmt.Fprintf(stderr, "praxis task cancel: %v\n", err)
+			return ExitError
+		}
+		_ = store.RecordEvent(ctx, t.ID, "canceled", reason)
+		if asJSON {
+			_ = encodeJSONIndented(stdout, t)
+			return ExitOK
+		}
+		fmt.Fprintf(stdout, "Tarefa cancelada: id=%s state=%s\n", t.ID, t.State)
+		return ExitOK
+
+	case "retry":
+		fs := flag.NewFlagSet("praxis task retry", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		var (
+			id                  string
+			confirmNewInference bool
+			asJSON              bool
+		)
+		fs.StringVar(&id, "id", "", "identificador da tarefa")
+		fs.BoolVar(&confirmNewInference, "confirm-new-inference", false, "confirmação explícita para re-enfileirar tarefa de agente (diferente de recuperação determinística)")
+		fs.BoolVar(&asJSON, "json", false, "exibe saída em JSON estruturado")
+		if err := fs.Parse(rest); err != nil || strings.TrimSpace(id) == "" {
+			fmt.Fprintln(stderr, "praxis task retry: informe -id <task_id>")
+			return ExitUsage
+		}
+		store, err := storage.Open(ctx, dbPath, storage.Options{})
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis task retry: %v\n", err)
+			return ExitError
+		}
+		defer store.Close()
+		t, err := store.Get(ctx, strings.TrimSpace(id))
+		if err != nil {
+			fmt.Fprintf(stderr, "praxis task retry: %v\n", err)
+			return ExitUsage
+		}
+		if t.Kind == task.KindAgent && !confirmNewInference {
+			fmt.Fprintln(stderr, "praxis task retry: bloqueado fail-closed para tarefa de agente. Para recuperar candidato sem nova inferência use 'praxis self-revalidate'; para autorizar explicitamente nova tentativa, informe -confirm-new-inference.")
+			return ExitUsage
+		}
+		if t.Attempts >= t.MaxAttempts {
+			fmt.Fprintf(stderr, "praxis task retry: limite de tentativas atingido (%d/%d)\n", t.Attempts, t.MaxAttempts)
+			return ExitUsage
+		}
+		now := time.Now().UTC()
+		if err := task.Transition(&t, task.StatePending, "", now); err != nil {
+			fmt.Fprintf(stderr, "praxis task retry: %v\n", err)
+			return ExitUsage
+		}
+		t.BlockReason = ""
+		t.OperationalOutcome = ""
+		t.CompletedAt = nil
+		if err := store.Update(ctx, t); err != nil {
+			fmt.Fprintf(stderr, "praxis task retry: %v\n", err)
+			return ExitError
+		}
+		_ = store.RecordEvent(ctx, t.ID, "retry_queued", "task manually re-queued for execution")
+		if asJSON {
+			_ = encodeJSONIndented(stdout, t)
+			return ExitOK
+		}
+		fmt.Fprintf(stdout, "Tarefa re-enfileirada: id=%s state=%s attempts=%d/%d\n", t.ID, t.State, t.Attempts, t.MaxAttempts)
 		return ExitOK
 
 	case "show":
