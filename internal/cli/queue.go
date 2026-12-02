@@ -480,6 +480,30 @@ func executeAgentQueueTask(
 		return finish(task.StateBlocked, "authorization_failure", "", err.Error(), nil)
 	}
 
+	// Preparação determinística de contexto pré-inferência com cache isolado por projeto e hash verificável.
+	toolCache, _ := tools.NewToolCache(filepath.Join(appPaths.DataDir, "cache", "tools"))
+	ctxBundle, ctxErr := tools.BuildContext(ctx, tools.ContextRequest{
+		ProjectID:         proj.ID,
+		RepoDir:           proj.RootPath,
+		Objective:         claimed.Objective,
+		AllowedScope:      claimed.Scope,
+		ProtectedScopes:   proj.ProtectedScopes,
+		ValidationProfile: string(profile),
+		TaskKind:          string(claimed.Kind),
+		Budget:            tools.DefaultContextBudget(),
+		Cache:             toolCache,
+	})
+	if ctxErr == nil {
+		if !ctxBundle.BudgetReport.BudgetSufficient {
+			return finish(task.StateBlocked, "insufficient_context_budget", "", ctxBundle.BudgetReport.InsufficientReason, nil)
+		}
+		ctxPath := filepath.Join(appPaths.EvidenceDir, fmt.Sprintf("context-%s.json", claimed.ID))
+		if rawCtx, mErr := json.MarshalIndent(ctxBundle, "", "  "); mErr == nil {
+			_ = os.WriteFile(ctxPath, append(rawCtx, '\n'), 0o600)
+			claimed.EvidenceRefs = append(claimed.EvidenceRefs, ctxPath, "context_hash:"+ctxBundle.BundleHash)
+		}
+	}
+
 	// Executa o ciclo supervisionado já validado (selfcycle.RunCycle) em banco auxiliar isolado para não colidir no flock do SQLite da fila.
 	cycleDB := filepath.Join(appPaths.StateDir, fmt.Sprintf("cycle-%s-%d.db", claimed.ID, time.Now().UTC().UnixNano()))
 	defer os.Remove(cycleDB)

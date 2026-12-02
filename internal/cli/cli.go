@@ -125,6 +125,8 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return runTask(subargs, dbPath, stdout, stderr, logger)
 	case "queue":
 		return runQueue(subargs, appPaths, dbPath, stdout, stderr)
+	case "tool":
+		return runTool(subargs, appPaths, stdout, stderr)
 	case "recover":
 		return runRecover(subargs, dbPath, stdout, stderr, logger)
 	case "isolation":

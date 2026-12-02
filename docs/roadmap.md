@@ -37,8 +37,8 @@ flowchart LR
 ### Fase 2.0 — Cadastro Persistente de Projetos e Fila Operacional `[CONCLUÍDA — AGUARDANDO REVISÃO]`
 - Estrutura persistente seguindo XDG Base Directory Specification (`internal/config/dirs.go`), migração SQLite v3 (`internal/storage/sqlite.go`), CLI completo para projetos (`praxis project add|list|show|update|disable|enable`), tarefas (`praxis task add|list|show|cancel|retry`) e fila operacional (`praxis queue list|status|run [-once] [-dry-run] [-json]`) com claim atômico, concorrência máxima 1, respeito a dependências, recuperação pós-queda e integração com `selfcycle.RunCycle`.
 
-### Fase 2.1 — Ferramentas Determinísticas Reutilizáveis e Preparação de Contexto `[PLANEJADA]`
-- Catálogo reutilizável de ferramentas determinísticas em Go (inventário, extração estrutural, resumos de baseline) para preparar contexto enxuto antes da inferência e reduzir consumo de tokens.
+### Fase 2.1 — Ferramentas Determinísticas Reutilizáveis e Preparação de Contexto `[CONCLUÍDA — AGUARDANDO REVISÃO]`
+- Catálogo fechado e auditável de ferramentas determinísticas em Go (`internal/tools`: `git.repo.inventory`, `git.history`, `git.diff.summary`, `fs.search`, `fs.read_range`, `go.symbols`, `python.symbols` via AST isolado sem executar código-alvo, `doc.references`, `gamemaker.inspect`), cache determinístico persistente isolado por projeto (`ToolCache` sob `0700`/`0600`), `ContextBuilder` agnóstico de fornecedor com orçamento explícito, redação de segredos e `BundleHash` canônico, CLI `praxis tool list|show|run|context` e integração pré-inferência em `praxis queue run`.
 
 ### Fase 2.2 — Descoberta Dinâmica de Modelos e Observação de Cotas `[PLANEJADA]`
 - Descoberta dinâmica de modelos via catálogo do provedor (`agy models`), observação somente leitura de cotas (`agy usage`) e preparação para novos fornecedores (como Codex) sem quebrar o contrato `internal/provider`.

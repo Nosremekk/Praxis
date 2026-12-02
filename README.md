@@ -64,6 +64,10 @@ Detailed architectural documentation is available in [`docs/architecture/overvie
 - **Persistent project registry & operational queue (Phase 2.0):**
   - XDG Base Directory layout (`~/.config/praxis`, `~/.local/share/praxis` for SQLite DB, worktrees, evidence bundles, reports, auth profiles, and approval ledgers with `0700`/`0600` permissions).
   - Full project lifecycle CLI (`praxis project add|list|show|update|disable|enable`), persistent task CLI (`praxis task add|list|show|cancel|retry`), and SQLite-backed operational queue (`praxis queue list|status|run [-once] [-dry-run] [-json]`) with atomic single-task claiming, dependency ordering, and crash recovery.
+- **Reusable deterministic tools, per-project cache, and pre-inference context preparation (Phase 2.1):**
+  - Closed, auditable built-in tool catalog (`praxis tool list|show|run`) covering Git (`git.repo.inventory`, `git.history`, `git.diff.summary`), bounded filesystem (`fs.search`, `fs.read_range`), static analysis (`go.symbols`, `python.symbols` via isolated `python3 -I -S -B` AST without executing target code, `doc.references`), and safe GameMaker inspection (`gamemaker.inspect` for `.yyp`/`.yy` metadata, object hierarchies, GML events, virtual folders, and missing declared files).
+  - Persistent per-project deterministic `ToolCache` (`0700`/`0600`) keyed by project, baseline commit, tool ID/version, parameters, and schema version — explicitly separated from provider token caches.
+  - Provider-agnostic `ContextBuilder` (`praxis tool context` and integrated into `praxis queue run`) with explicit byte/file/line/duration budgets, scope/protected-scope enforcement, symlink/hardlink/binary/size rejection, secret redaction, untrusted-input notice, and canonical `BundleHash`.
 - **Supervised lifecycle (`internal/selfcycle`):**
   - Single-run execution fingerprints binding project, canonical repository path, baseline commit, scope, prompt hash, validation profile/policy, model/effort, timeout, and backend spec.
   - Deterministic candidate recovery without re-running inference (`praxis self-revalidate`).
@@ -115,6 +119,12 @@ PRAXIS_REAL_BWRAP_TEST=1 go test -v -count=1 ./internal/validator -run TestPytho
 
 # Inspect a Git repository read-only (deterministic inventory)
 ./praxis inventory -repo /path/to/repo -include-hashes
+
+# List and run built-in deterministic tools, or prepare a bounded context bundle
+./praxis tool list
+./praxis tool show -id gamemaker.inspect
+./praxis tool run -id git.repo.inventory -repo /path/to/repo -input '{"include_files":true}' -json
+./praxis tool context -project my-project -repo /path/to/repo -objective "Document architecture" -scope docs/ -json
 
 # Inspect local isolation capabilities (Bubblewrap, namespaces, cgroups)
 ./praxis isolation
@@ -174,11 +184,10 @@ Praxis currently integrates with the **Antigravity CLI** (`agy 1.5.22`) over its
 
 ## Roadmap
 
-### Completed (Phases 1.0–2.0)
-- Modular Go foundation, SQLite persistence (migrations v1–v3), XDG persistent directories, Podman/Bubblewrap isolation, independent Go/Python/documentation validators, deterministic inventory, persistent project/task registry, operational queue (`praxis queue`), first supervised self-contribution, and first supervised external contribution.
+### Completed (Phases 1.0–2.1)
+- Modular Go foundation, SQLite persistence (migrations v1–v3), XDG persistent directories, Podman/Bubblewrap isolation, independent Go/Python/documentation validators, deterministic inventory, persistent project/task registry, operational queue (`praxis queue`), reusable deterministic tool catalog (`praxis tool`), per-project deterministic `ToolCache`, provider-agnostic `ContextBuilder`, first supervised self-contribution, and first supervised external contribution.
 
 ### Planned
-- **2.1:** Reusable deterministic tools and pre-inference context preparation.
 - **2.2:** Dynamic model discovery, read-only quota observation, and additional provider adapters (such as Codex).
 - **2.3:** Task planning, decomposition, and evidence-based model routing.
 - **2.4:** Autonomous scheduling, deterministic recovery, and overnight execution workflows.

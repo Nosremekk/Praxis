@@ -60,16 +60,48 @@ type Handler func(ctx context.Context, ec ExecContext, input map[string]any) (Ou
 
 // ToolSpec descreve os metadados obrigatórios e a implementação explícita de uma ferramenta.
 type ToolSpec struct {
-	ID                string
-	Version           string
-	Description       string
-	InputContract     string
-	OutputContract    string
-	RequiredAuthLevel task.AuthLevel
-	Timeout           time.Duration
-	MaxOutputBytes    int
-	Risk              RiskLevel
-	Run               Handler
+	ID                 string         `json:"id"`
+	Version            string         `json:"version"`
+	Description        string         `json:"description"`
+	InputContract      string         `json:"input_contract"`
+	OutputContract     string         `json:"output_contract"`
+	SupportedLanguages []string       `json:"supported_languages,omitempty"`
+	RequiredAuthLevel  task.AuthLevel `json:"required_auth_level"`
+	SideEffects        string         `json:"side_effects"`
+	Timeout            time.Duration  `json:"timeout"`
+	MaxOutputBytes     int            `json:"max_output_bytes"`
+	Dependencies       []string       `json:"dependencies,omitempty"`
+	Cacheable          bool           `json:"cacheable"`
+	CacheKeyFields     []string       `json:"cache_key_fields,omitempty"`
+	ValidationStrategy string         `json:"validation_strategy,omitempty"`
+	Provenance         string         `json:"provenance"`
+	Risk               RiskLevel      `json:"risk"`
+	Run                Handler        `json:"-"`
+}
+
+// ProposedToolStage define o ciclo obrigatório de revisão para futuras ferramentas propostas por IA.
+// Nenhuma ferramenta proposta pode ser registrada ou executada automaticamente sem passar pelas 6 etapas.
+type ProposedToolStage string
+
+const (
+	ProposalStageIsolatedImpl     ProposedToolStage = "1_isolated_implementation"
+	ProposalStageIndependentTests ProposedToolStage = "2_independent_tests"
+	ProposalStagePermissionReview ProposedToolStage = "3_permission_review"
+	ProposalStageHumanApproval    ProposedToolStage = "4_human_approval"
+	ProposalStageVersionedReg     ProposedToolStage = "5_versioned_registration"
+	ProposalStageDeterministicUse ProposedToolStage = "6_deterministic_reuse"
+)
+
+// ToolProposalContract define o contrato arquitetural para futuras ferramentas criadas por agentes.
+type ToolProposalContract struct {
+	ToolID             string            `json:"tool_id"`
+	ProposedVersion    string            `json:"proposed_version"`
+	CurrentStage       ProposedToolStage `json:"current_stage"`
+	AuthorOrigin       string            `json:"author_origin"`
+	IndependentTestsOK bool              `json:"independent_tests_ok"`
+	PermissionReviewOK bool              `json:"permission_review_ok"`
+	HumanApprovedBy    string            `json:"human_approved_by,omitempty"`
+	AutoInstallAllowed bool              `json:"auto_install_allowed"` // sempre false
 }
 
 // Registry mantém o catálogo fechado e auditável de ferramentas determinísticas confiáveis.
@@ -100,6 +132,12 @@ func (r *Registry) Register(spec ToolSpec) error {
 	}
 	if spec.MaxOutputBytes <= 0 {
 		spec.MaxOutputBytes = DefaultMaxOutputBytes
+	}
+	if strings.TrimSpace(spec.SideEffects) == "" {
+		spec.SideEffects = "read_only"
+	}
+	if strings.TrimSpace(spec.Provenance) == "" {
+		spec.Provenance = "builtin/praxis"
 	}
 
 	r.mu.Lock()
@@ -235,13 +273,20 @@ func NewDefaultRegistry() *Registry {
 		Run:               runGoTestInventory,
 	})
 
+	registerExtendedTools(reg)
 	return reg
 }
 
 func resolveWithinWorkspace(workDir, rel string) (string, error) {
+	if strings.ContainsRune(rel, '\x00') {
+		return "", fmt.Errorf("%w: path contains null byte", ErrPathOutOfScope)
+	}
 	base, err := filepath.Abs(workDir)
 	if err != nil {
 		return "", err
+	}
+	if realBase, rErr := filepath.EvalSymlinks(base); rErr == nil {
+		base = realBase
 	}
 	if strings.TrimSpace(rel) == "" {
 		return base, nil
@@ -253,6 +298,12 @@ func resolveWithinWorkspace(workDir, rel string) (string, error) {
 	diff, err := filepath.Rel(base, target)
 	if err != nil || diff == ".." || strings.HasPrefix(diff, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("%w: %q escapes workspace", ErrPathOutOfScope, rel)
+	}
+	if realTarget, rErr := filepath.EvalSymlinks(target); rErr == nil {
+		realDiff, dErr := filepath.Rel(base, realTarget)
+		if dErr != nil || realDiff == ".." || strings.HasPrefix(realDiff, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("%w: symlink %q escapes workspace", ErrPathOutOfScope, rel)
+		}
 	}
 	return target, nil
 }

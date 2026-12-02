@@ -142,6 +142,19 @@ Evidências reais arquivadas fora do Git em `~/.local/share/praxis/evidence-arch
   1. **Preparação determinística de contexto** pré-inferência (síntese estrutural via ferramentas Go) para reduzir leituras exploratórias repetidas e o volume de tokens/cache em repositórios médios e grandes.
   2. **Recuperação determinística e curadoria supervisionada de contribuições** sem novas inferências quando o artefato gerado falha apenas por pequenos ajustes verificáveis.
 
+### Fase 2.1 — Benchmarks Determinísticos de Preparação de Contexto e Cache Local (`TestPhase21MultiLanguage_AndBenchmarks`)
+Medições reais executadas localmente (`go test -v -count=1 ./internal/tools -run TestPhase21MultiLanguage_AndBenchmarks`) sobre três fixtures descartáveis (Go, Python e GameMaker sintético — **zero inferências reais de IA**, **zero acesso a repositórios privados**):
+
+| Fixture | Inventário Git | Prep. Fria (cache miss) | Prep. Quente (cache hit) | Bytes Brutos do Repo | Bytes do `ContextBundle` | Redução de Bytes | Arquivos Incluídos / Omitidos | Heap Alloc | `BundleHash` (frio == quente) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Go (`bench-go`) | `13,23 ms` | `15,63 ms` | `0,40 ms` | `16.249 B` | `2.435 B` | `85,0%` | `4 / 1` | `1.776 KiB` | `15598e7e028c9fa2` (idêntico) |
+| Python (`bench-py`) | `12,73 ms` | `32,55 ms` | `0,40 ms` | `12.200 B` | `2.398 B` | `80,3%` | `4 / 1` | `2.112 KiB` | `6722b927b990494d` (idêntico) |
+| GameMaker sintético (`bench-gm`) | `14,62 ms` | `29,85 ms` | `1,22 ms` | `12.308 B` | `6.390 B` | `48,1%` | `12 / 2` | `2.689 KiB` | `a4215c934d784b59` (idêntico) |
+
+> **Rigor epistemológico obrigatório (Fase 2.1):**
+> - **Confirmado:** determinismo byte-a-byte (`BundleHash` idêntico entre execuções frias e quentes), aceleração do `ToolCache` local (`24x` a `81x` nas fixtures), isolamento de cache entre projetos, zero execução de código-alvo na análise AST Python (`python3 -I -S -B`) e redução mensurada em **bytes locais** (`is_provider_measurement: false`).
+> - **Pendente:** o impacto real em **tokens reportados pelo fornecedor** e latência de inferência em projetos reais só poderá ser afirmado após experimentos controlados futuros com o provedor.
+
 ---
 
 ## 2. Como Reproduzir Benchmarks Go (Fase 1.4)
