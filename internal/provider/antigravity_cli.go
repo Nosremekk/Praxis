@@ -59,9 +59,10 @@ type AntigravityCLIProvider struct {
 }
 
 // SettingsEnforcementStatus distingue explicitamente a configuração financeira
-// solicitada, aplicada localmente na linha de comando e confirmada externamente.
+// solicitada, preparada localmente, aplicada localmente em execução real e confirmada externamente.
 type SettingsEnforcementStatus struct {
 	Requested           string `json:"requested"`
+	PreparedLocally     bool   `json:"prepared_locally,omitempty"`
 	AppliedLocally      bool   `json:"applied_locally"`
 	ConfirmedExternally string `json:"confirmed_externally"` // "unknown" quando não há comprovação do servidor
 }
@@ -362,6 +363,7 @@ func (p *AntigravityCLIProvider) Execute(ctx context.Context, req ExecutionReque
 			Simulated:     false,
 			Settings: SettingsEnforcementStatus{
 				Requested:           settingsJSON,
+				PreparedLocally:     appliedLocally,
 				AppliedLocally:      appliedLocally,
 				ConfirmedExternally: "unknown",
 			},

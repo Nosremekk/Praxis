@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"sort"
 	"time"
 )
@@ -88,6 +90,7 @@ type ExecutionSpec struct {
 	TaskID           string            `json:"task_id"`
 	Image            string            `json:"image"`
 	ImageDigest      string            `json:"image_digest,omitempty"`
+	BinarySHA256     string            `json:"binary_sha256,omitempty"` // vincula executável externo montado (ex.: agy) às evidências
 	WorkDir          string            `json:"work_dir"`
 	ContainerWorkDir string            `json:"container_work_dir,omitempty"`
 	DedicatedHomeDir string            `json:"dedicated_home_dir,omitempty"`
@@ -100,6 +103,59 @@ type ExecutionSpec struct {
 	ForbiddenPaths   []string          `json:"-"` // caminhos proibidos do host (repo principal, $HOME real, políticas, evidências)
 	DisableSELinux   bool              `json:"disable_selinux,omitempty"`
 	Labels           map[string]string `json:"labels,omitempty"`
+}
+
+// EffectiveMounts retorna todas as montagens efetivas aplicadas pelo backend,
+// incluindo o workspace descartável/autorizado, o perfil dedicado (quando informado)
+// e todas as montagens explícitas adicionais (ex.: /opt/agy:ro).
+func (s ExecutionSpec) EffectiveMounts() []MountSpec {
+	out := make([]MountSpec, 0, len(s.Mounts)+2)
+	if s.WorkDir != "" {
+		target := s.ContainerWorkDir
+		if target == "" {
+			target = DefaultContainerWorkDir
+		}
+		out = append(out, MountSpec{
+			Source:   s.WorkDir,
+			Target:   target,
+			ReadOnly: false,
+		})
+	}
+	if s.DedicatedHomeDir != "" {
+		out = append(out, MountSpec{
+			Source:   s.DedicatedHomeDir,
+			Target:   DefaultContainerHomeDir,
+			ReadOnly: false,
+		})
+	}
+	out = append(out, s.Mounts...)
+	return out
+}
+
+// DedicatedHomeEnv retorna as variáveis de ambiente determinísticas que vinculam
+// HOME e os diretórios XDG ao perfil dedicado montado em /agent-home.
+func DedicatedHomeEnv() []string {
+	return []string{
+		"HOME=" + DefaultContainerHomeDir,
+		"XDG_CONFIG_HOME=" + DefaultContainerHomeDir + "/.config",
+		"XDG_CACHE_HOME=" + DefaultContainerHomeDir + "/.cache",
+		"XDG_DATA_HOME=" + DefaultContainerHomeDir + "/.local/share",
+		"XDG_STATE_HOME=" + DefaultContainerHomeDir + "/.local/state",
+	}
+}
+
+// ComputeFileSHA256 calcula deterministicamente o SHA-256 de um executável ou arquivo local.
+func ComputeFileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // Fingerprint calcula um hash determinístico da configuração efetiva de segurança
@@ -126,6 +182,7 @@ func (s ExecutionSpec) Fingerprint(kind BackendKind, runtimeVersion string) stri
 		Runtime   string         `json:"r"`
 		Image     string         `json:"img"`
 		Digest    string         `json:"dig"`
+		BinSHA    string         `json:"bin_sha,omitempty"`
 		Home      string         `json:"home"`
 		Mounts    []fpMount      `json:"m"`
 		Net       NetworkPolicy  `json:"net"`
@@ -136,6 +193,7 @@ func (s ExecutionSpec) Fingerprint(kind BackendKind, runtimeVersion string) stri
 		Runtime:   runtimeVersion,
 		Image:     s.Image,
 		Digest:    s.ImageDigest,
+		BinSHA:    s.BinarySHA256,
 		Home:      s.DedicatedHomeDir,
 		Mounts:    mounts,
 		Net:       s.Network,

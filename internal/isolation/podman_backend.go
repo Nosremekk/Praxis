@@ -402,10 +402,13 @@ func (b *PodmanRootlessBackend) BuildRunArgs(containerName string, spec Executio
 	}
 	args = append(args, "-v", workAbs+":"+cWorkDir+rwOpt, "-w", cWorkDir)
 
-	// HOME dedicado opcional (nunca o $HOME real).
+	// HOME dedicado opcional (nunca o $HOME real), com equivalência integral de variáveis XDG.
 	if strings.TrimSpace(spec.DedicatedHomeDir) != "" {
 		homeAbs, _ := filepath.Abs(spec.DedicatedHomeDir)
-		args = append(args, "-v", homeAbs+":"+DefaultContainerHomeDir+rwOpt, "-e", "HOME="+DefaultContainerHomeDir)
+		args = append(args, "-v", homeAbs+":"+DefaultContainerHomeDir+rwOpt)
+		for _, kv := range DedicatedHomeEnv() {
+			args = append(args, "-e", kv)
+		}
 	}
 
 	// Montagens explícitas validadas (:ro,z para compartilhamento somente leitura sob SELinux).

@@ -127,7 +127,15 @@ func TestPodmanBackend_ValidateSpecSecurityPolicies(t *testing.T) {
 			t.Fatalf("BuildRunArgs must not contain %q; got: %s", forbiddenArg, joined)
 		}
 	}
-	for _, requiredArg := range []string{"--pull=never", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--pids-limit=64", "--memory=256m", "--memory-swap=256m", "--cpus=0.50"} {
+	for _, requiredArg := range []string{
+		"--pull=never", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+		"--pids-limit=64", "--memory=256m", "--memory-swap=256m", "--cpus=0.50",
+		"HOME=/agent-home",
+		"XDG_CONFIG_HOME=/agent-home/.config",
+		"XDG_CACHE_HOME=/agent-home/.cache",
+		"XDG_DATA_HOME=/agent-home/.local/share",
+		"XDG_STATE_HOME=/agent-home/.local/state",
+	} {
 		if !strings.Contains(joined, requiredArg) {
 			t.Fatalf("BuildRunArgs missing required guard %q; got: %s", requiredArg, joined)
 		}
@@ -230,6 +238,39 @@ esac
 	}
 }
 
+func TestExecutionSpec_EffectiveMounts(t *testing.T) {
+	t.Parallel()
+	sp := validTestSpec(t)
+	sp.Mounts = []MountSpec{{Source: "/host/bin/agy", Target: "/opt/agy", ReadOnly: true}}
+	eff := sp.EffectiveMounts()
+	if len(eff) != 3 {
+		t.Fatalf("expected 3 effective mounts (workspace, dedicated home, /opt/agy), got %d: %+v", len(eff), eff)
+	}
+	if eff[0].Target != DefaultContainerWorkDir || eff[0].ReadOnly {
+		t.Fatalf("expected workspace RW mount first, got %+v", eff[0])
+	}
+	if eff[1].Target != DefaultContainerHomeDir || eff[1].ReadOnly {
+		t.Fatalf("expected dedicated home RW mount second, got %+v", eff[1])
+	}
+	if eff[2].Target != "/opt/agy" || !eff[2].ReadOnly {
+		t.Fatalf("expected /opt/agy RO mount third, got %+v", eff[2])
+	}
+}
+
+func TestExecutionSpec_FingerprintIncludesBinarySHA256(t *testing.T) {
+	t.Parallel()
+	sp1 := validTestSpec(t)
+	sp1.BinarySHA256 = "aaaa1111"
+	sp2 := sp1
+	sp2.BinarySHA256 = "bbbb2222"
+
+	fp1 := sp1.Fingerprint(BackendPodmanRootless, "5.8.9")
+	fp2 := sp2.Fingerprint(BackendPodmanRootless, "5.8.9")
+	if fp1 == fp2 {
+		t.Fatalf("expected fingerprint to change when mounted agy BinarySHA256 changes")
+	}
+}
+
 // TestPodmanBackend_RealSecuritySuite executa os testes reais de confinamento da Fase 1.5F
 // diretamente através do PodmanRootlessBackend implementado sobre a imagem definitiva
 // localhost/praxis-antigravity-agent:bookworm-slim (SELinux Enforcing ativo, sem AllowSystemRO)
@@ -315,15 +356,81 @@ func TestPodmanBackend_RealSecuritySuite(t *testing.T) {
 	if o, err := runCheck(cCtx, "cancel", NetworkDisabled, stdLim, 10*time.Second, nil, []string{"/bin/sh", "-c", "sleep 10"}); !errors.Is(err, context.Canceled) || !o.Canceled || !o.CleanedUp {
 		t.Fatalf("cancel+cleanup failed: err=%v canceled=%t cleaned=%t", err, o.Canceled, o.CleanedUp)
 	}
-	// 5. agy --version e agy --help dentro da imagem definitiva (montado em /opt/agy:ro,z, offline)
+	// 5. Ambiente HOME/XDG dedicado e agy --version / --help dentro da imagem definitiva (offline)
+	if o, err := runCheck(context.Background(), "xdg-env", NetworkDisabled, stdLim, 15*time.Second, nil, []string{"/bin/sh", "-c", "printf '%s|%s|%s|%s|%s' \"$HOME\" \"$XDG_CONFIG_HOME\" \"$XDG_CACHE_HOME\" \"$XDG_DATA_HOME\" \"$XDG_STATE_HOME\""}); err != nil || !o.CleanedUp {
+		t.Fatalf("xdg env check failed: err=%v out=%+v", err, o)
+	} else {
+		wantEnv := "/agent-home|/agent-home/.config|/agent-home/.cache|/agent-home/.local/share|/agent-home/.local/state"
+		if strings.TrimSpace(o.Stdout) != wantEnv {
+			t.Fatalf("unexpected container HOME/XDG env: got %q want %q", strings.TrimSpace(o.Stdout), wantEnv)
+		}
+	}
 	if agyBin, err := exec.LookPath("agy"); err == nil {
 		agyReal, _ := filepath.EvalSymlinks(agyBin)
+		hostVerOut, err := exec.Command(agyReal, "--version").Output()
+		if err != nil {
+			t.Fatalf("host agy --version failed: %v", err)
+		}
+		wantVer := strings.TrimSpace(string(hostVerOut))
 		agyMount := []MountSpec{{Source: agyReal, Target: "/opt/agy", ReadOnly: true}}
-		if o, err := runCheck(context.Background(), "agy-ver", NetworkDisabled, ResourceLimits{MemoryMB: 512, PIDsMax: 64, CPUs: 0.5}, 15*time.Second, agyMount, []string{"/opt/agy", "--version"}); err != nil || strings.TrimSpace(o.Stdout) != "1.5.21" || !o.CleanedUp {
-			t.Fatalf("agy --version in final image failed: err=%v stdout=%q stderr=%q", err, o.Stdout, o.Stderr)
+		if o, err := runCheck(context.Background(), "agy-ver", NetworkDisabled, ResourceLimits{MemoryMB: 512, PIDsMax: 64, CPUs: 0.5}, 15*time.Second, agyMount, []string{"/opt/agy", "--version"}); err != nil || strings.TrimSpace(o.Stdout) != wantVer || !o.CleanedUp {
+			t.Fatalf("agy --version in final image failed: err=%v stdout=%q want=%q stderr=%q", err, o.Stdout, wantVer, o.Stderr)
 		}
 		if o, err := runCheck(context.Background(), "agy-help", NetworkDisabled, ResourceLimits{MemoryMB: 512, PIDsMax: 64, CPUs: 0.5}, 15*time.Second, agyMount, []string{"/opt/agy", "--help"}); err != nil || !o.CleanedUp {
 			t.Fatalf("agy --help in final image failed: err=%v stderr=%q", err, o.Stderr)
 		}
 	}
+}
+
+// TestPodmanBackend_RealAgyModels confirma `agy models` (sem inferência) através do próprio
+// PodmanRootlessBackend com o perfil dedicado autenticado quando PRAXIS_REAL_PODMAN_TEST=1
+// e PRAXIS_DEDICATED_HOME são fornecidos explicitamente.
+func TestPodmanBackend_RealAgyModels(t *testing.T) {
+	if os.Getenv("PRAXIS_REAL_PODMAN_TEST") != "1" {
+		return
+	}
+	dedHome := strings.TrimSpace(os.Getenv("PRAXIS_DEDICATED_HOME"))
+	if dedHome == "" {
+		return
+	}
+
+	agyBin, err := exec.LookPath("agy")
+	if err != nil {
+		t.Fatalf("agy binary not found: %v", err)
+	}
+	agyReal, err := filepath.EvalSymlinks(agyBin)
+	if err != nil {
+		agyReal = agyBin
+	}
+	agySHA, err := ComputeFileSHA256(agyReal)
+	if err != nil {
+		t.Fatalf("ComputeFileSHA256: %v", err)
+	}
+
+	ws := t.TempDir()
+	b := NewPodmanRootlessBackend(PodmanRootlessConfig{InstanceID: "real-agy-models"})
+	spec := ExecutionSpec{
+		TaskID:           "agy-models-check",
+		Image:            "localhost/praxis-antigravity-agent:bookworm-slim",
+		ImageDigest:      "sha256:31d245c206114c2e3a12b6f7e1987194b5049204f28df57a2257fd5d68bad76e",
+		BinarySHA256:     agySHA,
+		WorkDir:          ws,
+		DedicatedHomeDir: dedHome,
+		Mounts:           []MountSpec{{Source: agyReal, Target: "/opt/agy", ReadOnly: true}},
+		Network:          NetworkIsolatedPasta,
+		Limits:           ResourceLimits{MemoryMB: 1536, PIDsMax: 256, CPUs: 1.5},
+		Timeout:          30 * time.Second,
+		Command:          []string{"/opt/agy", "models"},
+	}
+	if err := b.Prepare(context.Background(), spec); err != nil {
+		t.Fatalf("Prepare failed: %v", err)
+	}
+	o, err := b.Run(context.Background(), spec)
+	if err != nil || o.ExitCode != 0 || !o.CleanedUp {
+		t.Fatalf("agy models via PodmanRootlessBackend failed: err=%v exit=%d cleaned=%t stdout=%q stderr=%q", err, o.ExitCode, o.CleanedUp, o.Stdout, o.Stderr)
+	}
+	if !strings.Contains(o.Stdout, "gemini-4-hydrogen-low") {
+		t.Fatalf("expected gemini-4-hydrogen-low in agy models output, got:\n%s", o.Stdout)
+	}
+	t.Logf("agy models via PodmanRootlessBackend succeeded (sha256=%s, cleaned_up=%t, duration=%s):\n%s", agySHA, o.CleanedUp, o.Metrics.WallDuration, o.Stdout)
 }
