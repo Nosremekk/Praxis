@@ -13,7 +13,7 @@ flowchart LR
     F12 --> F13["Fase 1.3\nSegurança & Isolamento"]
     F13 --> F14["Fase 1.4\nValidação Independente"]
     F14 --> F15["Fase 1.5 (Concluída)\nProject Self Supervisionado"]
-    F15 --> F16["Fase 1.6 (Planejada)\nPrimeiro Projeto Externo (Lectoria / Python)"]
+    F15 --> F16["Fase 1.6 (Em Andamento)\nProjetos Externos (INAOMI / Doc & Lectoria / Python)"]
     F16 --> F20["Fase 2.0\nOrquestração, Modelos & Cotas"]
     F20 --> F30["Fase 3.0\nOperação Contínua, VPS 4GB & Web UI"]
 ```
@@ -50,9 +50,11 @@ flowchart LR
 - Cadastro do próprio repositório Praxis como projeto alvo gerenciado por um binário supervisor estável, com confinamento externo em `PodmanRootlessBackend`, validação independente offline em Bubblewrap (`gofmt`, `go vet`, `go test`, `go test -race`, `go build`), recuperação determinística sem nova inferência (`praxis self-revalidate`) e promoção supervisionada com aprovação humana vinculada (`praxis self-promote`).
 - **Marco de encerramento:** primeira contribuição real produzida pelo Antigravity CLI (`Info.Short()` + `TestInfoShort`) promovida na `main` no commit `7fd2d17503f5e5bbc506c6d3fb88abc3c6eb7256` (manifesto `98cb235dcbbc2e71555bfbb75230d24851f77bab37770b0f3d44b5201760e927`, aprovação `470a0e3a12c0f129d802c31be3054b5455f362f76f196c24c7b3a2474e74d492`, zero novas inferências na recuperação/revalidação/promoção, evidências arquivadas fora do Git em `/home/vini/.local/share/praxis/evidence-archive/phase-1.5-first-real-cycle/`).
 
-### Fase 1.6 — Primeiro projeto externo real (Lectoria / Python) `[PLANEJADA — AGUARDANDO APROVAÇÃO]`
-- Generalização mínima do ciclo supervisionado (`CycleRequest`, validador independente com perfil Python offline sob Bubblewrap e CLI parametrizada por projeto externo) sem comprometer o validador Go existente.
-- Execução da primeira tarefa pequena, determinística e verificável no Lectoria (ferramenta de diagnóstico/medição de performance sem alterar o comportamento em produção), mantendo aprovação humana obrigatória e zero otimizações sem medição prévia.
+### Fase 1.6 — Generalização para projetos externos (INAOMI primeiro; Lectoria preservado no roadmap) `[EM ANDAMENTO]`
+- **Fase 1.6A `[CONCLUÍDA — COMMIT LOCAL]`:** Perfil de validação independente Python (`unittest`/`pytest` offline sob Bubblewrap, auditoria AST Python, virtualenv somente leitura, allowlist estrita de `ExtraEnv`), preservando integralmente o perfil Go.
+- **Fase 1.6B `[CONCLUÍDA — COMMIT LOCAL]`:** Generalização do ciclo supervisionado (`CycleRequest`, `praxis contribute`, recuperação determinística e promoção supervisionada) para qualquer projeto Git externo autorizado, com proteção do supervisor Praxis e `execution_fingerprint` completo.
+- **Fase 1.6C `[EM ANDAMENTO]`:** Mudança de prioridade definida pelo proprietário: o **INAOMI** (projeto GameMaker/GML) passa a ser o primeiro projeto externo real do Praxis, com uma primeira contribuição exclusivamente documental (`docs/architecture.md`). Inclui o perfil de validação determinístico `documentation` (Markdown-only, verificação de links locais e referências reais a arquivos/linhas, sem compilação/execução do projeto alvo) e ferramenta determinística de inventário de repositórios (`praxis inventory`).
+- **Lectoria (Python) `[PRESERVADO NO ROADMAP — ADIADO]`:** Mantido no roadmap para integração posterior reutilizando integralmente o perfil Python da Fase 1.6A e o ciclo genérico da Fase 1.6B, com aprovação humana obrigatória e zero otimizações sem medição prévia.
 
 ### Fase 2.0 — Orquestração avançada, seleção de modelos e gestão de cotas `[PROPOSTA]`
 - Decomposição de objetivos de alto nível em DAG de tarefas e dependências.

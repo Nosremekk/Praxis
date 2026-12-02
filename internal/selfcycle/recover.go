@@ -85,12 +85,13 @@ type RecoveryRequest struct {
 
 // RecoveryPlan consolida o diagnóstico somente leitura da elegibilidade de recuperação.
 type RecoveryPlan struct {
-	Provenance          RecoveryProvenance `json:"provenance"`
-	PatchAppliesCleanly bool               `json:"patch_applies_cleanly"`
-	Eligible            bool               `json:"eligible"`
-	BlockingReasons     []string           `json:"blocking_reasons,omitempty"`
-	DiffBytes           []byte             `json:"-"`
-	AllowedScope        []string           `json:"allowed_scope"`
+	Provenance          RecoveryProvenance             `json:"provenance"`
+	PatchAppliesCleanly bool                           `json:"patch_applies_cleanly"`
+	Eligible            bool                           `json:"eligible"`
+	BlockingReasons     []string                       `json:"blocking_reasons,omitempty"`
+	DiffBytes           []byte                         `json:"-"`
+	AllowedScope        []string                       `json:"allowed_scope"`
+	DocPolicy           *validator.DocValidationPolicy `json:"doc_policy,omitempty"`
 }
 
 // RecoveryResult consolida a proveniência e o resultado completo da nova validação independente.
@@ -178,6 +179,10 @@ func InspectRecoveryCandidate(ctx context.Context, req RecoveryRequest) (Recover
 			if origProfile == "" && origBase.Profile != "" {
 				origProfile = origBase.Profile
 			}
+			if origBase.DocPolicy != nil {
+				dp := validator.NormalizeDocValidationPolicy(*origBase.DocPolicy)
+				plan.DocPolicy = &dp
+			}
 		}
 	}
 	if origProfile == "" {
@@ -214,8 +219,8 @@ func InspectRecoveryCandidate(ctx context.Context, req RecoveryRequest) (Recover
 		plan.BlockingReasons = append(plan.BlockingReasons, fmt.Sprintf("classificação original %q não é elegível para recuperação determinística (apenas validation_failure ou infrastructure_failure)", origClass))
 	}
 
-	// 3. Extrai diff exato da worktree original sem modificá-la e calcula SHA-256.
-	diffBytes, err := runGitInDir(ctx, req.SourceWorktreeDir, "diff", "--binary", manifest.BaseCommit)
+	// 3. Extrai diff exato (rastreados + novos arquivos não rastreados) da worktree original sem modificá-la.
+	diffBytes, recoveredFiles, err := extractWorktreeFullDiff(ctx, req.SourceWorktreeDir, manifest.BaseCommit)
 	if err != nil {
 		plan.BlockingReasons = append(plan.BlockingReasons, fmt.Sprintf("falha ao extrair diff da worktree original: %v", err))
 		return plan, fmt.Errorf("%w: extract original diff: %v", ErrRecoveryBlocked, err)
@@ -234,19 +239,6 @@ func InspectRecoveryCandidate(ctx context.Context, req RecoveryRequest) (Recover
 	}
 
 	// 4. Verifica arquivos tocados no diff contra o escopo permitido e contra o SelfGuard.
-	nameOut, err := runGitInDir(ctx, req.SourceWorktreeDir, "diff", "--name-only", manifest.BaseCommit)
-	if err != nil {
-		plan.BlockingReasons = append(plan.BlockingReasons, fmt.Sprintf("falha ao listar arquivos do diff original: %v", err))
-		return plan, fmt.Errorf("%w: list original diff files: %v", ErrRecoveryBlocked, err)
-	}
-	var recoveredFiles []string
-	for _, line := range strings.Split(strings.TrimSpace(string(nameOut)), "\n") {
-		f := strings.TrimSpace(line)
-		if f != "" {
-			recoveredFiles = append(recoveredFiles, f)
-		}
-	}
-	sort.Strings(recoveredFiles)
 	plan.Provenance.RecoveredFiles = recoveredFiles
 
 	allowedScope := req.AllowedScope
@@ -335,6 +327,11 @@ func RunDeterministicRecovery(ctx context.Context, req RecoveryRequest) (Recover
 		reqIso = isolation.LevelSandbox
 	}
 
+	var docPol validator.DocValidationPolicy
+	if plan.DocPolicy != nil {
+		docPol = *plan.DocPolicy
+	}
+
 	cycleRes, cycleErr := RunCycle(ctx, CycleRequest{
 		SupervisorRoot:     supRoot,
 		TargetRepoDir:      req.TargetRepoDir,
@@ -349,6 +346,7 @@ func RunDeterministicRecovery(ctx context.Context, req RecoveryRequest) (Recover
 		ValidatorProfile:   plan.Provenance.OriginalProfile,
 		PythonVenvDir:      req.PythonVenvDir,
 		PythonFramework:    req.PythonFramework,
+		DocPolicy:          docPol,
 		ProviderID:         plan.Provenance.OriginalProviderID,
 		Implementer:        deterministicApply,
 		RequiredIsolation:  reqIso,
@@ -383,6 +381,72 @@ func runGitInDir(ctx context.Context, dir string, args ...string) ([]byte, error
 		return nil, fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.Bytes(), nil
+}
+
+// extractWorktreeFullDiff extrai o diff completo (arquivos rastreados + novos arquivos não rastreados)
+// sem modificar a worktree de origem. Quando não há arquivos não rastreados, preserva exatamente
+// a saída de git diff --binary <baseCommit> para retrocompatibilidade de hashes.
+func extractWorktreeFullDiff(ctx context.Context, worktreeDir, baseCommit string) ([]byte, []string, error) {
+	trackedDiff, err := runGitInDir(ctx, worktreeDir, "diff", "--binary", baseCommit)
+	if err != nil {
+		return nil, nil, err
+	}
+	nameOut, err := runGitInDir(ctx, worktreeDir, "diff", "--name-only", baseCommit)
+	if err != nil {
+		return nil, nil, err
+	}
+	fileSet := make(map[string]bool)
+	for _, line := range strings.Split(strings.TrimSpace(string(nameOut)), "\n") {
+		f := filepath.ToSlash(strings.TrimSpace(line))
+		if f != "" {
+			fileSet[f] = true
+		}
+	}
+
+	statusOut, err := runGitInDir(ctx, worktreeDir, "status", "--porcelain", "-uall")
+	if err != nil {
+		return nil, nil, err
+	}
+	var untracked []string
+	for _, line := range strings.Split(strings.TrimRight(string(statusOut), "\n"), "\n") {
+		if len(line) >= 4 && strings.HasPrefix(line, "?? ") {
+			f := filepath.ToSlash(strings.TrimSpace(line[3:]))
+			if f != "" && !fileSet[f] {
+				untracked = append(untracked, f)
+				fileSet[f] = true
+			}
+		}
+	}
+	sort.Strings(untracked)
+
+	var combined bytes.Buffer
+	combined.Write(trackedDiff)
+	for _, rel := range untracked {
+		if combined.Len() > 0 && combined.Bytes()[combined.Len()-1] != '\n' {
+			combined.WriteByte('\n')
+		}
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		cmd := exec.CommandContext(cctx, "git", "diff", "--no-index", "--binary", "--", "/dev/null", rel)
+		cmd.Dir = worktreeDir
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		runErr := cmd.Run()
+		cancel()
+		// git diff --no-index retorna código 1 quando há diferenças (comportamento esperado).
+		if runErr != nil && outBuf.Len() == 0 {
+			return nil, nil, fmt.Errorf("git diff --no-index %s: %w (%s)", rel, runErr, strings.TrimSpace(errBuf.String()))
+		}
+		patch := strings.Replace(outBuf.String(), "diff --git a/dev/null b/"+rel, "diff --git a/"+rel+" b/"+rel, 1)
+		combined.WriteString(patch)
+	}
+
+	var files []string
+	for f := range fileSet {
+		files = append(files, f)
+	}
+	sort.Strings(files)
+	return combined.Bytes(), files, nil
 }
 
 func checkPatchAppliesCleanly(ctx context.Context, repoDir string, diffBytes []byte) error {

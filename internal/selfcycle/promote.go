@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -169,8 +168,8 @@ func InspectPromotionCandidate(ctx context.Context, req PromotionRequest) (Promo
 		plan.BlockingReasons = append(plan.BlockingReasons, fmt.Sprintf("candidato modificado após a validação: %v", err))
 	}
 
-	// 4. Extrai diff exato do worktree candidato e verifica SHA-256 + escopo + SelfGuard.
-	diffBytes, err := runGitInDir(ctx, req.SourceWorktreeDir, "diff", "--binary", manifest.BaseCommit)
+	// 4. Extrai diff exato (rastreados + novos arquivos não rastreados) e verifica SHA-256 + escopo + SelfGuard.
+	diffBytes, files, err := extractWorktreeFullDiff(ctx, req.SourceWorktreeDir, manifest.BaseCommit)
 	if err != nil {
 		plan.BlockingReasons = append(plan.BlockingReasons, fmt.Sprintf("falha ao extrair diff do candidato: %v", err))
 		return plan, fmt.Errorf("%w: extract candidate diff: %v", ErrPromotionBlocked, err)
@@ -187,19 +186,6 @@ func InspectPromotionCandidate(ctx context.Context, req PromotionRequest) (Promo
 		plan.BlockingReasons = append(plan.BlockingReasons, fmt.Sprintf("hash do diff (%s) diverge do autorizado (%s)", plan.DiffSHA256, strings.TrimSpace(req.ExpectedDiffSHA256)))
 	}
 
-	nameOut, err := runGitInDir(ctx, req.SourceWorktreeDir, "diff", "--name-only", manifest.BaseCommit)
-	if err != nil {
-		plan.BlockingReasons = append(plan.BlockingReasons, fmt.Sprintf("falha ao listar arquivos do diff: %v", err))
-		return plan, fmt.Errorf("%w: list diff files: %v", ErrPromotionBlocked, err)
-	}
-	var files []string
-	for _, line := range strings.Split(strings.TrimSpace(string(nameOut)), "\n") {
-		f := strings.TrimSpace(line)
-		if f != "" {
-			files = append(files, f)
-		}
-	}
-	sort.Strings(files)
 	plan.Files = files
 
 	allowedScope := req.AllowedScope

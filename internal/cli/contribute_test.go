@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"praxis/internal/validator"
 )
 
 func initTinyGitRepoForCLI(t *testing.T, files map[string]string) string {
@@ -121,5 +123,18 @@ exit 1
 	fpAltTimeout := ComputeExternalExecutionFingerprint("lectoria", repoA, repA.BaseCommit, "lect-diag-001", []string{"app.py", "test_app.py"}, repA.PromptSHA256, "python", "", "unittest", "gemini-4-hydrogen-low", "N2", "30s", "accept-edits", repA.SpecFingerprint)
 	if fpAltTimeout == repA.ExecutionFingerprint {
 		t.Fatalf("expected execution_fingerprint to change when timeout changes")
+	}
+
+	// 4. Alterar DocValidationPolicy (seções obrigatórias ou limite) também invalida o execution_fingerprint
+	dp1 := validator.DefaultDocValidationPolicy()
+	dp2 := validator.DefaultDocValidationPolicy()
+	dp2.RequiredSections = []string{"Visão Geral", "Limitações"}
+	dp3 := validator.DefaultDocValidationPolicy()
+	dp3.MaxFileBytes = 128 * 1024
+	fpDoc1 := ComputeExternalExecutionFingerprintWithDocPolicy("inaomi", repoA, repA.BaseCommit, "inaomi-doc-001", []string{"docs/architecture.md"}, repA.PromptSHA256, validator.ProfileDocumentation, "", "", &dp1, "gemini-4-carbon-high", "N2", "10m0s", "accept-edits", repA.SpecFingerprint)
+	fpDoc2 := ComputeExternalExecutionFingerprintWithDocPolicy("inaomi", repoA, repA.BaseCommit, "inaomi-doc-001", []string{"docs/architecture.md"}, repA.PromptSHA256, validator.ProfileDocumentation, "", "", &dp2, "gemini-4-carbon-high", "N2", "10m0s", "accept-edits", repA.SpecFingerprint)
+	fpDoc3 := ComputeExternalExecutionFingerprintWithDocPolicy("inaomi", repoA, repA.BaseCommit, "inaomi-doc-001", []string{"docs/architecture.md"}, repA.PromptSHA256, validator.ProfileDocumentation, "", "", &dp3, "gemini-4-carbon-high", "N2", "10m0s", "accept-edits", repA.SpecFingerprint)
+	if fpDoc1 == fpDoc2 || fpDoc1 == fpDoc3 || fpDoc2 == fpDoc3 {
+		t.Fatalf("expected execution_fingerprint to change when DocValidationPolicy changes")
 	}
 }

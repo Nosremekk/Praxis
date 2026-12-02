@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	"praxis/internal/isolation"
 )
@@ -105,6 +106,11 @@ func Evaluate(baseline Baseline, audit AuditReport, candidateRun *TestRunSummary
 		case "HEURISTIC_ASSERTION_DROP":
 			comp.HeuristicWarnings = append(comp.HeuristicWarnings, f.Detail)
 			needsReview = true
+		default:
+			if strings.HasPrefix(f.Code, "DOC_") {
+				hasHardRejection = true
+				specificReasons = append(specificReasons, fmt.Sprintf("[%s] %s", f.Code, f.Detail))
+			}
 		}
 	}
 
@@ -251,7 +257,11 @@ func Evaluate(baseline Baseline, audit AuditReport, candidateRun *TestRunSummary
 		}
 	default:
 		comp.Verdict = VerdictApprovedTechnical
-		comp.Reasons = append(comp.Reasons, "independent validation passed with zero objective violations")
+		if baseline.Profile == ProfileDocumentation {
+			comp.Reasons = append(comp.Reasons, "independent documentation validation passed (structural integrity and file references verified; architectural accuracy and editorial approval require human review)")
+		} else {
+			comp.Reasons = append(comp.Reasons, "independent validation passed with zero objective violations")
+		}
 	}
 
 	return comp

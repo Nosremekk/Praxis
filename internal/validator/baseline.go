@@ -45,21 +45,22 @@ type TestSymbol struct {
 // Baseline registra o estado verificável do repositório antes de qualquer alteração do agente.
 // Deve ser armazenada fora do workspace gravável pelo agente.
 type Baseline struct {
-	ID                string             `json:"id"`
-	TaskID            string             `json:"task_id"`
-	ProjectID         string             `json:"project_id"`
-	Profile           ValidationProfile  `json:"profile,omitempty"`
-	BaseCommit        string             `json:"base_commit"`
-	RepoClean         bool               `json:"repo_clean"`
-	ProtectedManifest selfguard.Manifest `json:"protected_manifest"`
-	TestInventory     []TestSymbol       `json:"test_inventory"`
-	QualityFiles      map[string]string  `json:"quality_files"`
-	OfficialCommands  []string           `json:"official_commands"`
-	TestSummary       *TestRunSummary    `json:"test_summary,omitempty"`
-	ToolVersions      map[string]string  `json:"tool_versions"`
-	CapturedAt        time.Time          `json:"captured_at"`
-	Duration          time.Duration      `json:"duration"`
-	ContentHash       string             `json:"content_hash"`
+	ID                string               `json:"id"`
+	TaskID            string               `json:"task_id"`
+	ProjectID         string               `json:"project_id"`
+	Profile           ValidationProfile    `json:"profile,omitempty"`
+	DocPolicy         *DocValidationPolicy `json:"doc_policy,omitempty"`
+	BaseCommit        string               `json:"base_commit"`
+	RepoClean         bool                 `json:"repo_clean"`
+	ProtectedManifest selfguard.Manifest   `json:"protected_manifest"`
+	TestInventory     []TestSymbol         `json:"test_inventory"`
+	QualityFiles      map[string]string    `json:"quality_files"`
+	OfficialCommands  []string             `json:"official_commands"`
+	TestSummary       *TestRunSummary      `json:"test_summary,omitempty"`
+	ToolVersions      map[string]string    `json:"tool_versions"`
+	CapturedAt        time.Time            `json:"captured_at"`
+	Duration          time.Duration        `json:"duration"`
+	ContentHash       string               `json:"content_hash"`
 }
 
 // BaselineOptions configura a captura de baseline pré-tarefa.
@@ -67,6 +68,7 @@ type BaselineOptions struct {
 	TaskID            string
 	ProjectID         string
 	Profile           ValidationProfile // padrão: ProfileGo
+	DocPolicy         *DocValidationPolicy
 	RepoDir           string
 	PythonInterpreter string
 	PythonVenvDir     string
@@ -114,13 +116,18 @@ func CaptureBaseline(ctx context.Context, opts BaselineOptions) (Baseline, error
 
 	cmds := opts.OfficialCommands
 	if len(cmds) == 0 {
-		if profile == ProfilePython {
+		switch profile {
+		case ProfilePython:
 			fw := DetectPythonFramework(opts.RepoDir)
 			cmds = []string{
 				"python3 [syntax_ast]",
 				fmt.Sprintf("python3 [%s]", fw),
 			}
-		} else {
+		case ProfileDocumentation:
+			cmds = []string{
+				"praxis.doc.validate",
+			}
+		default:
 			cmds = []string{
 				"gofmt -l .",
 				"go vet ./...",
@@ -134,6 +141,9 @@ func CaptureBaseline(ctx context.Context, opts BaselineOptions) (Baseline, error
 	versions := map[string]string{
 		"go":  runtime.Version(),
 		"git": strings.TrimSpace(gitVer),
+	}
+	if profile == ProfileDocumentation {
+		versions["doc_profile"] = "markdown-only"
 	}
 	if profile == ProfilePython {
 		fw := opts.PythonFramework
@@ -153,12 +163,22 @@ func CaptureBaseline(ctx context.Context, opts BaselineOptions) (Baseline, error
 		}
 	}
 
+	var docPol *DocValidationPolicy
+	if profile == ProfileDocumentation {
+		p := DefaultDocValidationPolicy()
+		if opts.DocPolicy != nil {
+			p = NormalizeDocValidationPolicy(*opts.DocPolicy)
+		}
+		docPol = &p
+	}
+
 	now := time.Now().UTC()
 	b := Baseline{
 		ID:                fmt.Sprintf("base-%s-%d", opts.TaskID, now.UnixNano()),
 		TaskID:            opts.TaskID,
 		ProjectID:         opts.ProjectID,
 		Profile:           profile,
+		DocPolicy:         docPol,
 		BaseCommit:        strings.TrimSpace(commit),
 		RepoClean:         strings.TrimSpace(statusOut) == "",
 		ProtectedManifest: manifest,
@@ -333,6 +353,15 @@ func hashQualityFilesForProfile(profile ValidationProfile, rootDir string) (map[
 			"pyproject.toml", "pytest.ini", "setup.cfg", "setup.py", "tox.ini",
 			"conftest.py", "requirements.txt", "requirements-dev.txt", "requirements-test.txt",
 			"poetry.lock", "uv.lock", ".flake8", "ruff.toml", ".ruff.toml",
+		}
+	} else if profile == ProfileDocumentation {
+		candidates = []string{"Makefile", "AGENTS.md"}
+		if entries, err := os.ReadDir(absRoot); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() && strings.EqualFold(filepath.Ext(e.Name()), ".yyp") {
+					candidates = append(candidates, e.Name())
+				}
+			}
 		}
 	}
 	for _, rel := range candidates {

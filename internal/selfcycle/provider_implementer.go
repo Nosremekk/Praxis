@@ -1,6 +1,7 @@
 package selfcycle
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -418,9 +420,48 @@ func buildMetaFromOutcome(providerID, providerVersion, requestedMode, requestedM
 	return meta
 }
 
+// exportWorkspaceWithoutGit exporta a cópia descartável do workspace sem metadados .git.
+// Em repositórios/worktrees Git, exporta EXCLUSIVAMENTE arquivos rastreados (`git ls-files -z`),
+// impedindo vazamento de arquivos ignorados, não rastreados ou privados (ex.: projeto_contexto_gml.txt).
 func exportWorkspaceWithoutGit(srcRoot, dstRoot string) error {
 	var fileCount int
 	var totalBytes int64
+
+	// Se srcRoot for um repositório/worktree Git válido, usa git ls-files -z.
+	cmd := exec.Command("git", "ls-files", "-z")
+	cmd.Dir = srcRoot
+	if lsOut, err := cmd.Output(); err == nil {
+		for _, raw := range bytes.Split(lsOut, []byte{0}) {
+			if len(raw) == 0 {
+				continue
+			}
+			rel := filepath.FromSlash(string(raw))
+			if rel == ".git" || strings.HasPrefix(rel, ".git"+string(os.PathSeparator)) {
+				continue
+			}
+			if err := validateRelativeSyncPath(rel); err != nil {
+				return err
+			}
+			full := filepath.Join(srcRoot, rel)
+			info, err := os.Lstat(full)
+			if err != nil {
+				return err
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				continue
+			}
+			fileCount++
+			totalBytes += info.Size()
+			if fileCount > MaxSyncFiles || info.Size() > MaxSyncFileBytes || totalBytes > MaxSyncTotalBytes {
+				return fmt.Errorf("%w: export exceeds safety limits (files=%d, file_bytes=%d, total_bytes=%d)", ErrWorkspaceSyncViolation, fileCount, info.Size(), totalBytes)
+			}
+			if err := copyRegularFileSafe(full, filepath.Join(dstRoot, rel), info.Mode().Perm()); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	return filepath.WalkDir(srcRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err

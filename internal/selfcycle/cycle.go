@@ -84,6 +84,7 @@ type CycleRequest struct {
 	ValidatorProfile         validator.ValidationProfile
 	PythonVenvDir            string
 	PythonFramework          validator.PythonTestFramework
+	DocPolicy                validator.DocValidationPolicy
 	ProviderID               string
 	Implementer              ImplementerFunc
 	ProviderMetaRef          **provider.CLIExecutionMetadata
@@ -217,8 +218,11 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 		req.AllowedScope = []string{"internal/version/"}
 	}
 	toolID := "go.test"
-	if profile == validator.ProfilePython {
+	switch profile {
+	case validator.ProfilePython:
 		toolID = "python.test"
+	case validator.ProfileDocumentation:
+		toolID = "doc.validate"
 	}
 	if len(req.AuthorizedTools) == 0 {
 		req.AuthorizedTools = []string{"hash.sha256", "git.inspect", toolID, "exec.measure"}
@@ -325,10 +329,16 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 	_ = store.RecordEvent(ctx, claimed.ID, "started", "project self supervised cycle started")
 
 	// 4. Captura de baseline pré-tarefa fora da worktree do agente.
+	var docPolPtr *validator.DocValidationPolicy
+	if profile == validator.ProfileDocumentation {
+		p := validator.NormalizeDocValidationPolicy(req.DocPolicy)
+		docPolPtr = &p
+	}
 	baseline, err := validator.CaptureBaseline(ctx, validator.BaselineOptions{
 		TaskID:          claimed.ID,
 		ProjectID:       gotProj.ID,
 		Profile:         profile,
+		DocPolicy:       docPolPtr,
 		RepoDir:         gotProj.RootPath,
 		PythonVenvDir:   req.PythonVenvDir,
 		PythonFramework: req.PythonFramework,
@@ -390,6 +400,8 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 		RunRace:           req.RunRace && profile == validator.ProfileGo,
 		PythonVenvDir:     req.PythonVenvDir,
 		PythonFramework:   req.PythonFramework,
+		BaseCommit:        baseline.BaseCommit,
+		DocPolicy:         req.DocPolicy,
 	})
 	valDur := time.Since(valStart)
 	if runErr == nil {
@@ -583,12 +595,26 @@ func fileSHA256(path string) (string, error) {
 }
 
 // validateCyclePathBoundaries impede sobreposição entre repositório alvo, supervisor,
-// diretório de worktrees descartáveis e diretório de evidências.
+// diretório de worktrees descartáveis e diretório de evidências (resolvendo symlinks
+// para caminhos canônicos sempre que possível).
 func validateCyclePathBoundaries(supervisorRoot, targetRepo, worktreeBase, evidenceDir string) error {
-	absSup, _ := filepath.Abs(supervisorRoot)
-	absTarget, _ := filepath.Abs(targetRepo)
-	absWT, _ := filepath.Abs(worktreeBase)
-	absEv, _ := filepath.Abs(evidenceDir)
+	canon := func(p string) string {
+		if strings.TrimSpace(p) == "" {
+			return ""
+		}
+		abs, err := filepath.Abs(strings.TrimSpace(p))
+		if err != nil {
+			return filepath.Clean(p)
+		}
+		if realP, err := filepath.EvalSymlinks(abs); err == nil {
+			return filepath.Clean(realP)
+		}
+		return filepath.Clean(abs)
+	}
+	absSup := canon(supervisorRoot)
+	absTarget := canon(targetRepo)
+	absWT := canon(worktreeBase)
+	absEv := canon(evidenceDir)
 
 	overlaps := func(parent, child string) bool {
 		if parent == "" || child == "" {

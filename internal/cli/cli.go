@@ -133,6 +133,8 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return runSelfContribute(subargs, stdout, stderr)
 	case "contribute":
 		return runContribute(subargs, stdout, stderr)
+	case "inventory":
+		return runInventory(subargs, stdout, stderr)
 	case "self-revalidate":
 		return runSelfRevalidate(subargs, stdout, stderr)
 	case "self-promote":

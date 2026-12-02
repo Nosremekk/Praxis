@@ -27,6 +27,7 @@ type ExternalContributionReport struct {
 	Mode                                string                             `json:"mode"` // "dry_run" ou "real_supervised"
 	ProjectID                           string                             `json:"project_id"`
 	TargetRepo                          string                             `json:"target_repo"`
+	TargetRepoCanonical                 string                             `json:"target_repo_canonical,omitempty"`
 	SupervisorRoot                      string                             `json:"supervisor_root"`
 	BaseCommit                          string                             `json:"base_commit,omitempty"`
 	TaskID                              string                             `json:"task_id"`
@@ -34,6 +35,7 @@ type ExternalContributionReport struct {
 	AuthLevel                           string                             `json:"auth_level"`
 	AllowedScope                        []string                           `json:"allowed_scope"`
 	ValidatorProfile                    validator.ValidationProfile        `json:"validator_profile"`
+	DocPolicy                           *validator.DocValidationPolicy     `json:"doc_policy,omitempty"`
 	PythonInterpreter                   string                             `json:"python_interpreter,omitempty"`
 	PythonFramework                     validator.PythonTestFramework      `json:"python_framework,omitempty"`
 	PythonVenvDir                       string                             `json:"python_venv_dir,omitempty"`
@@ -88,21 +90,41 @@ func ComputeExternalExecutionFingerprint(
 	profile validator.ValidationProfile,
 	pythonVenv, pythonFW, model, authLevel, timeoutStr, execMode, specFP string,
 ) string {
+	return ComputeExternalExecutionFingerprintWithDocPolicy(
+		projectID, targetRepo, baseCommit, taskID,
+		allowedScope, promptSHA256, profile,
+		pythonVenv, pythonFW, nil,
+		model, authLevel, timeoutStr, execMode, specFP,
+	)
+}
+
+// ComputeExternalExecutionFingerprintWithDocPolicy estende ComputeExternalExecutionFingerprint
+// vinculando também a política documental (seções obrigatórias, extensões e limites) quando ativa.
+func ComputeExternalExecutionFingerprintWithDocPolicy(
+	projectID, targetRepo, baseCommit, taskID string,
+	allowedScope []string,
+	promptSHA256 string,
+	profile validator.ValidationProfile,
+	pythonVenv, pythonFW string,
+	docPolicy *validator.DocValidationPolicy,
+	model, authLevel, timeoutStr, execMode, specFP string,
+) string {
 	payload := struct {
-		Project   string                      `json:"project"`
-		Repo      string                      `json:"repo"`
-		Base      string                      `json:"base"`
-		Task      string                      `json:"task"`
-		Scope     []string                    `json:"scope"`
-		PromptSHA string                      `json:"prompt_sha"`
-		Profile   validator.ValidationProfile `json:"profile"`
-		Venv      string                      `json:"venv,omitempty"`
-		PyFW      string                      `json:"py_fw,omitempty"`
-		Model     string                      `json:"model"`
-		AuthLevel string                      `json:"auth_level"`
-		Timeout   string                      `json:"timeout"`
-		ExecMode  string                      `json:"exec_mode"`
-		SpecFP    string                      `json:"spec_fp"`
+		Project   string                         `json:"project"`
+		Repo      string                         `json:"repo"`
+		Base      string                         `json:"base"`
+		Task      string                         `json:"task"`
+		Scope     []string                       `json:"scope"`
+		PromptSHA string                         `json:"prompt_sha"`
+		Profile   validator.ValidationProfile    `json:"profile"`
+		Venv      string                         `json:"venv,omitempty"`
+		PyFW      string                         `json:"py_fw,omitempty"`
+		DocPolicy *validator.DocValidationPolicy `json:"doc_policy,omitempty"`
+		Model     string                         `json:"model"`
+		AuthLevel string                         `json:"auth_level"`
+		Timeout   string                         `json:"timeout"`
+		ExecMode  string                         `json:"exec_mode"`
+		SpecFP    string                         `json:"spec_fp"`
 	}{
 		Project:   projectID,
 		Repo:      filepath.Clean(targetRepo),
@@ -113,6 +135,7 @@ func ComputeExternalExecutionFingerprint(
 		Profile:   profile,
 		Venv:      pythonVenv,
 		PyFW:      pythonFW,
+		DocPolicy: docPolicy,
 		Model:     model,
 		AuthLevel: authLevel,
 		Timeout:   timeoutStr,
@@ -137,6 +160,8 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 		scopeCSV                string
 		promptFile              string
 		profileName             string
+		requiredSectionsCSV     string
+		docMaxBytes             int64
 		pythonVenvDir           string
 		pythonFramework         string
 		model                   string
@@ -163,7 +188,9 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&objective, "objective", "", "objetivo curto da tarefa")
 	fs.StringVar(&scopeCSV, "scope", "", "lista separada por vírgula de arquivos/prefixos autorizados (obrigatório)")
 	fs.StringVar(&promptFile, "prompt-file", "", "arquivo contendo o prompt autorizado (obrigatório)")
-	fs.StringVar(&profileName, "profile", "go", "perfil de validação independente: go ou python")
+	fs.StringVar(&profileName, "profile", "go", "perfil de validação independente: go, python ou documentation")
+	fs.StringVar(&requiredSectionsCSV, "required-sections", "", "seções Markdown obrigatórias separadas por vírgula (perfil documentation)")
+	fs.Int64Var(&docMaxBytes, "doc-max-bytes", 0, "limite máximo em bytes por arquivo Markdown (perfil documentation; padrão 512 KiB)")
 	fs.StringVar(&pythonVenvDir, "python-venv", "", "caminho absoluto do virtualenv Python montado :ro (opcional)")
 	fs.StringVar(&pythonFramework, "python-framework", "", "framework de testes Python explícito: unittest ou pytest (auto via config se vazio)")
 	fs.StringVar(&model, "model", selfContributeDefaultModel, "modelo explicitamente selecionado (sem substituição automática)")
@@ -233,9 +260,17 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 	ctx := context.Background()
 	absRepo, _ := filepath.Abs(strings.TrimSpace(repoDir))
 	absSup, _ := filepath.Abs(strings.TrimSpace(supervisorRoot))
+	canonRepo := absRepo
+	if realP, rErr := filepath.EvalSymlinks(absRepo); rErr == nil {
+		canonRepo = filepath.Clean(realP)
+	}
+	canonSup := absSup
+	if realP, rErr := filepath.EvalSymlinks(absSup); rErr == nil {
+		canonSup = filepath.Clean(realP)
+	}
 
 	baseCommit := "unknown"
-	if headOut, hErr := exec.CommandContext(ctx, "git", "-C", absRepo, "rev-parse", "HEAD").Output(); hErr == nil {
+	if headOut, hErr := exec.CommandContext(ctx, "git", "-C", canonRepo, "rev-parse", "HEAD").Output(); hErr == nil {
 		baseCommit = strings.TrimSpace(string(headOut))
 	}
 
@@ -276,8 +311,8 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 		})
 	}
 
-	// Protege tanto o repositório alvo principal quanto o supervisor Praxis contra mounts no container.
-	forbidden := []string{absRepo, absSup}
+	// Protege tanto o repositório alvo (caminho informado e canônico) quanto o supervisor Praxis contra mounts no container.
+	forbidden := []string{absRepo, canonRepo, absSup, canonSup}
 	limits := isolation.ResourceLimits{MemoryMB: memoryMB, PIDsMax: pidsMax, CPUs: cpus}
 	implTelemetry := &selfcycle.ImplementerTelemetry{}
 	implCfg := selfcycle.ProviderImplementerConfig{
@@ -325,9 +360,26 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	execFP := ComputeExternalExecutionFingerprint(
-		strings.TrimSpace(projectID), absRepo, baseCommit, strings.TrimSpace(taskID),
-		allowedScope, promptSHA, profile, strings.TrimSpace(pythonVenvDir), string(pyFW),
+	var docPolicy *validator.DocValidationPolicy
+	if profile == validator.ProfileDocumentation {
+		dp := validator.DefaultDocValidationPolicy()
+		if docMaxBytes > 0 {
+			dp.MaxFileBytes = docMaxBytes
+		}
+		if strings.TrimSpace(requiredSectionsCSV) != "" {
+			for _, sec := range strings.Split(requiredSectionsCSV, ",") {
+				if s := strings.TrimSpace(sec); s != "" {
+					dp.RequiredSections = append(dp.RequiredSections, s)
+				}
+			}
+		}
+		dp = validator.NormalizeDocValidationPolicy(dp)
+		docPolicy = &dp
+	}
+
+	execFP := ComputeExternalExecutionFingerprintWithDocPolicy(
+		strings.TrimSpace(projectID), canonRepo, baseCommit, strings.TrimSpace(taskID),
+		allowedScope, promptSHA, profile, strings.TrimSpace(pythonVenvDir), string(pyFW), docPolicy,
 		strings.TrimSpace(model), "N2", timeout.String(), selfContributeDefaultExecMode, confCheck.ConfigFingerprint,
 	)
 	contribAuth := EvaluateContributionAuthorization(
@@ -355,13 +407,15 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 		Mode:                     "real_supervised",
 		ProjectID:                strings.TrimSpace(projectID),
 		TargetRepo:               absRepo,
-		SupervisorRoot:           absSup,
+		TargetRepoCanonical:      canonRepo,
+		SupervisorRoot:           canonSup,
 		BaseCommit:               baseCommit,
 		TaskID:                   strings.TrimSpace(taskID),
 		Objective:                strings.TrimSpace(objective),
 		AuthLevel:                "N2",
 		AllowedScope:             allowedScope,
 		ValidatorProfile:         profile,
+		DocPolicy:                docPolicy,
 		PythonInterpreter:        pyInterp,
 		PythonFramework:          pyFW,
 		PythonVenvDir:            strings.TrimSpace(pythonVenvDir),
@@ -478,11 +532,15 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 	implCfg.Authority = auth
 	implCfg.Financial = finStatus
 
+	var docPolVal validator.DocValidationPolicy
+	if docPolicy != nil {
+		docPolVal = *docPolicy
+	}
 	isoProbe := isolation.Probe(ctx)
 	var capturedMeta *provider.CLIExecutionMetadata
 	cycleRes, cycleErr := selfcycle.RunCycle(ctx, selfcycle.CycleRequest{
-		SupervisorRoot:     absSup,
-		TargetRepoDir:      absRepo,
+		SupervisorRoot:     canonSup,
+		TargetRepoDir:      canonRepo,
 		ProjectID:          rep.ProjectID,
 		WorktreeBaseDir:    filepath.Join(tmpRoot, "worktrees"),
 		EvidenceDir:        filepath.Join(tmpRoot, "evidence"),
@@ -495,6 +553,7 @@ func runContribute(args []string, stdout, stderr io.Writer) int {
 		ValidatorProfile:   profile,
 		PythonVenvDir:      strings.TrimSpace(pythonVenvDir),
 		PythonFramework:    pyFW,
+		DocPolicy:          docPolVal,
 		ProviderID:         implCfg.ProviderID,
 		Implementer:        selfcycle.NewProviderImplementer(implCfg, &capturedMeta),
 		ProviderMetaRef:    &capturedMeta,
@@ -556,11 +615,11 @@ func writeContributeHelp(w io.Writer) {
   praxis contribute [opções]
 
 Prepara ou executa uma contribuição supervisionada (N2) em um projeto Git externo
-autorizado (Go ou Python) via PodmanRootlessBackend, com validação independente
-em Bubblewrap, proteção do supervisor Praxis e aprovação humana obrigatória.
+autorizado (Go, Python ou documentação) via PodmanRootlessBackend, com validação
+independente, proteção do supervisor Praxis e aprovação humana obrigatória.
 
 Opções obrigatórias:
-  -project <id>                     Identificador do projeto alvo (ex.: lectoria)
+  -project <id>                     Identificador do projeto alvo (ex.: inaomi, lectoria)
   -repo <dir>                       Caminho do repositório Git alvo
   -task-id <id>                     Identificador único da tarefa
   -scope <csv>                      Arquivos/prefixos autorizados
@@ -569,7 +628,9 @@ Opções obrigatórias:
 Opções principais:
   -supervisor-root <dir>            Repositório supervisor Praxis protegido pelo SelfGuard (padrão: .)
   -objective <texto>                Objetivo curto da tarefa
-  -profile <go|python>              Perfil de validação independente (padrão: go)
+  -profile <go|python|documentation> Perfil de validação independente (padrão: go)
+  -required-sections <csv>          Seções Markdown obrigatórias (perfil documentation)
+  -doc-max-bytes <int>              Limite máximo por arquivo Markdown em bytes (perfil documentation)
   -python-venv <dir>                Virtualenv Python somente leitura (perfil python)
   -python-framework <unittest|pytest> Framework de testes Python explícito
   -model <id>                       Modelo selecionado (padrão: gemini-4-hydrogen-low)

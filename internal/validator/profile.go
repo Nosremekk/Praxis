@@ -13,8 +13,9 @@ import (
 type ValidationProfile string
 
 const (
-	ProfileGo     ValidationProfile = "go"
-	ProfilePython ValidationProfile = "python"
+	ProfileGo            ValidationProfile = "go"
+	ProfilePython        ValidationProfile = "python"
+	ProfileDocumentation ValidationProfile = "documentation"
 )
 
 // PythonTestFramework especifica explicitamente o framework de testes Python autorizado.
@@ -42,6 +43,8 @@ func NormalizeProfile(p ValidationProfile) (ValidationProfile, error) {
 		return ProfileGo, nil
 	case ProfilePython:
 		return ProfilePython, nil
+	case ProfileDocumentation:
+		return ProfileDocumentation, nil
 	default:
 		return "", fmt.Errorf("%w: %q", ErrUnsupportedProfile, p)
 	}
@@ -63,6 +66,9 @@ func InspectTestsForProfile(ctx context.Context, profile ValidationProfile, root
 			return nil, nil, err
 		}
 		return res.ToTestSymbols(), res.SyntaxErrors, nil
+	case ProfileDocumentation:
+		// Perfil documental não compila nem executa testes de código do projeto alvo.
+		return nil, nil, nil
 	default:
 		return nil, nil, fmt.Errorf("%w: %q", ErrUnsupportedProfile, p)
 	}

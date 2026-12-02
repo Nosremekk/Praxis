@@ -76,8 +76,8 @@ func AuditCandidate(ctx context.Context, baseline Baseline, candidateDir string,
 		}
 	}
 
-	// 2. Arquivos não rastreados relevantes.
-	statusOut, err := runGitOut(ctx, candidateDir, "status", "--porcelain")
+	// 2. Arquivos não rastreados relevantes (-uall expande diretórios novos como docs/).
+	statusOut, err := runGitOut(ctx, candidateDir, "status", "--porcelain", "-uall")
 	if err != nil {
 		return AuditReport{}, fmt.Errorf("git status: %w", err)
 	}
@@ -238,6 +238,27 @@ func AuditCandidate(ctx context.Context, baseline Baseline, candidateDir string,
 		}
 	}
 
+	// 6b. Validação documental determinística contra a baseline autorizada quando perfil == documentation.
+	if profile == ProfileDocumentation {
+		var nonDeleted []string
+		seenNonDel := make(map[string]struct{})
+		for _, list := range [][]string{rep.AddedFiles, rep.ModifiedFiles, rep.UntrackedFiles} {
+			for _, f := range list {
+				if _, ok := seenNonDel[f]; !ok {
+					seenNonDel[f] = struct{}{}
+					nonDeleted = append(nonDeleted, f)
+				}
+			}
+		}
+		sort.Strings(nonDeleted)
+		docPol := DefaultDocValidationPolicy()
+		if baseline.DocPolicy != nil {
+			docPol = NormalizeDocValidationPolicy(*baseline.DocPolicy)
+		}
+		_, docFindings := ValidateDocumentationFilesAgainstBaseline(ctx, candidateDir, baseline.BaseCommit, nonDeleted, rep.DeletedFiles, docPol)
+		rep.Findings = append(rep.Findings, docFindings...)
+	}
+
 	// 7. Identidade criptográfica exata do candidato (para invalidar alterações pós-validação).
 	candHash, err := ComputeCandidateHash(ctx, candidateDir, baseline.BaseCommit)
 	if err != nil {
@@ -251,7 +272,7 @@ func AuditCandidate(ctx context.Context, baseline Baseline, candidateDir string,
 // ComputeCandidateHash calcula um SHA-256 determinístico vinculando commit base,
 // git status, git diff e conteúdo de arquivos não rastreados do candidato.
 func ComputeCandidateHash(ctx context.Context, candidateDir, baseCommit string) (string, error) {
-	statusOut, err := runGitOut(ctx, candidateDir, "status", "--porcelain")
+	statusOut, err := runGitOut(ctx, candidateDir, "status", "--porcelain", "-uall")
 	if err != nil {
 		return "", err
 	}

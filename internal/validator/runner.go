@@ -72,6 +72,7 @@ type TestRunSummary struct {
 	Duration                    time.Duration           `json:"duration"`
 	Commands                    []CommandOutcome        `json:"commands,omitempty"`
 	StreamResult                *StreamParseResult      `json:"stream_result,omitempty"`
+	DocStats                    *DocValidationStats     `json:"doc_stats,omitempty"`
 }
 
 // RunOptions configura a execução independente de comandos oficiais no candidato.
@@ -85,6 +86,8 @@ type RunOptions struct {
 	RunRace           bool
 	PythonVenvDir     string              // opcional (perfil Python): virtualenv autorizado montado :ro
 	PythonFramework   PythonTestFramework // opcional (perfil Python): unittest ou pytest (auto via config se vazio)
+	BaseCommit        string              // opcional (perfil documentation): commit base para diff
+	DocPolicy         DocValidationPolicy // opcional (perfil documentation): política documental do supervisor
 }
 
 // RunOfficialValidation executa comandos oficiais definidos pela política do supervisor
@@ -100,6 +103,22 @@ func RunOfficialValidation(ctx context.Context, candidateDir string, opts RunOpt
 	}
 	if opts.MaxOutputBytes <= 0 {
 		opts.MaxOutputBytes = tools.DefaultMaxOutputBytes
+	}
+
+	profile, err := NormalizeProfile(opts.Profile)
+	if err != nil {
+		return TestRunSummary{
+			FormatStatus: CheckNotExecuted,
+			VetStatus:    CheckNotExecuted,
+			TestStatus:   CheckNotExecuted,
+			RaceStatus:   CheckNotExecuted,
+			BuildStatus:  CheckNotExecuted,
+			ExitCode:     -1,
+		}, err
+	}
+	// Perfil documentation é puramente determinístico em processo (zero execução de código do projeto alvo).
+	if profile == ProfileDocumentation {
+		return runDocumentationValidation(ctx, candidateDir, opts)
 	}
 
 	var probe isolation.ProbeReport
@@ -119,17 +138,6 @@ func RunOfficialValidation(ctx context.Context, candidateDir string, opts RunOpt
 		}, err
 	}
 
-	profile, err := NormalizeProfile(opts.Profile)
-	if err != nil {
-		return TestRunSummary{
-			FormatStatus: CheckNotExecuted,
-			VetStatus:    CheckNotExecuted,
-			TestStatus:   CheckNotExecuted,
-			RaceStatus:   CheckNotExecuted,
-			BuildStatus:  CheckNotExecuted,
-			ExitCode:     -1,
-		}, err
-	}
 	if profile == ProfilePython {
 		return runPythonValidation(ctx, candidateDir, opts, probe)
 	}
