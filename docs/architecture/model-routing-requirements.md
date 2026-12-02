@@ -38,3 +38,16 @@
 - **Integração futura do Codex como fornecedor independente:** suportar múltiplos fornecedores agnósticos (ex.: Antigravity CLI e Codex) por trás da mesma interface `Provider` e dos mesmos gates de confinamento e validação.
 - **Gerenciamento separado de grupos de cotas:** isolar o acompanhamento de cota e janelas de renovação por fornecedor e por grupo/família de modelos (quando aplicável), registrando estado `desconhecido` sempre que o fornecedor não expuser telemetria confiável.
 - **Proibição absoluta de fallback pago não autorizado:** jamais ativar chaves de API pagas (`GEMINI_API_KEY`, `OPENAI_API_KEY`, Vertex AI/ADC ou `useG1Credits=true`) nem alternar silenciosamente para rotas faturadas por uso quando um grupo de cota estiver esgotado ou indisponível. O comportamento padrão permanece estritamente *fail-closed*.
+
+---
+
+## 5. Recuperação Determinística Antes de Nova Inferência
+
+- **Prioridade determinística sobre re-execução de IA:** antes de solicitar qualquer nova inferência a um modelo de IA após uma falha, o futuro orquestrador inteligente deverá avaliar deterministicamente se a falha pode ser resolvida por:
+  1. **Revalidação** do candidato existente sobre baseline corrigida;
+  2. **Correção de infraestrutura** (ambiente, sandbox, container, limites);
+  3. **Recuperação de artefatos** preservados com verificação de integridade (manifesto e hash de diff);
+  4. **Reexecução de ferramentas determinísticas** (`gofmt`, `go vet`, `go test`, `go build`);
+  5. **Retomada de etapa interrompida** sem descartar trabalho válido já produzido.
+- **Critério estrito para nova inferência:** somente solicitar nova inferência quando houver necessidade comprovada de novo trabalho semântico ou de implementação (ex.: defeito lógico no código produzido ou conflito não resolvível deterministicamente).
+- **Sem retries automáticos nesta fase:** o mecanismo atual (`praxis self-revalidate`) exige autorização explícita do proprietário e preserva integralmente o histórico e o veredito anterior.
