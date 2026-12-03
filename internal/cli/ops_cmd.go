@@ -474,6 +474,13 @@ func runSchedule(args []string, appPaths config.AppPaths, dbPath string, stdout,
 		win := cfg.EvaluateWindow(now, 0)
 		tasks, _ := store.List(ctx)
 		quotas, _ := store.LatestQuotaObservations(ctx, "")
+		catalog, _ := store.ListModels(ctx, "", false)
+		modelQuotaGroup := make(map[string]string, len(catalog))
+		for _, cm := range catalog {
+			if cm.QuotaGroup != "" {
+				modelQuotaGroup[cm.ModelID] = cm.QuotaGroup
+			}
+		}
 		var grant *scheduler.OperationalGrant
 		if strings.TrimSpace(grantID) != "" {
 			if g, ok, _ := store.GetGrant(ctx, grantID); ok {
@@ -511,7 +518,11 @@ func runSchedule(args []string, appPaths config.AppPaths, dbPath string, stdout,
 					continue
 				}
 				if len(quotas) > 0 {
-					qg := scheduler.EvaluateQuotaGate(now, quotas[0].QuotaGroup, quotas, 15*time.Minute, cfg.MinimumQuotaRemainingPercent, cfg.MinQuotaPollInterval)
+					qGroup := modelQuotaGroup[t.RequestedModel]
+					if qGroup == "" {
+						qGroup = quotas[0].QuotaGroup
+					}
+					qg := scheduler.EvaluateQuotaGate(now, qGroup, quotas, 15*time.Minute, cfg.MinimumQuotaRemainingPercent, cfg.MinQuotaPollInterval)
 					if !qg.Allowed {
 						evals = append(evals, taskEval{TaskID: t.ID, Kind: string(t.Kind), Eligible: false, Reason: qg.Reason})
 						continue
@@ -608,6 +619,9 @@ func runReport(args []string, dbPath string, stdout, stderr io.Writer) int {
 			}
 			if t.Kind == task.KindDeterministic && t.State == task.StateSucceeded {
 				rep.DeterministicTasks++
+				if t.Result != nil && t.Result.Duration > 0 {
+					totalDurMS += t.Result.Duration.Milliseconds()
+				}
 			}
 			if t.State == task.StateAwaitingApproval {
 				rep.CandidatesApproved++

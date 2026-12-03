@@ -219,9 +219,10 @@ Praxis currently integrates with the **Antigravity CLI** (`agy 1.5.22`) over its
 - Modular Go foundation, SQLite persistence (migrations v1–v6), XDG persistent directories, Podman/Bubblewrap isolation, independent Go/Python/documentation validators, deterministic inventory, persistent project/task registry, operational queue (`praxis queue`), reusable deterministic tool catalog (`praxis tool`), per-project deterministic `ToolCache` with working-tree digest invalidation, provider-agnostic `ContextBuilder`, dynamic model/quota catalog (`praxis provider|model|quota`), deterministic `T0`–`T4` task classifier & model selector (`internal/selector`), DAG planner, 9 deterministic templates, automatic `PromptBuilder`, transactional plan materialization (`praxis plan`), revocable operational grants (`praxis grant`), midnight-crossing scheduler (`praxis schedule`), provider binary integrity guard, controlled N4 local-only integration lineage, consolidated daily reports (`praxis report`), first supervised self-contribution, and first supervised external contribution.
 
 ### Planned
-- **3.0:** Experimental deployment on a 4 GB RAM Linux VPS (`systemd`/cgroups v2).
+- **3.0:** Experimental deployment on a 4 GB RAM Linux VPS (`systemd`/cgroups v2) — preparation checklist in [`docs/operations/vps-ubuntu2404-checklist.md`](docs/operations/vps-ubuntu2404-checklist.md).
 - **3.1:** Private web interface for queues, diffs, reports, and human approvals.
 - **3.2:** First supervised recurring overnight routine.
+- **4.0:** **Praxis Skills & Project Health** — extensible library of reusable engineering skills (coverage, mutation, SAST, complexity, dead code, benchmarks, architecture) with mandatory per-project health baselines, before/after comparison, explicit `passed|failed|unavailable|not_applicable|not_executed` states, and protected quality gates.
 
 See [`docs/roadmap.md`](docs/roadmap.md) for details.
 

@@ -56,4 +56,52 @@ flowchart LR
 - Interface web leve e privada (loopback + VPN/túnel) para acompanhar fila, diffs, relatórios de validação e aprovações humanas.
 
 ### Fase 3.2 — Primeira Rotina Noturna Supervisionada `[PLANEJADA]`
-- Execução recorrente de manutenção/documentação/testes supervisionados em projetos autorizados (incluindo retomada do Lectoria/Python), com promoção sempre condicionada à aprovação humana explícita.
+- Execução recorrente de manutenção/documentação/testes supervisionados em projetos autorizados (incluindo retomada do Lectoria/Python), com promoção sempre condicionada à aprovação humana explícita (ou concessão N4 explicitamente autorizada em projetos elegíveis).
+
+---
+
+## Evolução Arquitetural Futura — Praxis Skills e Project Health
+
+### Fase 4.0 — Biblioteca Extensível de Skills de Engenharia e Saúde Técnica (`Praxis Skills & Project Health`) `[PROPOSTA / DOCUMENTADA]`
+
+Objetivo: transformar procedimentos recorrentes de engenharia de software em **skills reutilizáveis**, determinísticas sempre que possível, elevando precisão, garantindo baselines objetivas de saúde técnica e reduzindo a necessidade de inferências de IA. A intenção é que o próprio Praxis participe posteriormente da implementação supervisionada dessas skills.
+
+#### Separação Arquitetural: Ferramentas vs. Skills Compostas
+- **Ferramenta individual (`internal/tools`):** operação atômica determinística (ex.: `go.symbols`, `git.diff.summary`, `doc.references`).
+- **Skill composta (`Praxis Skill`):** procedimento versionado que combina uma ou mais ferramentas determinísticas, regras de interpretação, critérios de aceite e, **somente quando indispensável**, síntese assistida por IA sobre saídas estruturadas e compactas.
+- **Metadados obrigatórios de cada Skill:** identificador único, versão semântica, schemas de entrada/saída, nível mínimo de autorização e permissões, dependências de ferramentas locais, limites de recursos/tempo, suíte de testes independentes, proveniência, critérios de aceite e estratégia de cache determinístico.
+
+#### Domínios Previstos na Biblioteca (16 capacidades)
+1. Cobertura de testes.
+2. Testes de mutação.
+3. Testes de regressão.
+4. Testes unitários e de integração.
+5. Testes E2E.
+6. Análise de dependências.
+7. Vulnerabilidades conhecidas.
+8. Tamanho de módulos e arquivos.
+9. Complexidade ciclomática e cognitiva.
+10. Duplicação de código.
+11. Dependências circulares.
+12. Análise estática de segurança (SAST).
+13. Detecção de código morto.
+14. Benchmarks e profiling.
+15. Consumo de CPU e memória.
+16. Análise arquitetural e fronteiras de módulos.
+
+#### 10 Objetivos Arquiteturais Obrigatórios
+1. **Baseline obrigatória de saúde técnica** registrada para cada projeto cadastrado.
+2. **Descoberta automática** das ferramentas locais compatíveis já instaladas (sem jamais instalar ferramentas automaticamente).
+3. **Avaliação incremental** executada por contribuição.
+4. **Comparação determinística antes/depois** vinculada à baseline Git.
+5. **Quality gates específicos por projeto** protegidos contra alteração não autorizada.
+6. **Auditorias periódicas mais abrangentes** agendáveis fora do caminho crítico de cada tarefa.
+7. **Integração com validação independente e promoção N4** (bloqueando promoção se um quality gate falhar).
+8. **Reutilização de skills entre projetos** heterogêneos (Go, Python, GameMaker, etc.).
+9. **Proposição de novas skills por agentes**, obrigatoriamente sujeita a revisão humana e validação independente (mesmo fluxo de 6 estágios sem auto-instalação).
+10. **Saídas estruturadas e compactas** preparadas para consumo pelos modelos de IA, evitando leitura exploratória bruta.
+
+#### Rigor Epistemológico e Integridade de Métricas
+- **Estados explícitos obrigatórios:** toda execução de skill deve registrar exatamente `passed`, `failed`, `unavailable`, `not_applicable` ou `not_executed`.
+- **Indisponibilidade ≠ sucesso:** ausência de binário/ferramenta local nunca pode ser convertida em aprovação silenciosa.
+- **Proteção contra adulteração:** é estritamente proibida manipulação de métricas, enfraquecimento de testes, alteração não autorizada de quality gates ou instalação automática de binários/pacotes externos.
