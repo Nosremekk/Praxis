@@ -57,6 +57,11 @@ type QueueRealPreflightPlan struct {
 	ExecutionMode              string                          `json:"execution_mode"`
 	GrantID                    string                          `json:"grant_id,omitempty"`
 	GrantHash                  string                          `json:"grant_hash,omitempty"`
+	GrantBudgetUsed            int                             `json:"grant_budget_used"`
+	GrantBudgetLimit           int                             `json:"grant_budget_limit,omitempty"`
+	WindowKey                  string                          `json:"window_key,omitempty"`
+	WindowBudgetUsed           int                             `json:"window_budget_used"`
+	WindowBudgetLimit          int                             `json:"window_budget_limit,omitempty"`
 	BaseCommit                 string                          `json:"base_commit"`
 	DedicatedHomeDir           string                          `json:"dedicated_home_dir,omitempty"`
 	Backend                    isolation.BackendKind           `json:"backend"`
@@ -248,10 +253,11 @@ func prepareRealQueueExecution(
 		}
 	}
 
-	// 4. Verifica cotas observadas do grupo do modelo selecionado.
+	// 4. Verifica cotas observadas do grupo do modelo selecionado e disponibilidade de orçamento
+	// (concessão individual + janela operacional) somente leitura para antecipar bloqueios já no -dry-run.
+	schedCfg, _, _ := store.GetScheduleConfig(ctx)
 	quotas, _ := store.LatestQuotaObservations(ctx, "antigravity-cli")
 	if len(quotas) > 0 {
-		schedCfg, _, _ := store.GetScheduleConfig(ctx)
 		qGroup := ""
 		if cm, ok, _ := store.GetModel(ctx, "antigravity-cli", effectiveModel); ok && cm.QuotaGroup != "" {
 			qGroup = cm.QuotaGroup
@@ -261,6 +267,21 @@ func prepareRealQueueExecution(
 			if !qg.Allowed {
 				blocking = append(blocking, fmt.Sprintf("cota insuficiente/inválida: %s", qg.Reason))
 			}
+		}
+	}
+	winEval := schedCfg.EvaluateWindow(now, 0)
+	winKey := winEval.WindowKey
+	if winKey == "" {
+		winKey = "supervised-" + now.Format("2006-01-02")
+	}
+	var grantUsed, winUsed, grantLimit int
+	winLimit := schedCfg.MaxAICalls
+	if grant != nil {
+		grantLimit = grant.MaxRealAICalls
+		var bErr error
+		grantUsed, winUsed, bErr = store.CheckBudgetAvailability(ctx, grant.ID, winKey, grant.MaxRealAICalls, schedCfg.MaxAICalls)
+		if bErr != nil {
+			blocking = append(blocking, fmt.Sprintf("orçamento esgotado: %v", bErr))
 		}
 	}
 
@@ -398,6 +419,11 @@ func prepareRealQueueExecution(
 		ProjectID:                  proj.ID,
 		ExecutionMode:              mode,
 		GrantID:                    opts.GrantID,
+		GrantBudgetUsed:            grantUsed,
+		GrantBudgetLimit:           grantLimit,
+		WindowKey:                  winKey,
+		WindowBudgetUsed:           winUsed,
+		WindowBudgetLimit:          winLimit,
 		BaseCommit:                 baseCommit,
 		DedicatedHomeDir:           validHome,
 		Backend:                    backend.Kind(),

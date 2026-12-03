@@ -475,3 +475,74 @@ func TestPhase2521_ToolCancellationAndWriteFailurePreserveDiagnostics(t *testing
 		t.Fatalf("expected failure_stage=workspace_sync in diagnostic, got %s", string(rawDiag))
 	}
 }
+
+func TestPhase2521_DryRunAnticipatesWindowAndGrantBudgetExhaustion(t *testing.T) {
+	promptBody := "[TRUSTED] Doc task\n"
+	ctx, store, appPaths, supRoot, proj, claimed, ctxBundle, opts := setupPhase2521Env(
+		t, "task-budget-dryrun", promptBody, nil, 1,
+	)
+	opts.DryRun = true
+	opts.BackendOverride = &fakePhase2521Backend{agyVersion: "1.5.23"}
+
+	// Simula 1 chamada já consumida na mesma janela sob OUTRA concessão (ex.: grant-old).
+	schedCfg, _, _ := store.GetScheduleConfig(ctx)
+	winKey := schedCfg.EvaluateWindow(opts.Now, 0).WindowKey
+	if _, err := store.ReserveBudgetSlot(ctx, scheduler.BudgetReservation{
+		GrantID:    "grant-old",
+		WindowKey:  winKey,
+		TaskID:     "prev-task",
+		ProviderID: "antigravity-cli",
+		ModelID:    "gemini-4-carbon-high",
+		ReservedAt: opts.Now.Add(-5 * time.Minute),
+	}, 1, 1); err != nil {
+		t.Fatalf("seed window reservation: %v", err)
+	}
+
+	// 1. Concessão nova (grant-2521: 0/1), mas janela esgotada (1/1) -> dry-run DEVE antecipar o bloqueio!
+	pre, _, _, _, _, _ := prepareRealQueueExecution(ctx, store, appPaths, supRoot, proj, &claimed, validator.ProfileDocumentation, ctxBundle, "gemini-4-carbon-high", opts)
+	if pre.GrantBudgetUsed != 0 || pre.GrantBudgetLimit != 1 || pre.WindowBudgetUsed != 1 || pre.WindowBudgetLimit != 1 {
+		t.Fatalf("unexpected preflight budget counts: grant=%d/%d window=%d/%d",
+			pre.GrantBudgetUsed, pre.GrantBudgetLimit, pre.WindowBudgetUsed, pre.WindowBudgetLimit)
+	}
+	if !strings.Contains(strings.Join(pre.BlockingReasons, ";"), "reached max_ai_calls (1/1)") {
+		t.Fatalf("expected dry-run to anticipate window budget exhaustion, got blocking=%v", pre.BlockingReasons)
+	}
+	if pre.ReadyForExecution {
+		t.Fatalf("dry-run must not report ReadyForExecution=true when window budget is exhausted")
+	}
+	if resList, _ := store.ListReservations(ctx, ""); len(resList) != 1 {
+		t.Fatalf("dry-run must not create any new budget reservation, got %d", len(resList))
+	}
+
+	// 2. Aumentando o teto da janela para 2 (preservando a reserva anterior 1/2), o bloqueio da janela desaparece!
+	schedCfg.MaxAICalls = 2
+	if err := store.SaveScheduleConfig(ctx, schedCfg); err != nil {
+		t.Fatalf("update schedule max_ai_calls: %v", err)
+	}
+	pre2, _, _, _, _, _ := prepareRealQueueExecution(ctx, store, appPaths, supRoot, proj, &claimed, validator.ProfileDocumentation, ctxBundle, "gemini-4-carbon-high", opts)
+	if strings.Contains(strings.Join(pre2.BlockingReasons, ";"), "orçamento esgotado") {
+		t.Fatalf("expected no budget exhaustion with grant=0/1 and window=1/2, got %v", pre2.BlockingReasons)
+	}
+	if pre2.WindowBudgetUsed != 1 || pre2.WindowBudgetLimit != 2 || pre2.GrantBudgetUsed != 0 || pre2.GrantBudgetLimit != 1 {
+		t.Fatalf("unexpected updated preflight budget counts: grant=%d/%d window=%d/%d",
+			pre2.GrantBudgetUsed, pre2.GrantBudgetLimit, pre2.WindowBudgetUsed, pre2.WindowBudgetLimit)
+	}
+
+	// 3. Se a própria concessão atingir 1/1 (mesmo com janela 2/3), dry-run DEVE antecipar bloqueio da concessão!
+	schedCfg.MaxAICalls = 3
+	_ = store.SaveScheduleConfig(ctx, schedCfg)
+	if _, err := store.ReserveBudgetSlot(ctx, scheduler.BudgetReservation{
+		GrantID:    "grant-2521",
+		WindowKey:  winKey,
+		TaskID:     "prev-task-2",
+		ProviderID: "antigravity-cli",
+		ModelID:    "gemini-4-carbon-high",
+		ReservedAt: opts.Now.Add(-2 * time.Minute),
+	}, 1, 3); err != nil {
+		t.Fatalf("seed grant reservation: %v", err)
+	}
+	pre3, _, _, _, _, _ := prepareRealQueueExecution(ctx, store, appPaths, supRoot, proj, &claimed, validator.ProfileDocumentation, ctxBundle, "gemini-4-carbon-high", opts)
+	if !strings.Contains(strings.Join(pre3.BlockingReasons, ";"), "reached max_real_ai_calls (1/1)") {
+		t.Fatalf("expected dry-run to anticipate grant budget exhaustion, got blocking=%v", pre3.BlockingReasons)
+	}
+}

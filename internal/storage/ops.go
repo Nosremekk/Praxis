@@ -116,6 +116,43 @@ func (s *SQLiteStore) RevokeGrant(ctx context.Context, grantID, reason string, n
 
 // --- Atomic Budget Reservations ---
 
+// CheckBudgetAvailability verifica deterministicamente (somente leitura, sem criar reserva)
+// se há orçamento disponível tanto na concessão individual (grant_id) quanto na janela operacional
+// (window_key), aplicando exatamente a mesma contabilização de ReserveBudgetSlot.
+func (s *SQLiteStore) CheckBudgetAvailability(
+	ctx context.Context,
+	grantID string,
+	windowKey string,
+	grantMaxCalls int,
+	windowMaxCalls int,
+) (grantUsed int, windowUsed int, err error) {
+	if grantID != "" && grantMaxCalls >= 0 {
+		if err := s.db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM budget_reservations
+			WHERE grant_id = ? AND state IN ('reserved', 'confirmed_consumed', 'uncertain_consumed')
+		`, grantID).Scan(&grantUsed); err != nil {
+			return 0, 0, err
+		}
+		if grantUsed >= grantMaxCalls {
+			return grantUsed, 0, fmt.Errorf("%w: grant %q reached max_real_ai_calls (%d/%d)",
+				scheduler.ErrBudgetExhausted, grantID, grantUsed, grantMaxCalls)
+		}
+	}
+	if windowKey != "" && windowMaxCalls >= 0 {
+		if err := s.db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM budget_reservations
+			WHERE window_key = ? AND state IN ('reserved', 'confirmed_consumed', 'uncertain_consumed')
+		`, windowKey).Scan(&windowUsed); err != nil {
+			return grantUsed, 0, err
+		}
+		if windowUsed >= windowMaxCalls {
+			return grantUsed, windowUsed, fmt.Errorf("%w: window %q reached max_ai_calls (%d/%d)",
+				scheduler.ErrBudgetExhausted, windowKey, windowUsed, windowMaxCalls)
+		}
+	}
+	return grantUsed, windowUsed, nil
+}
+
 // ReserveBudgetSlot reserva atomicamente uma unidade do orçamento de chamadas de IA
 // (contabilizando reservas ativas, consumos confirmados E consumos incertos).
 func (s *SQLiteStore) ReserveBudgetSlot(
