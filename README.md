@@ -1,233 +1,281 @@
 # Praxis
 
-**Deterministic by default. Artificial intelligence when necessary. Human supervision when indispensable.**
+Praxis is an experimental autonomous software-engineering agent orchestrator written in Go (`linux/amd64`). It is designed as a modular, low-overhead, vendor-agnostic monolith built around a single operational principle:
 
-Praxis is a modular Go orchestrator for supervised software development agents. It is designed to run coding and documentation tasks on Git repositories with strict financial fail-closed guards, isolated execution environments, independent deterministic validation, cryptographic evidence bundles, and mandatory human approval before any change is promoted.
+> **Deterministic by default. Artificial intelligence when necessary. Human supervision when indispensable.**
 
----
-
-## Motivation
-
-AI coding agents are useful for bounded implementation and documentation tasks, but running them directly against a developer's host environment introduces avoidable risks: unintended edits outside scope, silent test weakening, unverified billing or paid API fallbacks, and opaque failures.
-
-Praxis separates responsibilities cleanly:
-
-- **Deterministic Go code** handles repository inventory, workspace export, AST and Git auditing, validation, diff hashing, recovery, and promotion.
-- **Confined AI agents** operate only inside disposable workspaces without `.git` metadata or access to host credentials.
-- **Independent validation** runs outside the agent's control, producing verifiable evidence bundles.
-- **Human supervision** explicitly reviews and promotes approved candidates.
+Praxis prioritizes deterministic local tooling for inspection, context preparation, model routing, and independent validation, reserving AI inference for bounded, explicitly authorized tasks inside isolated containers.
 
 ---
 
-## Architecture
+## Status and Scope
 
-Praxis is structured as a lightweight, single-binary modular monolith written in Go (`linux/amd64`, standard library first, pure-Go SQLite via `modernc.org/sqlite`):
-
-```text
-cmd/praxis/           CLI entry point
-internal/
-  authz/              Authorization levels (N0–N2) and scope evaluation
-  cli/                Subcommands (contribute, inventory, self-revalidate, self-promote, etc.)
-  config/             Configuration loading and validation
-  engine/             Task execution engine
-  isolation/          Podman rootless backend (agents) & Bubblewrap offline sandbox (validation)
-  project/            Project registration and validation
-  provider/           Provider-agnostic contract, financial fail-closed gate, Antigravity CLI adapter
-  selfcycle/          End-to-end supervised cycle, deterministic recovery, supervised promotion
-  selfguard/          Protection of supervisor code, policies, and validator integrity
-  storage/            Local SQLite persistence for projects, tasks, and events
-  task/               Task state machine and transitions
-  tools/              Deterministic tools (Git repository inventory, bounded command execution)
-  validator/          Independent Go, Python, and documentation validators + evidence manifests
-  workspace/          Isolated Git worktree management
-```
-
-Detailed architectural documentation is available in [`docs/architecture/overview.md`](docs/architecture/overview.md), [`docs/architecture/security-model.md`](docs/architecture/security-model.md), and [`docs/decisions/README.md`](docs/decisions/README.md).
+- **Current development version:** `0.1.0-dev` (proposed first alpha release: `v0.1.0-alpha.1`, tag pending explicit owner authorization).
+- **Phase 2 (Local Orchestration MVP):** Completed and validated through three end-to-end local experiments (A, B, and C) on Fedora with Podman rootless, Bubblewrap, and `antigravity-cli`.
+- **Phase 3.0 (VPS Deployment on Ubuntu 24.04 / 4 GB RAM):** Planned; not yet executed.
 
 ---
 
-## Implemented Features
+## Core Architecture
 
-- **Provider-agnostic contract & financial fail-closed gate (`internal/provider`):**
-  - Blocks paid API key fallbacks and ambiguous billing states by default.
-  - Integrates with the official **Antigravity CLI** (`agy --print=...`, `--output-format json`, `--sandbox`, ephemeral `--settings '{"useG1Credits":false}'`).
-  - Preserves sanitized diagnostics and provider responses (redacting tokens, API keys, and cookies).
-- **Confinement & isolation (`internal/isolation`, `internal/workspace`):**
-  - Agents run inside rootless **Podman** containers (`PodmanRootlessBackend`) with read-only rootfs, resource limits (memory, PIDs, CPU), dedicated auth profile mount, and a disposable exported workspace containing only Git-tracked files (no `.git` directory).
-  - Independent code validation runs offline inside **Bubblewrap** (`bwrap`).
-- **Independent deterministic validation (`internal/validator`):**
-  - **Go profile (`go`):** `gofmt`, `go vet`, incremental NDJSON `go test -json`, `go test -race`, `go build`, plus Go AST inspection against test removal or `t.Skip` injection.
-  - **Python profile (`python`):** Python AST inspection, syntax validation, offline `unittest`/`pytest` under Bubblewrap with read-only virtualenv mounts.
-  - **Documentation profile (`documentation`):** Language-agnostic Markdown validation verifying structure, required sections, local links, and file/line-range references directly against the authorized Git baseline without executing target project code.
-- **Deterministic repository inventory (`praxis inventory`):**
-  - Read-only Git repository inspection classifying files, extensions, directories, categories, and optional SHA-256 hashes without executing target code.
-- **Persistent project registry & operational queue (Phase 2.0):**
-  - XDG Base Directory layout (`~/.config/praxis`, `~/.local/share/praxis` for SQLite DB, worktrees, evidence bundles, reports, auth profiles, and approval ledgers with `0700`/`0600` permissions).
-  - Full project lifecycle CLI (`praxis project add|list|show|update|disable|enable`), persistent task CLI (`praxis task add|list|show|cancel|retry`), and SQLite-backed operational queue (`praxis queue list|status|run [-once] [-dry-run] [-json]`) with atomic single-task claiming, dependency ordering, and crash recovery.
-- **Reusable deterministic tools, per-project cache, and pre-inference context preparation (Phase 2.1):**
-  - Closed, auditable built-in tool catalog (`praxis tool list|show|run`) covering Git (`git.repo.inventory`, `git.history`, `git.diff.summary`), bounded filesystem (`fs.search`, `fs.read_range`), static analysis (`go.symbols`, `python.symbols` via isolated `python3 -I -S -B` AST without executing target code, `doc.references`), and safe GameMaker inspection (`gamemaker.inspect` for `.yyp`/`.yy` metadata, object hierarchies, GML events, virtual folders, and missing declared files).
-  - Persistent per-project deterministic `ToolCache` (`0700`/`0600`) keyed by project, baseline commit, tool ID/version, parameters, and schema version — explicitly separated from provider token caches.
-  - Provider-agnostic `ContextBuilder` (`praxis tool context` and integrated into `praxis queue run`) with explicit byte/file/line/duration budgets, scope/protected-scope enforcement, symlink/hardlink/binary/size rejection, secret redaction, untrusted-input notice, working-tree content digest invalidation, verifiable delivery to the implementer, and canonical `BundleHash`.
-- **Dynamic model discovery, read-only quota observation, and deterministic selection (Phase 2.2):**
-  - Provider-agnostic `ModelDiscoverer` and `QuotaObserver` contracts (`internal/provider/discovery.go`), with zero-inference Antigravity CLI parsers (`agy models`, `agy usage --json`) and SQLite v4 persistent catalog (`provider_snapshots`, `model_catalog`, `quota_observations`, `model_performance`, `selection_decisions`).
-  - Deterministic `T0`–`T4` task classifier, configurable operational profiles (`economy`, `balanced`, `performance`, `maximum_quality`, `overnight`), and fail-closed `SelectModel` engine (`internal/selector`) enforcing shared quota groups, model/effort compatibility, observed-only performance evidence, and zero paid fallback.
-  - Operational CLI: `praxis provider list|refresh`, `praxis model list|show|history|recommend`, and `praxis quota status|refresh`.
-- **Operational planning, DAG decomposition, prompt generation, and queue materialization (Phase 2.3):**
-  - Versioned DAG plans (`praxis.plan.v1`) persisted in SQLite v5 (`plans`, `plan_subtasks`) with cycle/limit/policy validation, 9 reusable deterministic templates (`internal/planner`), provider-agnostic `AIPlanner` contract (tested with `SimulatedAIPlanner`), versioned `PromptBuilder` (`praxis.prompt.v1`) separating trusted instructions from untrusted project content, safe deduplication/grouping, and supervised model-bootstrap maturity tracking.
-  - Transactional, idempotent materialization into the existing SQLite queue (`praxis plan create|list|show|validate|approve|enqueue|status|cancel`) with cascade dependency blocking, baseline drift detection (`baseline_mismatch`), and fail-closed blocking of downstream steps when an intermediate code-modifying candidate awaits human integration.
-- **Controlled operational grants, overnight scheduling, binary integrity guard, and daily reports (Phase 2.4):**
-  - Explicit, finite, revocable operational grants (`praxis grant create|list|show|revoke`) persisted in SQLite v6 with canonical `GrantHash`, atomic `BudgetReservation` surviving supervisor crashes as `uncertain_consumed` (never auto-released), and fail-closed contractual/financial gates.
-  - Midnight-crossing operational scheduler (`praxis schedule configure|status|run|pause|resume`) with IANA timezone support, minimum quota reserve checks, reset-confirmation requirement, VPS 4 GB resource limits, provider binary rotation detection (`ProviderBinaryFingerprint`), controlled N4 local-only auto-integration (`explicitly_authorized_auto_integration` with `plan_lineage` advancement), and consolidated daily reports (`praxis report daily|show` in text, Markdown, or JSON).
-- **Supervised lifecycle (`internal/selfcycle`):**
-  - Single-run execution fingerprints binding project, canonical repository path, baseline commit, scope, prompt hash, validation profile/policy, model/effort, timeout, and backend spec.
-  - Deterministic candidate recovery without re-running inference (`praxis self-revalidate`).
-  - Human-approved local promotion with cryptographic provenance trailers and anti-reuse approval ledger (`praxis self-promote`).
+Praxis separates orchestration, agent execution, independent validation, and promotion into distinct trust boundaries:
+
+1. **Deterministic Supervisor (`cmd/praxis`, `internal/cli`, `internal/storage`, `internal/scheduler`):**
+   - Persists projects, plans, tasks, model catalog, quota observations, operational grants, atomic budget reservations, and commit lineage in local SQLite (`modernc.org/sqlite`, WAL mode, exclusive lock, XDG directories under `0700`/`0600`).
+   - Enforces concurrency = 1, dependency ordering, crash recovery (`RecoverInterrupted` and `MarkOrphanReservationsUncertain`), and fail-closed financial controls (no paid API key fallback).
+2. **Deterministic Tool Catalog and Context Preparation (`internal/tools`, `internal/planner`, `internal/selector`):**
+   - Runs read-only local tools (`git.repo.inventory`, `git.history`, `git.diff.summary`, `fs.search`, `fs.read_range`, `go.symbols`, `python.symbols`, `doc.references`, `gamemaker.inspect`) with working-tree-aware caching (`ToolCache`).
+   - Builds bounded, secret-redacted `ContextBundle` payloads (`BundleHash`) and versioned implementation prompts (`praxis.prompt.v2`) separating trusted supervisor instructions from untrusted repository content.
+   - Classifies tasks deterministically (`T0`–`T4`), applies configurable category timeout policies (`T1` 10m/30m, `T2` 20m/60m, `T3` 40m/120m, `T4` 60m/180m), and selects models from dynamically discovered provider metadata and quota observations.
+3. **Confined Agent Execution (`internal/isolation`, `internal/selfcycle`, `internal/provider`):**
+   - Exports a disposable copy of the candidate `git worktree` **without `.git` metadata** into a rootless Podman container (`--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, isolated `pasta` network without host loopback, memory/CPU/PID limits, dedicated OAuth profile directory).
+   - Separates startup (`30s`), provider implementation (`--print-timeout`), shutdown/cleanup (`15s`), and independent validation budgets.
+   - Zero automatic AI retries; preserves delivered prompts, sanitized provider responses, and telemetry across approved, rejected, and failed runs.
+4. **Independent Validation and Controlled Promotion (`internal/validator`, `internal/selfcycle`, `internal/selfguard`):**
+   - Validates candidate worktrees independently against a signed Git baseline using offline Bubblewrap sandboxing (`gofmt`, `go vet`, `go test -json`, Python `unittest`/`pytest` AST checks, or Markdown/reference checks for `documentation`).
+   - Protects supervisor files and test suites (`SelfGuard` + project `protected_scopes`).
+   - Integrates approved candidates (`verdict=approved_technical`, non-simulated) locally via strict patch application with cryptographic provenance trailers, anti-replay ledger (`promotion-ledger.json`), persistent SQLite reconciliation (`self-promote -reconcile`), and optional N4 auto-integration when explicitly authorized by an active operational grant.
 
 ---
 
-## Installation & Build
+## Authorization Levels (N0–N5)
 
-### Prerequisites
+Authorization level is strictly orthogonal to task priority:
 
-- **Go 1.26+**
-- **Git**
-- Optional (required only for real confined agent execution and offline sandboxed validation on Linux):
-  - **Podman** (rootless mode) for `PodmanRootlessBackend`
-  - **Bubblewrap (`bwrap`)** for offline Go/Python validation
+| Level | Name | Permitted Capabilities | Status |
+| :--- | :--- | :--- | :--- |
+| **N0** | Observe | Read-only repository inspection, inventory, symbol extraction, reporting | Implemented |
+| **N1** | Prepare | Non-destructive local preparation, planning, context bundling | Implemented |
+| **N2** | Dev Local | Isolated worktree edits + independent validation; requires explicit human approval for local promotion | Implemented and validated (Exp B) |
+| **N3** | Local Commit (Branch) | Local branch commit without modifying primary branch | Modeled |
+| **N4** | Local Auto-Integration | Automatic local commit on target branch under an active, finite, revocable `OperationalGrant` (`explicitly_authorized_auto_integration`, non-documentation profiles only) | Implemented and validated (Exp C) |
+| **N5** | Remote / Deploy | `git push`, PR creation, infrastructure changes, production deployment | Prohibited for automated execution |
 
-### Build from Source
+---
+
+## Validated Capabilities vs. Planned Work
+
+### Validated in Phase 2 (Local Experiments A, B, and C)
+
+Full evidence summary and technical debt ledger: [docs/operations/phase-2-experiments-report.md](docs/operations/phase-2-experiments-report.md).
+
+- **Experiment A (Deterministic Queue):**
+  - Disposable Git repo executed through the real CLI (`plan-exp-a`, 2/2 deterministic tasks `st-1-inventory` and `st-2-symbols` succeeded).
+  - Zero AI inferences, zero budget reservations, state persisted across restarts.
+- **Experiment B (Supervised Real Documentation Contribution + Human Promotion + Reconciliation):**
+  - Repository: disposable Go project, scope `docs/architecture.md`, model `gemini-4-carbon-high`.
+  - Iterative operational hardening across `plan-exp-b` (rejected `DOC_NO_CHANGES` -> led to `PromptBuilder v2` and telemetry preservation), `plan-exp-b-v2` (window budget guard -> led to dry-run budget preflight), and `plan-exp-b-v3` (60s timeout -> led to configurable T0–T4 deadlines).
+  - Final run `plan-exp-b-v4--st-2-doc-write` (`10m` explicit timeout) produced `verdict=approved_technical`, was reviewed and promoted locally by the owner (`commit a0b2353034a4171d62ad310f3c22dd874fb633c1`), and reconciled persistently (`task=succeeded`, `plan=completed`).
+- **Experiment C (Unattended Scheduler Execution + Autonomous N4 Local Integration):**
+  - Disposable Go project (`internal/name/normalize.go` authorized; `internal/name/normalize_test.go` with 10 table-driven edge cases protected).
+  - Executed via `praxis schedule run -once -mode unattended` under `grant-exp-c-n4-001` (`N4`, `explicitly_authorized_auto_integration`, `max-ai-calls=1`, `20m` explicit timeout, `paid_fallback=false`).
+  - Requested model: `gemini-4-carbon-low` (`observed_model=unknown`, `identity_confirmed=false`), category `T2`, total duration `1m53.169830828s` (`provider_duration_ms=101001`), `19,336` total tokens (`18,416` input + `920` output) and `30,054` `cache_read_tokens` reported separately.
+  - Independent validation passed: `gofmt`, `go vet`, and `go test -json` (`11/11` — 1 root test + 10 protected subtests; `race` and `build` not executed in default Go profile).
+  - Automatically promoted locally to `main` (`commit d2dac0d53ec82a53bfd1e72c43c8162f64a8d406`), lineage recorded, `plan-exp-c` transitioned to `completed (2/2)`, 1 budget reservation `confirmed_consumed`.
+
+### Planned (Not Yet Implemented or Validated)
+
+- **Phase 3.0:** Unattended deployment on Ubuntu 24.04 VPS (4 GB RAM, coexistence with Lectoria, `systemd`/cgroups v2, Tailscale). See [docs/operations/vps-ubuntu2404-checklist.md](docs/operations/vps-ubuntu2404-checklist.md).
+- **Phase 3.1:** Private web interface (loopback + VPN) for queue inspection, diffs, and approvals.
+- **Phase 3.2:** Recurring overnight supervised maintenance routines.
+- **Phase 4.0:** Extensible engineering skills and project health baselines (`Praxis Skills`).
+- **Additional providers:** Codex or other CLI/ACP providers (architecture is vendor-agnostic, currently only `antigravity-cli` is implemented and tested).
+
+---
+
+## Requirements and Installation
+
+### Prerequisites (`linux/amd64`)
+
+- Go `1.24+` (developed and tested on Go `1.26`)
+- `git` (`>= 2.40` with `worktree` support)
+- `podman` (rootless, `>= 4.9` / `5.x`) with `pasta` (`passt`) for agent confinement
+- `bwrap` (`bubblewrap`) for offline independent validation
+- Official provider CLI (currently `antigravity-cli` / `agy`) with a dedicated OAuth profile directory (never the host `$HOME`)
+
+### Build and Test
 
 ```bash
 git clone https://github.com/Nosremekk/Praxis.git
 cd Praxis
-go build -o ./praxis ./cmd/praxis
-```
 
-### Run Tests
-
-```bash
 go fmt ./...
 go vet ./...
 go test -count=1 ./...
 go test -race -count=1 ./...
-```
-
-Host-dependent real Bubblewrap tests are opt-in and skipped unless explicitly enabled on a Linux host with unprivileged user namespaces:
-
-```bash
-PRAXIS_REAL_BWRAP_TEST=1 go test -v -count=1 ./internal/validator -run TestPythonProfile_RealBubblewrapIsolation
+go build -o ./praxis ./cmd/praxis
 ```
 
 ---
 
-## Command Examples
+## CLI Usage Examples
+
+All commands and flags below are verified directly against the current implementation (`./praxis`).
+
+### 1. Register a Project and Inspect Deterministically
 
 ```bash
-# Show version and available commands
-./praxis version
-./praxis help
+./praxis project add \
+  -id my-proj \
+  -name "My Go Project" \
+  -path /path/to/repo \
+  -branch main \
+  -max-auth 2 \
+  -profile go \
+  -scopes internal/pkg/file.go \
+  -protected-scopes internal/pkg/file_test.go \
+  -tools git.repo.inventory,go.symbols,go.test,git.diff.summary \
+  -provider antigravity-cli \
+  -model gemini-4-carbon-low \
+  -promotion-policy human_approval_required \
+  -git
 
-# Inspect a Git repository read-only (deterministic inventory)
-./praxis inventory -repo /path/to/repo -include-hashes
-
-# List and run built-in deterministic tools, or prepare a bounded context bundle
+./praxis project list
 ./praxis tool list
-./praxis tool show -id gamemaker.inspect
-./praxis tool run -id git.repo.inventory -repo /path/to/repo -input '{"include_files":true}' -json
-./praxis tool context -project my-project -repo /path/to/repo -objective "Document architecture" -scope docs/ -json
+```
 
-# Refresh provider metadata (models + quotas, zero inference) and run dry-run model recommendation
-./praxis provider list
+### 2. Refresh Provider Catalog and Quotas (Metadata Only, Zero Inference)
+
+```bash
 ./praxis provider refresh -provider antigravity-cli -json
-./praxis model list -include-removed
-./praxis quota status
-./praxis model recommend -title "Refactor architecture" -profile go -op-profile overnight -financial-mode existing_subscription -json
+./praxis quota refresh -provider antigravity-cli -json
+./praxis model list -provider antigravity-cli
+```
 
-# Create, validate, approve, and materialize a DAG plan into the operational queue (zero inference)
-./praxis plan create -project my-project -objective "Investigar problemas de desempenho, implementar melhorias justificadas por medições e validar ausência de regressões." -dry-run -json
-./praxis plan list -project my-project
-./praxis plan validate -id <plan_id>
-./praxis plan approve -id <plan_id> -approved-by <your-name>
-./praxis plan enqueue -id <plan_id>
-./praxis plan status -id <plan_id>
+### 3. Plan, Approve, and Enqueue Work
 
-# Configure overnight schedule, manage operational grants, and inspect daily reports (no auto-daemon)
-./praxis grant create -id grant-01 -project my-project -authorized-by <your-name> -max-auth 2 -expires-in 12h -max-ai-calls 10
-./praxis schedule configure -timezone America/Sao_Paulo -window-start 23:00 -window-end 07:00 -min-quota 10 -max-ai-calls 10 -profile overnight
-./praxis schedule run -dry-run -json
-./praxis report daily -format markdown
+```bash
+./praxis plan create \
+  -id plan-001 \
+  -project my-proj \
+  -template localized_fix \
+  -objective "Fix normalization edge cases in internal/pkg/file.go" \
+  -scope internal/pkg/file.go \
+  -model gemini-4-carbon-low \
+  -timeout 20m \
+  -json
 
-# Inspect local isolation capabilities (Bubblewrap, namespaces, cgroups)
-./praxis isolation
+./praxis plan approve -id plan-001 -approved-by owner
+./praxis plan enqueue -id plan-001
+./praxis queue list
+```
 
-# Plan a supervised external contribution (dry-run, zero inference)
-./praxis contribute \
-  -dry-run \
-  -project my-project \
-  -repo /path/to/repo \
-  -task-id doc-001 \
-  -objective "Technical architecture documentation" \
-  -scope docs/architecture.md \
-  -prompt-file prompt.md \
-  -profile documentation \
-  -model gemini-4-carbon-high \
-  -timeout 600s \
-  -dedicated-home ~/.local/share/praxis/profiles/antigravity
+### 4. Configure Operational Window and Finite Grant
 
-# Verify promotion eligibility of an approved candidate (dry-run)
-./praxis self-promote \
-  -dry-run \
+```bash
+./praxis schedule configure \
+  -timezone America/Sao_Paulo \
+  -window-start 23:00 \
+  -window-end 07:00 \
+  -min-quota 10 \
+  -max-ai-calls 1 \
+  -profile balanced \
+  -promotion-policy human_approval_required \
+  -json
+
+./praxis grant create \
+  -id grant-001 \
+  -project my-proj \
+  -authorized-by owner \
+  -max-auth 2 \
+  -scopes internal/pkg/file.go \
+  -protected-scopes internal/pkg/file_test.go \
+  -providers antigravity-cli \
+  -models gemini-4-carbon-low \
+  -max-ai-calls 1 \
+  -max-tasks 2 \
+  -max-duration 2h \
+  -expires-in 2h \
+  -timezone America/Sao_Paulo \
+  -window-start 23:00 \
+  -window-end 07:00 \
+  -financial-mode existing_subscription \
+  -contractual-confirmed \
+  -promotion-policy human_approval_required \
+  -profile balanced \
+  -json
+```
+
+### 5. Preflight Dry-Run and Supervised Execution
+
+```bash
+# Run deterministic subtasks first (zero AI)
+./praxis queue run -once -supervisor-root . -json
+
+# Preflight dry-run with active offline confinement check (zero AI, zero budget reservation)
+./praxis queue run -once -dry-run -verify-confinement \
+  -mode supervised \
+  -supervisor-root . \
+  -grant grant-001 \
+  -dedicated-home /path/to/dedicated/antigravity-profile \
+  -image localhost/praxis-antigravity-agent:bookworm-slim \
+  -image-digest sha256:<IMAGE_DIGEST> \
+  -json
+
+# Execute with explicit authorization bound to execution_fingerprint from dry-run
+./praxis queue run -once \
+  -mode supervised \
+  -supervisor-root . \
+  -grant grant-001 \
+  -dedicated-home /path/to/dedicated/antigravity-profile \
+  -image localhost/praxis-antigravity-agent:bookworm-slim \
+  -image-digest sha256:<IMAGE_DIGEST> \
+  -authorize-real-inference \
+  -confirm-no-paid-fallback \
+  -authorize-fingerprint <EXECUTION_FINGERPRINT> \
+  -accept-risks dedicated_profile_tool_access,no_egress_filtering,lan_access_possible,shared_kernel_rootless,internal_sandbox_unverified_for_edits,edit_mode_unverified_non_interactive,no_external_billing_confirmation \
+  -json
+```
+
+### 6. Human Promotion and Persistent Reconciliation
+
+```bash
+# Inspect promotion candidate without modifying target repository
+./praxis self-promote -dry-run \
   -repo /path/to/repo \
   -source-evidence /path/to/evidence/val-... \
-  -source-worktree /path/to/worktree \
-  -manifest-hash <sha256> \
-  -candidate-hash <sha256> \
-  -approved-by <your-name>
+  -source-worktree /path/to/worktrees/... \
+  -manifest-hash <MANIFEST_SHA256>
+
+# Promote locally with explicit human approval (also synchronizes SQLite state)
+./praxis self-promote -authorize-promotion \
+  -repo /path/to/repo \
+  -source-evidence /path/to/evidence/val-... \
+  -source-worktree /path/to/worktrees/... \
+  -manifest-hash <MANIFEST_SHA256> \
+  -candidate-hash <CANDIDATE_SHA256> \
+  -diff-sha256 <DIFF_SHA256> \
+  -approved-by owner \
+  -approval-ledger /path/to/promotion-ledger.json
+
+# Reconcile an already-committed local promotion with SQLite (idempotent, zero new commits)
+./praxis self-promote -reconcile -authorize-reconcile \
+  -repo /path/to/repo \
+  -commit <INTEGRATED_COMMIT_SHA> \
+  -source-evidence /path/to/evidence/val-... \
+  -source-worktree /path/to/worktrees/... \
+  -manifest-hash <MANIFEST_SHA256> \
+  -candidate-hash <CANDIDATE_SHA256> \
+  -diff-sha256 <DIFF_SHA256> \
+  -approval-ledger /path/to/promotion-ledger.json
 ```
 
 ---
 
-## Security & Authorization Model
+## Documentation
 
-- **Fail-closed financial protection:** Praxis never enables paid API fallbacks or bypasses provider quota limits. Real inference requires explicit single-run flags (`-authorize-real-inference`, `-confirm-no-paid-fallback`, `-authorize-fingerprint`, and explicit residual risk acceptance).
-- **Supervisor self-protection (`SelfGuard`):** Candidates cannot silently modify supervisor security, validation, or policy components.
-- **No unrestricted flags:** Dangerous flags such as `--dangerously-skip-permissions` are prohibited.
-- **Human-in-the-loop promotion:** Technical validation (`approved_technical`) never auto-merges or pushes; promotion requires explicit human authorization linked to the manifest, candidate, and diff SHA-256 hashes.
-
-See [`SECURITY.md`](SECURITY.md) for full details.
-
----
-
-## Current Antigravity Integration
-
-Praxis currently integrates with the **Antigravity CLI** (`agy 1.5.22`) over its non-interactive `--print` JSON transport inside rootless Podman containers. Both a real code contribution to Praxis itself and a real documentation contribution to an external GameMaker/GML repository have been validated and promoted under human supervision.
-
----
-
-## Known Limitations
-
-- **External billing confirmation:** Ephemeral `--settings '{"useG1Credits":false}'` is applied locally, but server-side billing state is not externally verifiable through CLI output (`confirmed_externally: "unknown"`).
-- **Egress filtering:** Rootless Podman with `pasta` isolates host loopback but does not provide full domain-level egress filtering yet.
-- **Non-interactive `accept-edits` mode:** Native file tools (`read_file`, `write_file`, `edit_file`) work non-interactively, while shell commands (`run_command`) are canceled in non-interactive `accept-edits` mode.
-- **Structural vs. semantic validation:** In the `documentation` profile, `approved_technical` proves structural integrity and baseline reference validity; architectural and editorial accuracy still require human review.
-
----
-
-## Roadmap
-
-### Completed (Phases 1.0–2.4 — Operational MVP Complete)
-- Modular Go foundation, SQLite persistence (migrations v1–v6), XDG persistent directories, Podman/Bubblewrap isolation, independent Go/Python/documentation validators, deterministic inventory, persistent project/task registry, operational queue (`praxis queue`), reusable deterministic tool catalog (`praxis tool`), per-project deterministic `ToolCache` with working-tree digest invalidation, provider-agnostic `ContextBuilder`, dynamic model/quota catalog (`praxis provider|model|quota`), deterministic `T0`–`T4` task classifier & model selector (`internal/selector`), DAG planner, 9 deterministic templates, automatic `PromptBuilder`, transactional plan materialization (`praxis plan`), revocable operational grants (`praxis grant`), midnight-crossing scheduler (`praxis schedule`), provider binary integrity guard, controlled N4 local-only integration lineage, consolidated daily reports (`praxis report`), first supervised self-contribution, and first supervised external contribution.
-
-### Planned
-- **3.0:** Experimental deployment on a 4 GB RAM Linux VPS (`systemd`/cgroups v2) — preparation checklist in [`docs/operations/vps-ubuntu2404-checklist.md`](docs/operations/vps-ubuntu2404-checklist.md).
-- **3.1:** Private web interface for queues, diffs, reports, and human approvals.
-- **3.2:** First supervised recurring overnight routine.
-- **4.0:** **Praxis Skills & Project Health** — extensible library of reusable engineering skills (coverage, mutation, SAST, complexity, dead code, benchmarks, architecture) with mandatory per-project health baselines, before/after comparison, explicit `passed|failed|unavailable|not_applicable|not_executed` states, and protected quality gates.
-
-See [`docs/roadmap.md`](docs/roadmap.md) for details.
+- [docs/roadmap.md](docs/roadmap.md) — Incremental development roadmap (Phases 1.0–4.0)
+- [docs/operations/phase-2-experiments-report.md](docs/operations/phase-2-experiments-report.md) — Verified results of Experiments A, B, and C, known limitations, technical debt, and `v0.1.0-alpha.1` release proposal
+- [docs/operations/vps-ubuntu2404-checklist.md](docs/operations/vps-ubuntu2404-checklist.md) — Phase 3.0 operational deployment plan for Ubuntu 24.04 (4 GB RAM)
+- [docs/architecture/overview.md](docs/architecture/overview.md) — Modular monolith architecture
+- [docs/architecture/security-model.md](docs/architecture/security-model.md) — Threat model and fail-closed controls
+- [docs/decisions/README.md](docs/decisions/README.md) — Architecture Decision Records (ADRs)
+- [CHANGELOG.md](CHANGELOG.md) — Version history and proposed alpha release notes
+- [SECURITY.md](SECURITY.md) — Security policy and vulnerability reporting
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution guidelines
 
 ---
 
 ## License
 
-MIT License — see [`LICENSE`](LICENSE).
+MIT License. See [LICENSE](LICENSE).

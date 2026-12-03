@@ -1,6 +1,15 @@
-# Checklist de Preparação para VPS — Ubuntu 24.04 (4 GB RAM, Coexistência com Lectoria)
+# Plano Operacional e Checklist para VPS — Fase 3.0 (Ubuntu 24.04, 4 GB RAM, Coexistência com Lectoria)
 
-> **Escopo (Fase 2.5):** Checklist operacional de preparação antes da Fase 3.0. **Nenhuma implantação ou acesso à VPS foi executado nesta fase.**
+> **Escopo (Fase 2.6 -> Preparação da Fase 3.0):** Plano operacional e checklist de implantação na VPS Ubuntu 24.04 LTS (`amd64`). **Nenhuma implantação ou acesso à VPS foi executado nesta etapa.**
+
+---
+
+## 0. Arquitetura Operacional Alvo na VPS
+
+- **Host:** VPS Linux Ubuntu 24.04 LTS (`amd64`), 4 GB RAM compartilhada com o **Lectoria**.
+- **Isolamento de processos e acesso:** usuário de serviço dedicado `praxis` (sem `sudo` sem senha, sem acesso a diretórios/segredos do Lectoria); acesso administrativo **exclusivamente privado via Tailscale** (nenhuma porta pública exposta pelo Praxis).
+- **Orquestração e concorrência:** concorrência global estrita de **1 tarefa por vez** (`concurrency: 1`), acionada por timer `systemd` (`OnCalendar`) na janela noturna (`23:00`–`07:00 America/Sao_Paulo`) com `praxis schedule run -once` — sem daemon em polling agressivo e sem `Restart=always` em loop de IA.
+- **Regime financeiro:** `paid_fallback: false` permanente; zero chaves de API pagas no ambiente do serviço; execução vinculada exclusivamente a concessões finitas, revogáveis e à assinatura existente.
 
 ---
 
@@ -47,3 +56,10 @@
 - [ ] **Não** habilitar `Restart=always` agressivo para loops de IA; usar timer `systemd` (`OnCalendar`) alinhado à janela operacional (`23:00`–`07:00 America/Sao_Paulo`), invocando `praxis schedule run -once` sem polling agressivo.
 - [ ] Confirmar que reinicializações acionam `RecoverInterrupted` + `MarkOrphanReservationsUncertain` (nunca liberando automaticamente reserva de IA incerta).
 - [ ] Confirmar bloqueio contratual resolvido pelo titular (`docs/research/contractual-compatibility.md`) antes de habilitar qualquer concessão real na VPS.
+
+## 6. Backups, Logs e Observabilidade
+
+- [ ] **Backup consistente do SQLite:** agendar backup diário fora da janela operacional usando `sqlite3 ~/.local/share/praxis/praxis.db ".backup '<destino>'"` (nunca copiar `.db` quente com `cp` durante escrita), preservando também `promotion-ledger.json` sob `0600`.
+- [ ] **Logs estruturados (`journald`):** direcionar `stdout`/`stderr` (`log/slog`) do serviço `praxis` para `systemd-journald` com retenção limitada (`SystemMaxUse`), sem jamais logar tokens, credenciais ou prompts brutos não sanitizados.
+- [ ] **Monitoramento agregado por cgroups v2:** coletar periodicamente `memory.current`, `memory.peak`, `cpu.stat` e `pids.current` do slice `praxis.slice` para auditar o impacto real sobre os 4 GB compartilhados com o Lectoria.
+- [ ] **Verificação pós-implantação (somente após Fase 3.0 autorizada):** validar `praxis confinement-test`, `praxis queue run -once -dry-run -verify-confinement` e uma primeira tarefa `T0` puramente determinística antes de habilitar qualquer concessão real de IA na VPS.
