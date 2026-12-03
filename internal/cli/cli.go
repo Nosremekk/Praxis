@@ -249,14 +249,27 @@ func writeGeneralHelp(w io.Writer) {
 Uso:
   praxis [opções globais] <comando> [opções do comando]
 
-Comandos disponíveis (Fase 1.5C):
+Comandos disponíveis:
   help [comando]       Exibe instruções de uso gerais ou de um comando específico
   version              Exibe versão, revisão, runtime Go e plataforma
-  project              Cadastra e lista projetos autorizados (add, list)
-  task                 Gerencia tarefas determinísticas (create, list, run, show)
+  project              Gerencia projetos autorizados (add, list, show, update, disable, enable)
+  task                 Gerencia tarefas persistentes (add, list, show, cancel, retry)
+  queue                Gerencia e executa a fila operacional SQLite (list, status, run)
+  tool                 Catálogo de ferramentas determinísticas e ContextBuilder (list, show, run, context)
+  provider             Descoberta somente leitura de metadados de provedores (list, refresh)
+  model                Catálogo dinâmico de modelos e recomendação dry-run (list, show, history, recommend)
+  quota                Observação somente leitura de cotas (status, refresh)
+  plan                 Planejamento em DAG e materialização na fila (create, list, show, validate, approve, enqueue, status, cancel)
+  grant                Concessões operacionais limitadas e revogáveis (create, list, show, revoke)
+  schedule             Agendamento operacional com janelas e reserva de cota (configure, status, run, pause, resume)
+  report               Relatórios matinais consolidados (daily, show)
+  inventory            Inventário determinístico somente leitura de repositório Git
+  contribute           Execução supervisionada única em projeto externo (com -dry-run)
+  self-revalidate      Revalidação determinística de candidato sem nova inferência
+  self-promote         Promoção local supervisionada de candidato aprovado
   recover              Recupera com segurança tarefas interrompidas após reinicialização
   isolation            Verifica mecanismos reais de isolamento de processos Linux no host
-  confinement-test     Executa suíte adversarial de confinamento com recursos artificiais
+  confinement-test     Executa suíte adversarial de confinamento Podman (aceita -json)
   provider-experiment  Executa experimento mínimo supervisionado via transporte CLI real
   self-contribute      Executa primeira contribuição real N2 no Project Self (com dry-run)
   demo                 Executa demonstração híbrida offline (ferramentas + provedor simulado)

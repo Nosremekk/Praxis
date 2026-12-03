@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -79,8 +80,18 @@ func runGrant(args []string, dbPath string, stdout, stderr io.Writer) int {
 		fs.BoolVar(&contractOK, "contractual-confirmed", false, "confirmação explícita do titular quanto à compatibilidade contratual")
 		fs.StringVar(&risksCSV, "accepted-risks", "", "riscos explicitamente aceitos separados por vírgula")
 		fs.BoolVar(&asJSON, "json", false, "exibe saída em JSON estruturado")
-		if err := fs.Parse(rest); err != nil || strings.TrimSpace(projectID) == "" || strings.TrimSpace(authorizedBy) == "" {
-			fmt.Fprintln(stderr, "praxis grant create: informe -project <id> e -authorized-by <usuario>")
+		if err := fs.Parse(rest); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				fmt.Fprintln(stdout, "Uso: praxis grant create [flags]")
+				fs.SetOutput(stdout)
+				fs.PrintDefaults()
+				return ExitOK
+			}
+			fmt.Fprintf(stderr, "praxis grant create: %v\n", err)
+			return ExitUsage
+		}
+		if strings.TrimSpace(projectID) == "" || strings.TrimSpace(authorizedBy) == "" {
+			fmt.Fprintln(stderr, "praxis grant create: informe -project <id> e -authorized-by <usuario> (use -help para listar opções)")
 			return ExitUsage
 		}
 
@@ -449,6 +460,7 @@ func runSchedule(args []string, appPaths config.AppPaths, dbPath string, stdout,
 			confirmNoPaidFallback  bool
 			authorizeFingerprint   string
 			acceptRisks            string
+			verifyConfinement      bool
 			nowStr                 string
 			simulatedAgent         bool
 			supervisorRoot         string
@@ -463,6 +475,7 @@ func runSchedule(args []string, appPaths config.AppPaths, dbPath string, stdout,
 		fs.BoolVar(&confirmNoPaidFallback, "confirm-no-paid-fallback", false, "confirmação financeira explícita")
 		fs.StringVar(&authorizeFingerprint, "authorize-fingerprint", "", "fingerprint exato do dry-run")
 		fs.StringVar(&acceptRisks, "accept-risks", "", "riscos residuais aceitos separados por vírgula")
+		fs.BoolVar(&verifyConfinement, "verify-confinement", false, "em -dry-run, executa verificação ativa offline de confinamento (zero inferência)")
 		fs.StringVar(&nowStr, "now", "", "relógio simulado RFC3339 opcional")
 		fs.BoolVar(&simulatedAgent, "simulated-agent", false, "executa tarefas de agente em modo simulado")
 		fs.StringVar(&supervisorRoot, "supervisor-root", ".", "diretório raiz do Praxis")
@@ -585,6 +598,9 @@ func runSchedule(args []string, appPaths config.AppPaths, dbPath string, stdout,
 		}
 		if strings.TrimSpace(acceptRisks) != "" {
 			qArgs = append(qArgs, "-accept-risks", acceptRisks)
+		}
+		if verifyConfinement {
+			qArgs = append(qArgs, "-verify-confinement")
 		}
 		if asJSON {
 			qArgs = append(qArgs, "-json")

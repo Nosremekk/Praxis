@@ -202,6 +202,7 @@ func runQueue(args []string, appPaths config.AppPaths, dbPath string, stdout, st
 		fs.BoolVar(&realOpts.ConfirmNoPaidFallback, "confirm-no-paid-fallback", false, "confirmação financeira explícita de ausência de fallback pago")
 		fs.StringVar(&realOpts.AuthorizeFingerprint, "authorize-fingerprint", "", "execution_fingerprint exato retornado pelo -dry-run")
 		fs.StringVar(&realOpts.AcceptRisksCSV, "accept-risks", "", "lista de riscos residuais explicitamente aceitos separados por vírgula")
+		fs.BoolVar(&realOpts.VerifyConfinement, "verify-confinement", false, "em -dry-run, executa verificação ativa offline de confinamento do backend (zero inferência)")
 		if err := fs.Parse(rest); err != nil {
 			fmt.Fprintf(stderr, "praxis queue run: %v\n", err)
 			return ExitUsage

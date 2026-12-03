@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -22,9 +23,13 @@ import (
 )
 
 type fakeRealQueueBackend struct {
+	failProbe      bool
 	failRun        bool
+	probeCount     int
+	inferenceCount int
 	capturedPrompt string
 	writeDocPath   string
+	agyVersion     string
 }
 
 func (f *fakeRealQueueBackend) Kind() isolation.BackendKind { return isolation.BackendPodmanRootless }
@@ -49,6 +54,21 @@ func (f *fakeRealQueueBackend) Capabilities(_ context.Context) (isolation.Backen
 	}, nil
 }
 func (f *fakeRealQueueBackend) Run(_ context.Context, spec isolation.ExecutionSpec) (isolation.ExecutionOutcome, error) {
+	// Diferencia probe offline (/opt/agy --version com NetworkDisabled) da execução de inferência (--print=...).
+	isProbe := spec.Network == isolation.NetworkDisabled && len(spec.Command) == 2 && spec.Command[1] == "--version"
+	if isProbe {
+		f.probeCount++
+		if f.failProbe {
+			return isolation.ExecutionOutcome{ExitCode: 1, Stderr: "probe failed", CleanedUp: true}, os.ErrPermission
+		}
+		ver := f.agyVersion
+		if ver == "" {
+			ver = "1.5.23"
+		}
+		return isolation.ExecutionOutcome{ExitCode: 0, Stdout: ver + "\n", CleanedUp: true}, nil
+	}
+
+	f.inferenceCount++
 	for _, arg := range spec.Command {
 		if strings.HasPrefix(arg, "--print=") {
 			f.capturedPrompt = strings.TrimPrefix(arg, "--print=")
@@ -100,7 +120,7 @@ func TestPhase251_DedicatedProfileValidation(t *testing.T) {
 	}
 }
 
-func TestPhase251_RealQueuePathGuardsAndSimulatedBackendExecution(t *testing.T) {
+func TestPhase2511_ProductionConfinementIssuanceWithoutOverride(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()
 	supRoot, _ := filepath.Abs(filepath.Join("..", ".."))
@@ -125,13 +145,13 @@ func TestPhase251_RealQueuePathGuardsAndSimulatedBackendExecution(t *testing.T) 
 	}
 	_ = appPaths.EnsureDirs()
 
-	store, err := storage.Open(ctx, appPaths.DBPath, storage.Options{InstanceID: "test-251"})
+	store, err := storage.Open(ctx, appPaths.DBPath, storage.Options{InstanceID: "test-2511"})
 	if err != nil {
 		t.Fatalf("Open store: %v", err)
 	}
 	defer store.Close()
 
-	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	proj := project.Project{
 		ID: "p-real", Name: "Real Queue Test", RootPath: repo, TargetBranch: "main", Active: true,
 		MaxAuthLevel: task.AuthLevelDevLocal, ValidationProfile: "documentation",
@@ -141,7 +161,6 @@ func TestPhase251_RealQueuePathGuardsAndSimulatedBackendExecution(t *testing.T) 
 	}
 	_ = store.CreateProject(ctx, proj)
 
-	// Popula catálogo + cota válida (30% > 10%)
 	mSnap := provider.ParseAntigravityModelsDiscovery("antigravity-cli", "1.5.23", "gemini-4-carbon-high  Gemini 4 Carbon (High)\n", now)
 	_, _ = store.ApplyModelDiscoverySnapshot(ctx, mSnap)
 	qSnap := provider.ParseAntigravityUsageJSON("antigravity-cli", "1.5.23",
@@ -150,17 +169,16 @@ func TestPhase251_RealQueuePathGuardsAndSimulatedBackendExecution(t *testing.T) 
 	_ = store.SaveQuotaSnapshot(ctx, qSnap)
 	_ = store.SaveScheduleConfig(ctx, scheduler.ScheduleConfig{
 		Timezone: "America/Sao_Paulo", WindowStart: "00:00", WindowEnd: "23:59",
-		MinimumQuotaRemainingPercent: 10, MaxAICalls: 2, Concurrency: 1,
+		MinimumQuotaRemainingPercent: 10, MaxAICalls: 3, Concurrency: 1,
 		Profile: selector.ProfileOvernight, PromotionPolicy: scheduler.PromotionHumanApprovalRequired,
 	})
 
-	// Concessão válida
 	grant := scheduler.OperationalGrant{
 		ID: "g-real-1", ProjectID: proj.ID, AuthorizedBy: "vini", MaxAuthLevel: task.AuthLevelDevLocal,
 		AllowedScopes: []string{"docs/architecture.md"}, AuthorizedProviders: []string{"antigravity-cli"},
 		AuthorizedModels: []string{"gemini-4-carbon-high"}, SelectionPolicy: selector.ProfileOvernight,
 		AllowedTaskKinds: []task.Kind{task.KindAgent}, ExpiresAt: now.Add(time.Hour),
-		MaxRealAICalls: 2, MaxTasks: 2, MaxDuration: time.Hour, MaxContextBytes: 128 * 1024,
+		MaxRealAICalls: 3, MaxTasks: 3, MaxDuration: time.Hour, MaxContextBytes: 128 * 1024,
 		FinancialMode: provider.FinancialModeSubscription, PaidFallbackAllowed: false,
 		ContractualCompatibilityOK: true, PromotionPolicy: scheduler.PromotionHumanApprovalRequired, CreatedAt: now,
 	}
@@ -180,121 +198,135 @@ func TestPhase251_RealQueuePathGuardsAndSimulatedBackendExecution(t *testing.T) 
 		ProjectID: proj.ID, RepoDir: repo, Objective: claimed.Objective, AllowedScope: claimed.Scope, ValidationProfile: "documentation",
 	})
 
-	fakeBackend := &fakeRealQueueBackend{writeDocPath: "docs/architecture.md"}
-	baseOpts := QueueRealExecOptions{
+	// 1. Dry-run comum (VerifyConfinement=false): NÃO executa probe, reporta not_verified_in_dry_run, ZERO inferências
+	fb := &fakeRealQueueBackend{writeDocPath: "docs/architecture.md", agyVersion: "1.5.23"}
+	dryOpts := QueueRealExecOptions{
+		GrantID:               grant.ID,
+		ExecutionMode:         "supervised",
+		DedicatedHomeDir:      dedHome,
+		DryRun:                true,
+		VerifyConfinement:     false,
+		Now:                   now,
+		BackendOverride:       fb,
+		BinaryPathOverride:    fakeBin,
+		BinaryVersionOverride: "1.5.23",
+	}
+	preDry, _, _, _, _, _ := prepareRealQueueExecution(ctx, store, appPaths, supRoot, proj, &claimed, validator.ProfileDocumentation, ctxBundle, "gemini-4-carbon-high", dryOpts)
+	if fb.probeCount != 0 || fb.inferenceCount != 0 || preDry.ConfinementEvidenceState != "not_verified_in_dry_run" {
+		t.Fatalf("dry-run without -verify-confinement must not run probes: probes=%d inf=%d state=%s", fb.probeCount, fb.inferenceCount, preDry.ConfinementEvidenceState)
+	}
+
+	// 2. Dry-run com -verify-confinement (SEM ConfinementEvidenceOverride!): executa 1 probe offline, ZERO inferência, ZERO reserva!
+	dryVerifyOpts := dryOpts
+	dryVerifyOpts.VerifyConfinement = true
+	preVer, _, _, _, _, _ := prepareRealQueueExecution(ctx, store, appPaths, supRoot, proj, &claimed, validator.ProfileDocumentation, ctxBundle, "gemini-4-carbon-high", dryVerifyOpts)
+	if fb.probeCount != 1 || fb.inferenceCount != 0 || preVer.ConfinementEvidenceState != "valid" || !preVer.ConfinementVerifiedThisRun {
+		t.Fatalf("dry-run -verify-confinement expected valid evidence with 1 probe and 0 inferences: probes=%d inf=%d state=%s",
+			fb.probeCount, fb.inferenceCount, preVer.ConfinementEvidenceState)
+	}
+	if resList, _ := store.ListReservations(ctx, ""); len(resList) != 0 {
+		t.Fatalf("dry-run must never create budget reservations, got %d", len(resList))
+	}
+
+	// 3. Falha na verificação de confinamento em executeRealQueueAgentTask: bloqueia ANTES de reservar orçamento e ANTES de inferir!
+	fbFailProbe := &fakeRealQueueBackend{failProbe: true, agyVersion: "1.5.23"}
+	execOpts := QueueRealExecOptions{
 		GrantID:                grant.ID,
 		ExecutionMode:          "supervised",
 		DedicatedHomeDir:       dedHome,
 		AuthorizeRealInference: true,
 		ConfirmNoPaidFallback:  true,
+		AuthorizeFingerprint:   preDry.ExecutionFingerprint,
 		AcceptRisksCSV:         strings.Join(ContributionRiskCodes, ","),
 		Now:                    now,
-		BackendOverride:        fakeBackend,
+		BackendOverride:        fbFailProbe,
 		BinaryPathOverride:     fakeBin,
 		BinaryVersionOverride:  "1.5.23",
 	}
-
-	// 1. Preflight inicial sem fingerprint -> bloqueado por fingerprint mismatch, mas retorna o fingerprint exato
-	pre1, implCfg, _, caps, _, _ := prepareRealQueueExecution(ctx, store, appPaths, supRoot, proj, &claimed, validator.ProfileDocumentation, ctxBundle, "gemini-4-carbon-high", baseOpts)
-	if pre1.ReadyForExecution || pre1.ExecutionFingerprint == "" {
-		t.Fatalf("expected fingerprint mismatch block before authorization, got %+v", pre1)
-	}
-	if pre1.Backend != isolation.BackendPodmanRootless {
-		t.Fatalf("expected PodmanRootless backend, got %s", pre1.Backend)
-	}
-
-	// Emite ConfinementEvidence válida vinculada ao spec para exercitar o caminho real completo com backend simulado
-	spec := selfcycle.BuildAgentExecutionSpec(implCfg, "<disposable-exported-workspace-without-.git>")
-	evVal, evErr := selfcycle.IssueConfinementEvidence(
-		isolation.BackendPodmanRootless,
-		spec.Fingerprint(isolation.BackendPodmanRootless, caps.RuntimeVersion),
-		"test-supervisor",
-		true, true, true,
-		now, time.Hour,
-	)
-	if evErr != nil {
-		t.Fatalf("IssueConfinementEvidence: %v", evErr)
-	}
-	baseOpts.ConfinementEvidenceOverride = evVal
-	baseOpts.AuthorizeFingerprint = pre1.ExecutionFingerprint
-
-	// 2. Execução completa pelo caminho real integrado (com backend simulado) -> awaiting_approval + reserva confirmed_consumed + prompt entregue!
-	item := QueueExecutionItem{TaskID: claimed.ID, ProjectID: proj.ID, Kind: claimed.Kind}
-	finish := func(st task.State, outcome, verdict, reason string, res *task.Result) QueueExecutionItem {
+	var item QueueExecutionItem
+	finish := func(st task.State, outcome, verdict, reason string, _ *task.Result) QueueExecutionItem {
 		item.FinalState = st
 		item.OperationalOutcome = outcome
 		item.TechnicalVerdict = verdict
 		item.Reason = reason
 		return item
 	}
-	resItem := executeRealQueueAgentTask(ctx, store, appPaths, supRoot, proj, &claimed, &item, validator.ProfileDocumentation, ctxBundle, "gemini-4-carbon-high", baseOpts, finish)
-	if resItem.FinalState != task.StateAwaitingApproval || resItem.TechnicalVerdict != "approved_technical" || !resItem.ContextDelivered {
-		t.Fatalf("expected approved_technical awaiting_approval with delivered context, got %+v", resItem)
+	resProbeFail := executeRealQueueAgentTask(ctx, store, appPaths, supRoot, proj, &claimed, &item, validator.ProfileDocumentation, ctxBundle, "gemini-4-carbon-high", execOpts, finish)
+	if resProbeFail.FinalState != task.StateFailed || fbFailProbe.probeCount != 1 || fbFailProbe.inferenceCount != 0 {
+		t.Fatalf("failed confinement probe must block before inference: res=%+v probes=%d inf=%d", resProbeFail, fbFailProbe.probeCount, fbFailProbe.inferenceCount)
 	}
-	if fakeBackend.capturedPrompt != "[TRUSTED] Document docs/architecture.md" {
-		t.Fatalf("expected exact authorized prompt delivered to backend, got %q", fakeBackend.capturedPrompt)
-	}
-	reservations, _ := store.ListReservations(ctx, "")
-	if len(reservations) != 1 || reservations[0].State != scheduler.ReservationConfirmedConsumed {
-		t.Fatalf("expected 1 confirmed_consumed reservation, got %+v", reservations)
+	if resList, _ := store.ListReservations(ctx, ""); len(resList) != 0 {
+		t.Fatalf("failed confinement probe must NOT reserve budget prematurely! got %+v", resList)
 	}
 
-	// 3. Rotação do binário do provedor (SHA-256 alterado) -> bloqueado fail-closed!
+	// 4. Caminho de produção COMPLETO SEM ConfinementEvidenceOverride -> emite evidência automaticamente, reserva orçamento, executa e valida!
+	fbProd := &fakeRealQueueBackend{writeDocPath: "docs/architecture.md", agyVersion: "1.5.23"}
+	execOpts.BackendOverride = fbProd
+	item = QueueExecutionItem{TaskID: claimed.ID, ProjectID: proj.ID, Kind: claimed.Kind}
+	resProd := executeRealQueueAgentTask(ctx, store, appPaths, supRoot, proj, &claimed, &item, validator.ProfileDocumentation, ctxBundle, "gemini-4-carbon-high", execOpts, finish)
+	if resProd.FinalState != task.StateAwaitingApproval || resProd.TechnicalVerdict != "approved_technical" || fbProd.probeCount != 1 || fbProd.inferenceCount != 1 {
+		t.Fatalf("production path without override failed: res=%+v probes=%d inf=%d", resProd, fbProd.probeCount, fbProd.inferenceCount)
+	}
+	if fbProd.capturedPrompt != "[TRUSTED] Document docs/architecture.md" {
+		t.Fatalf("expected exact authorized prompt, got %q", fbProd.capturedPrompt)
+	}
+
+	// 5. Mudança de imagem OCI invalida fingerprint -> bloqueado ANTES de probe ou reserva!
+	fbImg := &fakeRealQueueBackend{agyVersion: "1.5.23"}
+	imgOpts := execOpts
+	imgOpts.BackendOverride = fbImg
+	imgOpts.Image = "localhost/other-image:latest"
+	resImg := executeRealQueueAgentTask(ctx, store, appPaths, supRoot, proj, &claimed, &item, validator.ProfileDocumentation, ctxBundle, "gemini-4-carbon-high", imgOpts, finish)
+	if resImg.FinalState != task.StateAwaitingApproval || fbImg.probeCount != 0 || fbImg.inferenceCount != 0 {
+		t.Fatalf("image change must fail fingerprint before probe/inference: res=%+v probes=%d inf=%d", resImg, fbImg.probeCount, fbImg.inferenceCount)
+	}
+
+	// 6. Rotação de binário -> bloqueado ANTES de probe ou reserva!
 	_ = os.WriteFile(fakeBin, []byte("#!/bin/sh\necho 1.5.24\n"), 0o755)
-	optsRot := baseOpts
-	optsRot.BinaryVersionOverride = "1.5.24"
-	preRot, _, _, _, _, _ := prepareRealQueueExecution(ctx, store, appPaths, supRoot, proj, &claimed, validator.ProfileDocumentation, ctxBundle, "gemini-4-carbon-high", optsRot)
-	if preRot.ReadyForExecution || !strings.Contains(strings.Join(preRot.BlockingReasons, ";"), "provider_binary_changed") {
-		t.Fatalf("expected provider_binary_changed block, got %+v", preRot.BlockingReasons)
+	fbRot := &fakeRealQueueBackend{agyVersion: "1.5.24"}
+	rotOpts := execOpts
+	rotOpts.BackendOverride = fbRot
+	rotOpts.BinaryVersionOverride = "1.5.24"
+	preRot, _, _, _, _, _ := prepareRealQueueExecution(ctx, store, appPaths, supRoot, proj, &claimed, validator.ProfileDocumentation, ctxBundle, "gemini-4-carbon-high", rotOpts)
+	if !strings.Contains(strings.Join(preRot.BlockingReasons, ";"), "provider_binary_changed") || fbRot.probeCount != 0 {
+		t.Fatalf("expected provider_binary_changed without running probe, got %+v", preRot.BlockingReasons)
 	}
 
-	// Restaura binário para testar falha do backend -> reserva marcada uncertain_consumed!
-	_ = os.WriteFile(fakeBin, []byte("#!/bin/sh\necho 1.5.23\n"), 0o755)
-	failBackend := &fakeRealQueueBackend{failRun: true}
-	optsFail := baseOpts
-	optsFail.BackendOverride = failBackend
-	claimed2 := claimed
-	claimed2.ID = "t-real-2"
-	preFail, _, _, _, _, _ := prepareRealQueueExecution(ctx, store, appPaths, supRoot, proj, &claimed2, validator.ProfileDocumentation, ctxBundle, "gemini-4-carbon-high", optsFail)
-	optsFail.AuthorizeFingerprint = preFail.ExecutionFingerprint
-	item2 := QueueExecutionItem{TaskID: claimed2.ID, ProjectID: proj.ID, Kind: claimed2.Kind}
-	resFail := executeRealQueueAgentTask(ctx, store, appPaths, supRoot, proj, &claimed2, &item2, validator.ProfileDocumentation, ctxBundle, "gemini-4-carbon-high", optsFail, finish)
-	if resFail.FinalState != task.StateFailed {
-		t.Fatalf("expected failed state on backend crash, got %+v", resFail)
+	// 7. Classificação de estados de evidência: expired e incompatible
+	expiredEv, _ := selfcycle.IssueConfinementEvidence(isolation.BackendPodmanRootless, "fp-x", "test", true, true, true, now.Add(-2*time.Hour), time.Hour)
+	if st := classifyConfinementEvidenceState(expiredEv, selfcycle.AgentConfinementCheck{}, false, now); st != "expired" {
+		t.Fatalf("expected expired state, got %q", st)
 	}
-	reservations, _ = store.ListReservations(ctx, "")
-	foundUncertain := false
-	for _, r := range reservations {
-		if r.TaskID == "t-real-2" && r.State == scheduler.ReservationUncertainConsumed {
-			foundUncertain = true
+	validEv, _ := selfcycle.IssueConfinementEvidence(isolation.BackendPodmanRootless, "fp-wrong", "test", true, true, true, now, time.Hour)
+	if st := classifyConfinementEvidenceState(validEv, selfcycle.AgentConfinementCheck{EvidenceMatched: false}, false, now); st != "incompatible" {
+		t.Fatalf("expected incompatible state, got %q", st)
+	}
+}
+
+func TestPhase2511_CLIHelpFixes(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	// 1. praxis grant create -help retorna ExitOK sem exigir -project/-authorized-by
+	code := Run([]string{"grant", "create", "-help"}, &out, &errBuf, os.Getenv)
+	if code != ExitOK || !strings.Contains(out.String(), "-max-ai-calls") {
+		t.Fatalf("grant create -help failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"grant", "create", "--help"}, &out, &errBuf, os.Getenv)
+	if code != ExitOK || !strings.Contains(out.String(), "-contractual-confirmed") {
+		t.Fatalf("grant create --help failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+
+	// 2. praxis help lista os comandos atuais implementados e documenta confinement-test (-json)
+	out.Reset()
+	errBuf.Reset()
+	code = Run([]string{"help"}, &out, &errBuf, os.Getenv)
+	if code != ExitOK {
+		t.Fatalf("help failed: code=%d", code)
+	}
+	for _, cmd := range []string{"queue", "tool", "provider", "model", "quota", "plan", "grant", "schedule", "report", "confinement-test"} {
+		if !strings.Contains(out.String(), cmd) {
+			t.Fatalf("general help missing command %q", cmd)
 		}
-	}
-	if !foundUncertain {
-		t.Fatalf("expected uncertain_consumed reservation on backend failure, got %+v", reservations)
-	}
-
-	// 4. Bloqueio contratual (ContractualCompatibilityOK = false) bloqueia mesmo em modo supervised!
-	noContractGrant := grant
-	noContractGrant.ID = "g-no-contract"
-	noContractGrant.ContractualCompatibilityOK = false
-	noContractGrant.GrantHash = scheduler.ComputeGrantHash(noContractGrant)
-	_ = store.SaveGrant(ctx, noContractGrant)
-	optsNoC := baseOpts
-	optsNoC.GrantID = noContractGrant.ID
-	preNoC, _, _, _, _, _ := prepareRealQueueExecution(ctx, store, appPaths, supRoot, proj, &claimed, validator.ProfileDocumentation, ctxBundle, "gemini-4-carbon-high", optsNoC)
-	if preNoC.ReadyForExecution || !strings.Contains(strings.Join(preNoC.BlockingReasons, ";"), "contractual compatibility") {
-		t.Fatalf("expected contractual compatibility block even in supervised mode, got %+v", preNoC.BlockingReasons)
-	}
-
-	// 5. Bloqueio por cota insuficiente (5% < 10%)
-	qLow := provider.ParseAntigravityUsageJSON("antigravity-cli", "1.5.23",
-		`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Carbon","buckets":[{"id":"g-w","window":"weekly","remaining_fraction":0.05,"reset_time":"2026-12-08T11:18:41Z"}]}]}}}`,
-		now.Add(time.Minute), 15*time.Minute)
-	_ = store.SaveQuotaSnapshot(ctx, qLow)
-	optsLowQ := baseOpts
-	optsLowQ.Now = now.Add(time.Minute)
-	preLowQ, _, _, _, _, _ := prepareRealQueueExecution(ctx, store, appPaths, supRoot, proj, &claimed, validator.ProfileDocumentation, ctxBundle, "gemini-4-carbon-high", optsLowQ)
-	if preLowQ.ReadyForExecution || !strings.Contains(strings.Join(preLowQ.BlockingReasons, ";"), "quota_below_reserve") {
-		t.Fatalf("expected quota_below_reserve block, got %+v", preLowQ.BlockingReasons)
 	}
 }

@@ -40,6 +40,7 @@ type QueueRealExecOptions struct {
 	AuthorizeFingerprint   string
 	AcceptRisksCSV         string
 	DryRun                 bool
+	VerifyConfinement      bool // em -dry-run, executa verificação ativa offline do backend sem iniciar inferência
 	Now                    time.Time
 
 	// Hooks opcionais exclusivos para testes de integração (nunca expostos por CLI).
@@ -51,34 +52,37 @@ type QueueRealExecOptions struct {
 
 // QueueRealPreflightPlan representa a inspeção completa pré-execução real (usada em dry-run e validação).
 type QueueRealPreflightPlan struct {
-	TaskID                string                          `json:"task_id"`
-	ProjectID             string                          `json:"project_id"`
-	ExecutionMode         string                          `json:"execution_mode"`
-	GrantID               string                          `json:"grant_id,omitempty"`
-	GrantHash             string                          `json:"grant_hash,omitempty"`
-	BaseCommit            string                          `json:"base_commit"`
-	DedicatedHomeDir      string                          `json:"dedicated_home_dir,omitempty"`
-	Backend               isolation.BackendKind           `json:"backend"`
-	BackendVersion        string                          `json:"backend_version"`
-	Image                 string                          `json:"image"`
-	ImageDigest           string                          `json:"image_digest"`
-	ProviderID            string                          `json:"provider_id"`
-	ProviderVersion       string                          `json:"provider_version"`
-	BinaryPath            string                          `json:"binary_path,omitempty"`
-	BinarySHA256          string                          `json:"binary_sha256,omitempty"`
-	RequestedModel        string                          `json:"requested_model"`
-	EffectiveEffort       string                          `json:"effective_effort,omitempty"`
-	EffectiveEffortMode   string                          `json:"effective_effort_mode"`
-	ContextBundleHash     string                          `json:"context_bundle_hash"`
-	PromptSHA256          string                          `json:"prompt_sha256"`
-	PromptBytes           int                             `json:"prompt_bytes"`
-	SpecFingerprint       string                          `json:"spec_fingerprint"`
-	ExecutionFingerprint  string                          `json:"execution_fingerprint"`
-	PreparedSanitizedArgs []string                        `json:"prepared_sanitized_args,omitempty"`
-	ConfinementCheck      selfcycle.AgentConfinementCheck `json:"confinement_check"`
-	ContributionAuth      ContributionAuthorization       `json:"contribution_auth"`
-	BlockingReasons       []string                        `json:"blocking_reasons,omitempty"`
-	ReadyForExecution     bool                            `json:"ready_for_execution"`
+	TaskID                     string                          `json:"task_id"`
+	ProjectID                  string                          `json:"project_id"`
+	ExecutionMode              string                          `json:"execution_mode"`
+	GrantID                    string                          `json:"grant_id,omitempty"`
+	GrantHash                  string                          `json:"grant_hash,omitempty"`
+	BaseCommit                 string                          `json:"base_commit"`
+	DedicatedHomeDir           string                          `json:"dedicated_home_dir,omitempty"`
+	Backend                    isolation.BackendKind           `json:"backend"`
+	BackendVersion             string                          `json:"backend_version"`
+	Image                      string                          `json:"image"`
+	ImageDigest                string                          `json:"image_digest"`
+	ProviderID                 string                          `json:"provider_id"`
+	ProviderVersion            string                          `json:"provider_version"`
+	BinaryPath                 string                          `json:"binary_path,omitempty"`
+	BinarySHA256               string                          `json:"binary_sha256,omitempty"`
+	RequestedModel             string                          `json:"requested_model"`
+	EffectiveEffort            string                          `json:"effective_effort,omitempty"`
+	EffectiveEffortMode        string                          `json:"effective_effort_mode"`
+	ContextBundleHash          string                          `json:"context_bundle_hash"`
+	PromptSHA256               string                          `json:"prompt_sha256"`
+	PromptBytes                int                             `json:"prompt_bytes"`
+	SpecFingerprint            string                          `json:"spec_fingerprint"`
+	ExecutionFingerprint       string                          `json:"execution_fingerprint"`
+	PreparedSanitizedArgs      []string                        `json:"prepared_sanitized_args,omitempty"`
+	ConfinementCheck           selfcycle.AgentConfinementCheck `json:"confinement_check"`
+	ConfinementEvidenceState   string                          `json:"confinement_evidence_state"` // valid|missing|expired|incompatible|not_verified_in_dry_run|verification_failed
+	ConfinementVerifiedThisRun bool                            `json:"confinement_verified_this_run,omitempty"`
+	ContributionAuth           ContributionAuthorization       `json:"contribution_auth"`
+	BlockingReasons            []string                        `json:"blocking_reasons,omitempty"`
+	PreConfinementBlocking     []string                        `json:"-"`
+	ReadyForExecution          bool                            `json:"ready_for_execution"`
 }
 
 // ValidateDedicatedProfileDir garante que o perfil dedicado do provedor existe, é diretório real,
@@ -314,7 +318,36 @@ func prepareRealQueueExecution(
 		TelemetryOut:     &selfcycle.ImplementerTelemetry{},
 	}
 	spec := selfcycle.BuildAgentExecutionSpec(implCfg, "<disposable-exported-workspace-without-.git>")
-	confCheck := selfcycle.EvaluateAgentConfinement(backend, caps, spec, opts.ConfinementEvidenceOverride)
+	ev := opts.ConfinementEvidenceOverride
+	evState := "missing"
+	verifiedThisRun := false
+
+	// Se -verify-confinement foi solicitado em -dry-run e a infraestrutura básica (backend, perfil, binário)
+	// está presente, executa a verificação ativa offline real (sem iniciar inferência!) para emitir evidência efêmera.
+	if opts.DryRun && opts.VerifyConfinement && ev == nil && capErr == nil && homeErr == nil && binPath != "" {
+		issuedEv, verErr := verifyAndIssueQueueConfinement(ctx, backend, caps, spec, binVer, now)
+		if verErr != nil {
+			evState = "verification_failed"
+			blocking = append(blocking, fmt.Sprintf("verificação ativa de confinamento falhou: %v", verErr))
+		} else {
+			ev = issuedEv
+			verifiedThisRun = true
+		}
+	}
+
+	confCheck := selfcycle.EvaluateAgentConfinement(backend, caps, spec, ev)
+	if evState != "verification_failed" {
+		evState = classifyConfinementEvidenceState(ev, confCheck, opts.DryRun && !opts.VerifyConfinement, now)
+	}
+
+	// Separa bloqueios pré-confinamento (autorização, grant, cota, binário, perfil, fingerprint, riscos)
+	// para que executeRealQueueAgentTask saiba se deve emitir a evidência de confinamento de uso único.
+	preConfBlocking := append([]string(nil), blocking...)
+	for _, r := range confCheck.BlockingReasons {
+		if !strings.Contains(r, "nenhuma evidência de verificação de confinamento") {
+			preConfBlocking = append(preConfBlocking, r)
+		}
+	}
 	blocking = append(blocking, confCheck.BlockingReasons...)
 
 	var docPolicy *validator.DocValidationPolicy
@@ -337,46 +370,57 @@ func prepareRealQueueExecution(
 	)
 
 	if !opts.AuthorizeRealInference {
-		blocking = append(blocking, "autorização explícita -authorize-real-inference não fornecida")
+		msg := "autorização explícita -authorize-real-inference não fornecida"
+		blocking = append(blocking, msg)
+		preConfBlocking = append(preConfBlocking, msg)
 	}
 	if !opts.ConfirmNoPaidFallback {
-		blocking = append(blocking, "confirmação financeira -confirm-no-paid-fallback não fornecida")
+		msg := "confirmação financeira -confirm-no-paid-fallback não fornecida"
+		blocking = append(blocking, msg)
+		preConfBlocking = append(preConfBlocking, msg)
 	}
 	if !contribAuth.FingerprintMatched {
-		blocking = append(blocking, fmt.Sprintf("autorização não vinculada ao execution_fingerprint atual (%s)", execFP))
+		msg := fmt.Sprintf("autorização não vinculada ao execution_fingerprint atual (%s)", execFP)
+		blocking = append(blocking, msg)
+		preConfBlocking = append(preConfBlocking, msg)
 	}
 	if !contribAuth.AllRisksAccepted {
-		blocking = append(blocking, fmt.Sprintf("riscos residuais não aceitos: %s", strings.Join(contribAuth.MissingRisks, ", ")))
+		msg := fmt.Sprintf("riscos residuais não aceitos: %s", strings.Join(contribAuth.MissingRisks, ", "))
+		blocking = append(blocking, msg)
+		preConfBlocking = append(preConfBlocking, msg)
 	}
 
 	preflight := QueueRealPreflightPlan{
-		TaskID:                claimed.ID,
-		ProjectID:             proj.ID,
-		ExecutionMode:         mode,
-		GrantID:               opts.GrantID,
-		BaseCommit:            baseCommit,
-		DedicatedHomeDir:      validHome,
-		Backend:               backend.Kind(),
-		BackendVersion:        caps.RuntimeVersion,
-		Image:                 image,
-		ImageDigest:           imageDigest,
-		ProviderID:            "antigravity-cli",
-		ProviderVersion:       binVer,
-		BinaryPath:            binPath,
-		BinarySHA256:          binSHA,
-		RequestedModel:        strings.TrimSpace(effectiveModel),
-		EffectiveEffort:       effEffort,
-		EffectiveEffortMode:   effEffortMode,
-		ContextBundleHash:     ctxBundle.BundleHash,
-		PromptSHA256:          promptSHA,
-		PromptBytes:           len(promptBody),
-		SpecFingerprint:       confCheck.ConfigFingerprint,
-		ExecutionFingerprint:  execFP,
-		PreparedSanitizedArgs: provider.SanitizeCommandArgsForReport(spec.Command, promptSHA),
-		ConfinementCheck:      confCheck,
-		ContributionAuth:      contribAuth,
-		BlockingReasons:       blocking,
-		ReadyForExecution:     len(blocking) == 0,
+		TaskID:                     claimed.ID,
+		ProjectID:                  proj.ID,
+		ExecutionMode:              mode,
+		GrantID:                    opts.GrantID,
+		BaseCommit:                 baseCommit,
+		DedicatedHomeDir:           validHome,
+		Backend:                    backend.Kind(),
+		BackendVersion:             caps.RuntimeVersion,
+		Image:                      image,
+		ImageDigest:                imageDigest,
+		ProviderID:                 "antigravity-cli",
+		ProviderVersion:            binVer,
+		BinaryPath:                 binPath,
+		BinarySHA256:               binSHA,
+		RequestedModel:             strings.TrimSpace(effectiveModel),
+		EffectiveEffort:            effEffort,
+		EffectiveEffortMode:        effEffortMode,
+		ContextBundleHash:          ctxBundle.BundleHash,
+		PromptSHA256:               promptSHA,
+		PromptBytes:                len(promptBody),
+		SpecFingerprint:            confCheck.ConfigFingerprint,
+		ExecutionFingerprint:       execFP,
+		PreparedSanitizedArgs:      provider.SanitizeCommandArgsForReport(spec.Command, promptSHA),
+		ConfinementCheck:           confCheck,
+		ConfinementEvidenceState:   evState,
+		ConfinementVerifiedThisRun: verifiedThisRun,
+		ContributionAuth:           contribAuth,
+		BlockingReasons:            blocking,
+		PreConfinementBlocking:     preConfBlocking,
+		ReadyForExecution:          len(blocking) == 0,
 	}
 	if grant != nil {
 		preflight.GrantHash = grant.GrantHash
@@ -426,46 +470,68 @@ func executeRealQueueAgentTask(
 	item.ExecutionFingerprint = preflight.ExecutionFingerprint
 	claimed.EvidenceRefs = append(claimed.EvidenceRefs, "exec_fingerprint:"+preflight.ExecutionFingerprint, "prompt_sha256:"+preflight.PromptSHA256)
 
-	// Persiste preflight sanitizado em evidências para auditoria.
+	// 1. Verifica TODOS os bloqueios pré-confinamento ANTES de executar o probe ou reservar orçamento.
+	if len(preflight.PreConfinementBlocking) > 0 {
+		if rawPre, mErr := json.MarshalIndent(preflight, "", "  "); mErr == nil {
+			prePath := filepath.Join(appPaths.EvidenceDir, fmt.Sprintf("preflight-%s.json", claimed.ID))
+			_ = os.WriteFile(prePath, append(rawPre, '\n'), 0o600)
+			claimed.EvidenceRefs = append(claimed.EvidenceRefs, prePath)
+		}
+		return finish(task.StateAwaitingApproval, "authorization_failure", "",
+			"real queue execution blocked fail-closed: "+strings.Join(preflight.PreConfinementBlocking, "; "), nil)
+	}
+
+	// 2. Emite a evidência de confinamento real de uso único no processo atual ANTES de reservar orçamento.
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	spec := selfcycle.BuildAgentExecutionSpec(implCfg, "<disposable-exported-workspace-without-.git>")
+	ev := opts.ConfinementEvidenceOverride
+	if ev == nil {
+		var verErr error
+		ev, verErr = verifyAndIssueQueueConfinement(ctx, backend, caps, spec, preflight.ProviderVersion, now)
+		if verErr != nil {
+			preflight.ConfinementEvidenceState = "verification_failed"
+			preflight.BlockingReasons = append(preflight.BlockingReasons, fmt.Sprintf("confinement verification failed: %v", verErr))
+			if rawPre, mErr := json.MarshalIndent(preflight, "", "  "); mErr == nil {
+				prePath := filepath.Join(appPaths.EvidenceDir, fmt.Sprintf("preflight-%s.json", claimed.ID))
+				_ = os.WriteFile(prePath, append(rawPre, '\n'), 0o600)
+				claimed.EvidenceRefs = append(claimed.EvidenceRefs, prePath)
+			}
+			return finish(task.StateFailed, "infrastructure_failure", "",
+				fmt.Sprintf("confinement verification failed: %v", verErr), nil)
+		}
+		preflight.ConfinementVerifiedThisRun = true
+	}
+
+	// Reavalia confinamento com a evidência efetivamente emitida (verifica expiração, fingerprint e atestação).
+	confCheck := selfcycle.EvaluateAgentConfinement(backend, caps, spec, ev)
+	preflight.ConfinementCheck = confCheck
+	preflight.ConfinementEvidenceState = classifyConfinementEvidenceState(ev, confCheck, false, now)
+	preflight.BlockingReasons = append([]string(nil), confCheck.BlockingReasons...)
+	preflight.ReadyForExecution = confCheck.ExternalConfinementGuaranteed
+
 	if rawPre, mErr := json.MarshalIndent(preflight, "", "  "); mErr == nil {
 		prePath := filepath.Join(appPaths.EvidenceDir, fmt.Sprintf("preflight-%s.json", claimed.ID))
 		_ = os.WriteFile(prePath, append(rawPre, '\n'), 0o600)
 		claimed.EvidenceRefs = append(claimed.EvidenceRefs, prePath)
 	}
 
-	if !preflight.ReadyForExecution {
-		return finish(task.StateAwaitingApproval, "authorization_failure", "",
-			"real queue execution blocked fail-closed: "+strings.Join(preflight.BlockingReasons, "; "), nil)
+	if !confCheck.ExternalConfinementGuaranteed {
+		return finish(task.StateFailed, "infrastructure_failure", "",
+			"confinement check failed after evidence issuance: "+strings.Join(confCheck.BlockingReasons, "; "), nil)
 	}
 
-	// Emite evidência de confinamento e autoridade financeira fail-closed.
-	spec := selfcycle.BuildAgentExecutionSpec(implCfg, "<disposable-exported-workspace-without-.git>")
-	var ev *selfcycle.ConfinementEvidence
-	if opts.ConfinementEvidenceOverride != nil {
-		ev = opts.ConfinementEvidenceOverride
-	} else if pb, ok := backend.(*isolation.PodmanRootlessBackend); ok {
-		var verErr error
-		ev, verErr = verifyAndIssueContributionConfinement(ctx, pb, caps, spec, preflight.ProviderVersion)
-		if verErr != nil {
-			return finish(task.StateFailed, "infrastructure_failure", "",
-				fmt.Sprintf("confinement verification failed: %v", verErr), nil)
-		}
-	} else {
-		return finish(task.StateFailed, "infrastructure_failure", "", "confinement evidence required for non-podman backend", nil)
-	}
 	implCfg.ConfinementEvidence = ev
 	if binFP != nil {
 		_ = store.SaveProviderBinaryFingerprint(ctx, *binFP)
 	}
 
-	// Emite autoridade financeira fail-closed assinada por HMAC para esta execução única.
+	// 3. Emite autoridade financeira fail-closed assinada por HMAC para esta execução única.
 	finAuth, finErr := provider.NewFinancialAuthority()
 	if finErr != nil {
 		return finish(task.StateFailed, "infrastructure_failure", "", fmt.Sprintf("init financial authority: %v", finErr), nil)
-	}
-	now := opts.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
 	}
 	finStatus, finIssueErr := finAuth.Issue(
 		provider.EvidenceSourceHostPolicy,
@@ -579,6 +645,82 @@ func executeRealQueueAgentTask(
 	}
 	taskRes.ExitCode = 1
 	return finish(task.StateFailed, outcome, string(verdict), summary+": "+strings.Join(res.Report.Comparison.Reasons, "; "), taskRes)
+}
+
+// verifyAndIssueQueueConfinement executa a verificação determinística offline real do backend
+// (reutilizando verifyAndIssueContributionConfinement para PodmanRootlessBackend, e executando
+// o mesmo probe Prepare+Run offline para qualquer ExecutionBackend controlado em testes) antes
+// de emitir uma ConfinementEvidence de uso único vinculada ao ExecutionSpec exato.
+func verifyAndIssueQueueConfinement(
+	ctx context.Context,
+	backend isolation.ExecutionBackend,
+	caps isolation.BackendCapabilityReport,
+	targetSpec isolation.ExecutionSpec,
+	expectedAgyVersion string,
+	now time.Time,
+) (*selfcycle.ConfinementEvidence, error) {
+	if pb, ok := backend.(*isolation.PodmanRootlessBackend); ok {
+		return verifyAndIssueContributionConfinement(ctx, pb, caps, targetSpec, expectedAgyVersion)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	probeWS, err := os.MkdirTemp("", "praxis-queue-confinement-probe-*")
+	if err != nil {
+		return nil, fmt.Errorf("create confinement probe dir: %w", err)
+	}
+	defer os.RemoveAll(probeWS)
+
+	probeSpec := targetSpec
+	probeSpec.TaskID = targetSpec.TaskID + "-probe"
+	probeSpec.WorkDir = probeWS
+	probeSpec.Network = isolation.NetworkDisabled
+	probeSpec.Timeout = 15 * time.Second
+	probeSpec.Command = []string{"/opt/agy", "--version"}
+
+	if err := backend.Prepare(ctx, probeSpec); err != nil {
+		return nil, fmt.Errorf("backend prepare verification failed: %w", err)
+	}
+	out, err := backend.Run(ctx, probeSpec)
+	if err != nil || out.ExitCode != 0 || !out.CleanedUp {
+		return nil, fmt.Errorf("offline container probe failed (exit=%d cleaned=%t): %v", out.ExitCode, out.CleanedUp, err)
+	}
+	if expectedAgyVersion != "" && expectedAgyVersion != "unknown" && strings.TrimSpace(out.Stdout) != expectedAgyVersion {
+		return nil, fmt.Errorf("container agy version mismatch: got %q want %q", strings.TrimSpace(out.Stdout), expectedAgyVersion)
+	}
+
+	fp := targetSpec.Fingerprint(backend.Kind(), caps.RuntimeVersion)
+	ttl := 2 * targetSpec.Timeout
+	if ttl < 2*time.Minute {
+		ttl = 2 * time.Minute
+	}
+	return selfcycle.IssueConfinementEvidence(
+		backend.Kind(),
+		fp,
+		"praxis-queue-preflight",
+		true, true, true,
+		time.Now().UTC(),
+		ttl,
+	)
+}
+
+func classifyConfinementEvidenceState(ev *selfcycle.ConfinementEvidence, check selfcycle.AgentConfinementCheck, dryRunUnverified bool, now time.Time) string {
+	if ev == nil {
+		if dryRunUnverified {
+			return "not_verified_in_dry_run"
+		}
+		return "missing"
+	}
+	if !ev.ExpiresAt.IsZero() && !now.Before(ev.ExpiresAt) {
+		return "expired"
+	}
+	if !check.EvidenceMatched {
+		return "incompatible"
+	}
+	if check.ExternalConfinementGuaranteed {
+		return "valid"
+	}
+	return "incompatible"
 }
 
 // suppress unused import warning if selector is only referenced via types
