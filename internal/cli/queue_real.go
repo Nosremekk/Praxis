@@ -332,6 +332,16 @@ func prepareRealQueueExecution(
 	if !dlCompat.Compatible {
 		blocking = append(blocking, dlCompat.BlockingReasons...)
 	}
+	// Em modo unattended, exige que AMBAS as janelas (scheduler E concessão, quando configurada) estejam compatíveis.
+	if mode == "unattended" && grant != nil {
+		grantWin := grant.EvaluateWindow(now)
+		if !grantWin.Allowed {
+			blocking = append(blocking, fmt.Sprintf("janela da concessão %q incompatível com execução unattended: %s", grant.ID, grantWin.Reason))
+		} else if grantWin.Remaining < deadlines.TotalOperationalBudget {
+			blocking = append(blocking, fmt.Sprintf("tempo restante da janela da concessão %q (%s) é insuficiente para o orçamento operacional total (%s)",
+				grant.ID, grantWin.Remaining.Truncate(time.Second), deadlines.TotalOperationalBudget))
+		}
+	}
 
 	// 5. Constrói o prompt efetivo (usando os bytes exatos autorizados na tarefa/ContextBundle).
 	promptBody := ""
@@ -769,11 +779,102 @@ func executeRealQueueAgentTask(
 	outcome := deriveOperationalOutcome(verdict, res.FailureClass)
 	summary := fmt.Sprintf("verdict=%s manifest=%s", verdict, res.Bundle.Manifest.ManifestHash)
 	taskRes := &task.Result{Summary: summary, ExitCode: 0, Duration: runDur}
-	if verdict == validator.VerdictApprovedTechnical || verdict == validator.VerdictNeedsHumanReview {
+	if verdict == validator.VerdictApprovedTechnical {
+		promoNow := opts.Now
+		if promoNow.IsZero() {
+			promoNow = time.Now().UTC()
+		}
+		if autoRes, autoAttempted, autoErr := tryAutoPromoteN4(ctx, store, appPaths, proj, claimed, grant.ID, profile, res, promoNow); autoAttempted {
+			if autoErr != nil {
+				summary += " | auto_n4_blocked=" + autoErr.Error()
+				return finish(task.StateAwaitingApproval, outcome, string(verdict), summary, taskRes)
+			}
+			claimed.EvidenceRefs = append(claimed.EvidenceRefs,
+				"integrated_commit:"+autoRes.ResultCommit,
+				"approval_hash:"+autoRes.Approval.ApprovalHash,
+				"auth_origin:"+autoRes.Approval.ApprovedBy,
+			)
+			summary = fmt.Sprintf("verdict=%s manifest=%s promoted_auto_n4=%s", verdict, res.Bundle.Manifest.ManifestHash, autoRes.ResultCommit)
+			taskRes.Summary = summary
+			doneItem := finish(task.StateSucceeded, "promoted_local_auto_n4", string(verdict), summary, taskRes)
+			planID := extractEvidenceRefValue(claimed.EvidenceRefs, "plan_id:")
+			if _, syncErr := store.AdvancePlanBaselineAfterIntegration(
+				ctx, planID, claimed.ID, res.Bundle.Manifest.BaseCommit, autoRes.ResultCommit, autoRes.Approval.ApprovedBy, promoNow,
+			); syncErr != nil {
+				doneItem.Reason = summary + " | lineage_sync_error=" + syncErr.Error()
+			}
+			return doneItem
+		}
+		return finish(task.StateAwaitingApproval, outcome, string(verdict), summary, taskRes)
+	}
+	if verdict == validator.VerdictNeedsHumanReview {
 		return finish(task.StateAwaitingApproval, outcome, string(verdict), summary, taskRes)
 	}
 	taskRes.ExitCode = 1
 	return finish(task.StateFailed, outcome, string(verdict), summary+": "+strings.Join(res.Report.Comparison.Reasons, "; "), taskRes)
+}
+
+// tryAutoPromoteN4 avalia todas as 13 pré-condições de promoção automática N4 (re-validando a
+// concessão no momento exato da promoção contra revogação/expiração) e executa
+// PromoteApprovedCandidate vinculada à concessão operacional (nunca fabricando aprovador humano).
+func tryAutoPromoteN4(
+	ctx context.Context,
+	store *storage.SQLiteStore,
+	appPaths config.AppPaths,
+	proj project.Project,
+	claimed *task.Task,
+	grantID string,
+	profile validator.ValidationProfile,
+	cycleRes selfcycle.CycleResult,
+	now time.Time,
+) (selfcycle.PromotionResult, bool, error) {
+	if cycleRes.Report.Comparison.Verdict != validator.VerdictApprovedTechnical || cycleRes.Bundle.Manifest.Simulated {
+		return selfcycle.PromotionResult{}, false, nil
+	}
+	if profile == validator.ProfileDocumentation {
+		return selfcycle.PromotionResult{}, false, nil
+	}
+	if proj.PromotionPolicy != string(scheduler.PromotionExplicitAutoLocal) || proj.MaxAuthLevel < task.AuthLevelMerge {
+		return selfcycle.PromotionResult{}, false, nil
+	}
+	freshGrant, ok, gErr := store.GetGrant(ctx, grantID)
+	if gErr != nil || !ok {
+		return selfcycle.PromotionResult{}, true, fmt.Errorf("concessão %q indisponível no momento da promoção", grantID)
+	}
+	if freshGrant.PromotionPolicy != scheduler.PromotionExplicitAutoLocal || freshGrant.MaxAuthLevel < task.AuthLevelMerge {
+		return selfcycle.PromotionResult{}, false, nil
+	}
+	if err := scheduler.ValidateGrant(freshGrant, proj, now); err != nil {
+		return selfcycle.PromotionResult{}, true, fmt.Errorf("concessão %q inválida/revogada/expirada no momento da promoção: %w", freshGrant.ID, err)
+	}
+
+	inspectReq := selfcycle.PromotionRequest{
+		TargetRepoDir:         proj.RootPath,
+		SourceEvidenceDir:     cycleRes.Bundle.RunDir,
+		SourceWorktreeDir:     cycleRes.Workspace.WorktreePath,
+		ExpectedManifestHash:  cycleRes.Bundle.Manifest.ManifestHash,
+		ExpectedCandidateHash: cycleRes.Bundle.Manifest.CandidateHash,
+		AllowedScope:          claimed.Scope,
+		ApprovalLedgerPath:    filepath.Join(appPaths.DataDir, "promotion-ledger.json"),
+		AuthorizePromotion:    true,
+		GrantAuth: &selfcycle.GrantPromotionAuth{
+			GrantID:           freshGrant.ID,
+			GrantHash:         freshGrant.GrantHash,
+			AuthorizedBy:      freshGrant.AuthorizedBy,
+			Policy:            string(freshGrant.PromotionPolicy),
+			GrantMaxAuthLevel: int(freshGrant.MaxAuthLevel),
+		},
+		Now: func() time.Time { return now },
+	}
+	plan, inspectErr := selfcycle.InspectPromotionCandidate(ctx, inspectReq)
+	if inspectErr != nil {
+		return selfcycle.PromotionResult{}, true, inspectErr
+	}
+	inspectReq.ExpectedDiffSHA256 = plan.DiffSHA256
+	inspectReq.CommitTitle = fmt.Sprintf("feat(%s): auto-promote approved candidate %s", proj.ID, claimed.ID)
+
+	promoRes, promoErr := selfcycle.PromoteApprovedCandidate(ctx, inspectReq)
+	return promoRes, true, promoErr
 }
 
 // verifyAndIssueQueueConfinement executa a verificação determinística offline real do backend

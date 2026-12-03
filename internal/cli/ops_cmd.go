@@ -456,6 +456,8 @@ func runSchedule(args []string, appPaths config.AppPaths, dbPath string, stdout,
 			grantID                string
 			execMode               string
 			dedicatedHome          string
+			image                  string
+			imageDigest            string
 			authorizeRealInference bool
 			confirmNoPaidFallback  bool
 			authorizeFingerprint   string
@@ -471,6 +473,8 @@ func runSchedule(args []string, appPaths config.AppPaths, dbPath string, stdout,
 		fs.StringVar(&grantID, "grant", "", "ID da concessão operacional autorizada")
 		fs.StringVar(&execMode, "mode", "supervised", "modalidade de execução (supervised|unattended)")
 		fs.StringVar(&dedicatedHome, "dedicated-home", "", "perfil dedicado do provedor (nunca HOME real)")
+		fs.StringVar(&image, "image", "", "imagem OCI do container Podman rootless")
+		fs.StringVar(&imageDigest, "image-digest", "", "digest SHA-256 esperado da imagem OCI")
 		fs.BoolVar(&authorizeRealInference, "authorize-real-inference", false, "autorização explícita para execução real")
 		fs.BoolVar(&confirmNoPaidFallback, "confirm-no-paid-fallback", false, "confirmação financeira explícita")
 		fs.StringVar(&authorizeFingerprint, "authorize-fingerprint", "", "fingerprint exato do dry-run")
@@ -542,6 +546,12 @@ func runSchedule(args []string, appPaths config.AppPaths, dbPath string, stdout,
 					evals = append(evals, taskEval{TaskID: t.ID, Kind: string(t.Kind), Eligible: false, Reason: "missing_operational_grant"})
 					continue
 				}
+				if strings.TrimSpace(execMode) == "unattended" && grant != nil {
+					if gWin := grant.EvaluateWindow(now); !gWin.Allowed {
+						evals = append(evals, taskEval{TaskID: t.ID, Kind: string(t.Kind), Eligible: false, Reason: "grant_window_closed: " + gWin.Reason})
+						continue
+					}
+				}
 				if len(quotas) > 0 {
 					qGroup := modelQuotaGroup[t.RequestedModel]
 					if qGroup == "" {
@@ -586,6 +596,12 @@ func runSchedule(args []string, appPaths config.AppPaths, dbPath string, stdout,
 		}
 		if strings.TrimSpace(dedicatedHome) != "" {
 			qArgs = append(qArgs, "-dedicated-home", dedicatedHome)
+		}
+		if strings.TrimSpace(image) != "" {
+			qArgs = append(qArgs, "-image", image)
+		}
+		if strings.TrimSpace(imageDigest) != "" {
+			qArgs = append(qArgs, "-image-digest", imageDigest)
 		}
 		if authorizeRealInference {
 			qArgs = append(qArgs, "-authorize-real-inference")

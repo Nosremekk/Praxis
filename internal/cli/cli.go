@@ -156,7 +156,7 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 	case "self-revalidate":
 		return runSelfRevalidate(subargs, stdout, stderr)
 	case "self-promote":
-		return runSelfPromote(subargs, stdout, stderr)
+		return runSelfPromote(subargs, appPaths, dbPath, stdout, stderr)
 	default:
 		logger.Debug("unknown subcommand", "command", subcmd)
 		fmt.Fprintf(stderr, "praxis: comando desconhecido %q\n\nExecute 'praxis help' para listar os comandos disponíveis.\n", subcmd)

@@ -172,6 +172,36 @@ func ValidateGrant(g OperationalGrant, proj project.Project, now time.Time) erro
 	return nil
 }
 
+// EvaluateWindow avalia a janela própria definida na concessão operacional (quando configurada).
+// Se a concessão não definir WindowStart/WindowEnd, retorna Allowed=true com Remaining=ExpiresAt-now.
+func (g OperationalGrant) EvaluateWindow(now time.Time) WindowEvaluation {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if strings.TrimSpace(g.WindowStart) == "" || strings.TrimSpace(g.WindowEnd) == "" {
+		rem := time.Duration(0)
+		if !g.ExpiresAt.IsZero() && g.ExpiresAt.After(now) {
+			rem = g.ExpiresAt.Sub(now)
+		}
+		return WindowEvaluation{
+			Allowed:   true,
+			WindowKey: "grant-unbounded-window",
+			LocalNow:  now,
+			Remaining: rem,
+		}
+	}
+	tz := strings.TrimSpace(g.Timezone)
+	if tz == "" {
+		tz = "UTC"
+	}
+	cfg := ScheduleConfig{
+		Timezone:    tz,
+		WindowStart: strings.TrimSpace(g.WindowStart),
+		WindowEnd:   strings.TrimSpace(g.WindowEnd),
+	}
+	return cfg.EvaluateWindow(now, 0)
+}
+
 // ValidateGrantForRealInference valida pré-condições estritas antes de qualquer chamada real de IA.
 func ValidateGrantForRealInference(g OperationalGrant, proj project.Project, t task.Task, providerID, modelID string, now time.Time) error {
 	if err := ValidateGrant(g, proj, now); err != nil {

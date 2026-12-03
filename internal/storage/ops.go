@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"praxis/internal/planner"
 	"praxis/internal/scheduler"
 	"praxis/internal/task"
 )
@@ -343,9 +344,10 @@ func (s *SQLiteStore) GetProviderBinaryFingerprint(ctx context.Context, provider
 
 // --- Authorized Plan Lineage & Intermediate Integration ---
 
-// AdvancePlanBaselineAfterIntegration registra um commit legitimamente integrado para uma subtarefa,
-// promove a tarefa upstream para succeeded, atualiza expected_baseline das subtarefas dependentes do mesmo plano
-// e desbloqueia dependentes que estavam em intermediate_candidate_not_integrated.
+// AdvancePlanBaselineAfterIntegration registra um commit legitimamente integrado para uma tarefa,
+// promove a tarefa upstream para succeeded de forma idempotente, atualiza expected_baseline das
+// subtarefas dependentes do mesmo plano, desbloqueia dependentes que estavam em
+// intermediate_candidate_not_integrated e atualiza o estado agregado do plano na tabela plans.
 func (s *SQLiteStore) AdvancePlanBaselineAfterIntegration(
 	ctx context.Context,
 	planID, upstreamTaskID, parentCommit, integratedCommit, authOrigin string,
@@ -354,8 +356,11 @@ func (s *SQLiteStore) AdvancePlanBaselineAfterIntegration(
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	if strings.TrimSpace(planID) == "" || strings.TrimSpace(upstreamTaskID) == "" || strings.TrimSpace(integratedCommit) == "" {
-		return nil, fmt.Errorf("planID, upstreamTaskID, and integratedCommit are required")
+	planID = strings.TrimSpace(planID)
+	upstreamTaskID = strings.TrimSpace(upstreamTaskID)
+	integratedCommit = strings.TrimSpace(integratedCommit)
+	if upstreamTaskID == "" || integratedCommit == "" {
+		return nil, fmt.Errorf("upstreamTaskID and integratedCommit are required")
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -364,69 +369,166 @@ func (s *SQLiteStore) AdvancePlanBaselineAfterIntegration(
 	}
 	defer tx.Rollback()
 
-	// 1. Grava linhagem autorizada.
-	lineageID := fmt.Sprintf("lin-%s-%d", planID, now.UnixNano())
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO plan_lineage(lineage_id, plan_id, subtask_id, parent_commit, integrated_commit, authorization_origin, recorded_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`, lineageID, planID, upstreamTaskID, parentCommit, integratedCommit, authOrigin, now.UTC().Format(time.RFC3339Nano)); err != nil {
-		return nil, err
-	}
-
 	allMap, err := loadTaskMapTx(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
 
-	// 2. Marca tarefa upstream como succeeded com referência ao commit integrado.
 	up, ok := allMap[upstreamTaskID]
 	if !ok {
 		return nil, fmt.Errorf("upstream task %q not found", upstreamTaskID)
 	}
-	if up.State == task.StateAwaitingApproval {
+
+	// Se planID não foi informado, tenta inferir de plan_id:<id> nas EvidenceRefs da tarefa.
+	if planID == "" {
+		for _, r := range up.EvidenceRefs {
+			if strings.HasPrefix(r, "plan_id:") {
+				planID = strings.TrimPrefix(r, "plan_id:")
+				break
+			}
+		}
+	}
+
+	// Verifica idempotência ou conflito na tabela plan_lineage antes de inserir.
+	alreadyRecorded := false
+	if planID != "" {
+		var existingCommit string
+		qErr := tx.QueryRowContext(ctx, `
+			SELECT integrated_commit FROM plan_lineage
+			WHERE plan_id = ? AND subtask_id = ?
+			ORDER BY recorded_at DESC LIMIT 1
+		`, planID, upstreamTaskID).Scan(&existingCommit)
+		if qErr == nil {
+			if existingCommit == integratedCommit {
+				alreadyRecorded = true
+			} else {
+				return nil, fmt.Errorf("plan_lineage conflict for %s/%s: already integrated %q, refusing %q",
+					planID, upstreamTaskID, existingCommit, integratedCommit)
+			}
+		} else if qErr != sql.ErrNoRows {
+			return nil, qErr
+		}
+	}
+
+	// 1. Valida e atualiza estado da tarefa upstream (idempotente se já succeeded com o mesmo commit).
+	commitRef := "integrated_commit:" + integratedCommit
+	switch up.State {
+	case task.StateAwaitingApproval:
 		if err := task.Transition(&up, task.StateSucceeded, "integrated commit "+integratedCommit, now); err != nil {
 			return nil, err
 		}
-		up.OperationalOutcome = "promoted_local"
-		up.EvidenceRefs = append(up.EvidenceRefs, "integrated_commit:"+integratedCommit, "auth_origin:"+authOrigin)
+		completed := now.UTC()
+		up.CompletedAt = &completed
+		if strings.HasPrefix(authOrigin, "operational_grant:") {
+			up.OperationalOutcome = "promoted_local_auto_n4"
+		} else {
+			up.OperationalOutcome = "promoted_local"
+		}
+		if !containsExact(up.EvidenceRefs, commitRef) {
+			up.EvidenceRefs = append(up.EvidenceRefs, commitRef)
+		}
+		if authOrigin != "" && !containsExact(up.EvidenceRefs, "auth_origin:"+authOrigin) {
+			up.EvidenceRefs = append(up.EvidenceRefs, "auth_origin:"+authOrigin)
+		}
 		if err := updateTaskTx(ctx, tx, up, ""); err != nil {
 			return nil, err
 		}
 		allMap[upstreamTaskID] = up
+	case task.StateSucceeded:
+		if !containsExact(up.EvidenceRefs, commitRef) && !alreadyRecorded {
+			return nil, fmt.Errorf("upstream task %q is already succeeded with a different commit; refusing reconciliation for %s", upstreamTaskID, integratedCommit)
+		}
+	default:
+		return nil, fmt.Errorf("upstream task %q in state %q cannot be reconciled as promoted (requires awaiting_approval or matching succeeded)", upstreamTaskID, up.State)
+	}
+
+	// 2. Grava linhagem autorizada se ainda não registrada.
+	if planID != "" && !alreadyRecorded {
+		lineageID := fmt.Sprintf("lin-%s-%d", planID, now.UnixNano())
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO plan_lineage(lineage_id, plan_id, subtask_id, parent_commit, integrated_commit, authorization_origin, recorded_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
+		`, lineageID, planID, upstreamTaskID, parentCommit, integratedCommit, authOrigin, now.UTC().Format(time.RFC3339Nano)); err != nil {
+			return nil, err
+		}
 	}
 
 	// 3. Atualiza expected_baseline e desbloqueia dependentes do mesmo plano que aguardavam integração.
 	var unblocked []string
-	planRef := "plan_id:" + planID
-	for id, t := range allMap {
-		if id == upstreamTaskID || !containsExact(t.EvidenceRefs, planRef) {
-			continue
-		}
-		// Atualiza expected_baseline para o novo commit integrado na linhagem do plano.
-		updatedRefs := make([]string, 0, len(t.EvidenceRefs)+1)
-		replaced := false
-		for _, r := range t.EvidenceRefs {
-			if strings.HasPrefix(r, "expected_baseline:") {
+	if planID != "" {
+		planRef := "plan_id:" + planID
+		for id, t := range allMap {
+			if id == upstreamTaskID || !containsExact(t.EvidenceRefs, planRef) {
+				continue
+			}
+			updatedRefs := make([]string, 0, len(t.EvidenceRefs)+1)
+			replaced := false
+			for _, r := range t.EvidenceRefs {
+				if strings.HasPrefix(r, "expected_baseline:") {
+					updatedRefs = append(updatedRefs, "expected_baseline:"+integratedCommit)
+					replaced = true
+				} else {
+					updatedRefs = append(updatedRefs, r)
+				}
+			}
+			if !replaced {
 				updatedRefs = append(updatedRefs, "expected_baseline:"+integratedCommit)
-				replaced = true
-			} else {
-				updatedRefs = append(updatedRefs, r)
 			}
-		}
-		if !replaced {
-			updatedRefs = append(updatedRefs, "expected_baseline:"+integratedCommit)
-		}
-		t.EvidenceRefs = updatedRefs
+			t.EvidenceRefs = updatedRefs
 
-		if t.State == task.StateBlocked && t.OperationalOutcome == "intermediate_candidate_not_integrated" && containsExact(t.Dependencies, upstreamTaskID) {
-			if err := task.Transition(&t, task.StateReady, "upstream candidate integrated: "+integratedCommit, now); err == nil {
-				t.OperationalOutcome = ""
-				t.BlockReason = ""
-				unblocked = append(unblocked, id)
+			if t.State == task.StateBlocked && t.OperationalOutcome == "intermediate_candidate_not_integrated" && containsExact(t.Dependencies, upstreamTaskID) {
+				if err := task.Transition(&t, task.StateReady, "upstream candidate integrated: "+integratedCommit, now); err == nil {
+					t.OperationalOutcome = ""
+					t.BlockReason = ""
+					unblocked = append(unblocked, id)
+				}
 			}
+			if err := updateTaskTx(ctx, tx, t, ""); err != nil {
+				return nil, err
+			}
+			allMap[id] = t
 		}
-		if err := updateTaskTx(ctx, tx, t, ""); err != nil {
-			return nil, err
+
+		// 4. Recalcula e atualiza o estado agregado do plano na tabela plans.
+		var rawPlan string
+		if pErr := tx.QueryRowContext(ctx, `SELECT plan_json FROM plans WHERE plan_id = ?`, planID).Scan(&rawPlan); pErr == nil {
+			var p planner.Plan
+			if json.Unmarshal([]byte(rawPlan), &p) == nil && len(p.Subtasks) > 0 {
+				allSucceeded := true
+				anyFailed := false
+				for _, st := range p.Subtasks {
+					if st.MaterializedTaskID == "" {
+						allSucceeded = false
+						continue
+					}
+					mt, exists := allMap[st.MaterializedTaskID]
+					if !exists || mt.State != task.StateSucceeded {
+						allSucceeded = false
+					}
+					if exists && mt.State == task.StateFailed {
+						anyFailed = true
+					}
+				}
+				newState := p.State
+				if allSucceeded {
+					newState = planner.PlanCompleted
+				} else if anyFailed {
+					newState = planner.PlanBlocked
+				} else if p.State == planner.PlanEnqueued {
+					newState = planner.PlanRunning
+				}
+				if newState != p.State {
+					p.State = newState
+					p.UpdatedAt = now.UTC()
+					if updRaw, mErr := json.Marshal(p); mErr == nil {
+						if _, uErr := tx.ExecContext(ctx, `
+							UPDATE plans SET state = ?, plan_json = ?, updated_at = ? WHERE plan_id = ?
+						`, string(p.State), string(updRaw), p.UpdatedAt.UTC().Format(time.RFC3339Nano), p.ID); uErr != nil {
+							return nil, uErr
+						}
+					}
+				}
+			}
 		}
 	}
 

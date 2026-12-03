@@ -309,6 +309,9 @@ func PromoteApprovedCandidate(ctx context.Context, req PromotionRequest) (Promot
 	if err != nil {
 		return PromotionResult{Plan: plan}, err
 	}
+	if isGrantAuto && plan.Profile == validator.ProfileDocumentation {
+		return PromotionResult{Plan: plan}, fmt.Errorf("%w: perfil %q exige revisão semântica humana e não permite integração automática N4", ErrPromotionBlocked, plan.Profile)
+	}
 
 	nowFn := req.Now
 	if nowFn == nil {
