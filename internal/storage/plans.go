@@ -286,6 +286,9 @@ func (s *SQLiteStore) MaterializePlanTransactional(ctx context.Context, planID s
 		if st.PromptHash != "" {
 			evRefs = append(evRefs, "prompt_hash:"+st.PromptHash)
 		}
+		if st.Category != "" {
+			evRefs = append(evRefs, "planned_category:"+string(st.Category))
+		}
 		if st.ModifiesCode {
 			evRefs = append(evRefs, "modifies_code:true")
 		}

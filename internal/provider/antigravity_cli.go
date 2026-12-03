@@ -898,6 +898,24 @@ var (
 	reSensitiveJSON = regexp.MustCompile(`(?i)("(?:access_token|refresh_token|id_token|api_key|authorization|cookie|password|secret|private_key)")\s*:\s*"[^"]*"`)
 )
 
+// SanitizeTextPreservingWhitespace remove deterministicamente padrões de credenciais,
+// tokens, chaves de API e cookies preservando integralmente quebras de linha e espaços
+// originais para permitir comparação criptográfica fiel (SHA-256) quando não há segredos.
+func SanitizeTextPreservingWhitespace(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	s := reBearerHeader.ReplaceAllString(raw, "${1}[REDACTED]")
+	s = reCookieHeader.ReplaceAllString(s, "${1}[REDACTED]")
+	s = reGoogleAPIKey.ReplaceAllString(s, "[REDACTED_API_KEY]")
+	s = reGoogleOAuth.ReplaceAllString(s, "[REDACTED_OAUTH_TOKEN]")
+	s = reOpenAIKey.ReplaceAllString(s, "[REDACTED_API_KEY]")
+	s = reGitHubToken.ReplaceAllString(s, "[REDACTED_TOKEN]")
+	s = reSensitiveKV.ReplaceAllString(s, "${1}=[REDACTED]")
+	s = reSensitiveJSON.ReplaceAllString(s, `${1}:"[REDACTED]"`)
+	return s
+}
+
 // SanitizeDiagnosticText remove deterministicamente padrões de credenciais, tokens,
 // chaves de API e cookies, aplicando limite seguro de tamanho e indicando truncamento.
 func SanitizeDiagnosticText(raw string, maxBytes int) (string, bool) {
@@ -909,14 +927,7 @@ func SanitizeDiagnosticText(raw string, maxBytes int) (string, bool) {
 		return "", false
 	}
 
-	s = reBearerHeader.ReplaceAllString(s, "${1}[REDACTED]")
-	s = reCookieHeader.ReplaceAllString(s, "${1}[REDACTED]")
-	s = reGoogleAPIKey.ReplaceAllString(s, "[REDACTED_API_KEY]")
-	s = reGoogleOAuth.ReplaceAllString(s, "[REDACTED_OAUTH_TOKEN]")
-	s = reOpenAIKey.ReplaceAllString(s, "[REDACTED_API_KEY]")
-	s = reGitHubToken.ReplaceAllString(s, "[REDACTED_TOKEN]")
-	s = reSensitiveKV.ReplaceAllString(s, "${1}=[REDACTED]")
-	s = reSensitiveJSON.ReplaceAllString(s, `${1}:"[REDACTED]"`)
+	s = SanitizeTextPreservingWhitespace(s)
 
 	if len(s) > maxBytes {
 		return s[:maxBytes] + "...[truncated]", true

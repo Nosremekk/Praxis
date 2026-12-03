@@ -71,8 +71,10 @@ type QueueRealPreflightPlan struct {
 	EffectiveEffort            string                          `json:"effective_effort,omitempty"`
 	EffectiveEffortMode        string                          `json:"effective_effort_mode"`
 	ContextBundleHash          string                          `json:"context_bundle_hash"`
+	PlannedPromptSHA256        string                          `json:"planned_prompt_sha256,omitempty"`
 	PromptSHA256               string                          `json:"prompt_sha256"`
 	PromptBytes                int                             `json:"prompt_bytes"`
+	PromptStage                string                          `json:"prompt_stage,omitempty"` // "prepared_authorized" | "delivered"
 	SpecFingerprint            string                          `json:"spec_fingerprint"`
 	ExecutionFingerprint       string                          `json:"execution_fingerprint"`
 	PreparedSanitizedArgs      []string                        `json:"prepared_sanitized_args,omitempty"`
@@ -315,6 +317,7 @@ func prepareRealQueueExecution(
 		ForbiddenPaths:   []string{absRepo, canonRepo, absSup, canonSup},
 		Network:          isolation.NetworkIsolatedPasta,
 		Limits:           isolation.ResourceLimits{MemoryMB: memMB, PIDsMax: pidsMax, CPUs: cpus},
+		EvidenceDir:      appPaths.EvidenceDir,
 		TelemetryOut:     &selfcycle.ImplementerTelemetry{},
 	}
 	spec := selfcycle.BuildAgentExecutionSpec(implCfg, "<disposable-exported-workspace-without-.git>")
@@ -409,8 +412,10 @@ func prepareRealQueueExecution(
 		EffectiveEffort:            effEffort,
 		EffectiveEffortMode:        effEffortMode,
 		ContextBundleHash:          ctxBundle.BundleHash,
+		PlannedPromptSHA256:        extractEvidenceRefValue(claimed.EvidenceRefs, "prompt_hash:"),
 		PromptSHA256:               promptSHA,
 		PromptBytes:                len(promptBody),
+		PromptStage:                "prepared_authorized",
 		SpecFingerprint:            confCheck.ConfigFingerprint,
 		ExecutionFingerprint:       execFP,
 		PreparedSanitizedArgs:      provider.SanitizeCommandArgsForReport(spec.Command, promptSHA),
@@ -546,6 +551,25 @@ func executeRealQueueAgentTask(
 	implCfg.Authority = finAuth
 	implCfg.Financial = finStatus
 
+	// 4. Preserva o prompt efetivamente entregue em arquivo de evidência com permissão 0600,
+	// registrando separadamente o SHA-256 original (autorizado/entregue) e o SHA-256 sanitizado.
+	preflight.PromptStage = "delivered"
+	if pPath, origSHA, sanSHA, redacted, pErr := persistDeliveredPromptEvidence(appPaths.EvidenceDir, claimed.ID, implCfg.Prompt); pErr == nil {
+		item.PromptOriginalSHA256 = origSHA
+		item.PromptSanitizedSHA256 = sanSHA
+		item.PromptEvidencePath = pPath
+		claimed.EvidenceRefs = append(claimed.EvidenceRefs,
+			pPath,
+			"prompt_original_sha256:"+origSHA,
+			"prompt_sanitized_sha256:"+sanSHA,
+		)
+		if redacted {
+			claimed.EvidenceRefs = append(claimed.EvidenceRefs, "prompt_evidence_redacted:true")
+		}
+	} else {
+		item.PromptOriginalSHA256 = preflight.PromptSHA256
+	}
+
 	// Reserva atômica de orçamento ANTES de iniciar qualquer inferência real.
 	schedCfg, _, _ := store.GetScheduleConfig(ctx)
 	winEval := schedCfg.EvaluateWindow(now, 0)
@@ -599,8 +623,10 @@ func executeRealQueueAgentTask(
 	runDur := time.Since(startRun)
 
 	// Finaliza reserva de orçamento com rigor: consumo incerto nunca é liberado automaticamente!
+	var resState scheduler.ReservationState
 	if providerMeta != nil && providerMeta.ProviderStatus != "" && providerMeta.ProviderStatus != "unknown" {
-		_ = store.FinalizeReservation(ctx, reservation.ReservationID, scheduler.ReservationConfirmedConsumed, "provider returned status "+providerMeta.ProviderStatus, time.Now().UTC())
+		resState = scheduler.ReservationConfirmedConsumed
+		_ = store.FinalizeReservation(ctx, reservation.ReservationID, resState, "provider returned status "+providerMeta.ProviderStatus, time.Now().UTC())
 		item.ObservedModel = providerMeta.ObservedModel
 		_ = store.RecordModelPerformance(ctx, provider.ModelPerformanceRecord{
 			TaskID:             claimed.ID,
@@ -626,7 +652,16 @@ func executeRealQueueAgentTask(
 			RecordedAt:         time.Now().UTC(),
 		})
 	} else {
-		_ = store.FinalizeReservation(ctx, reservation.ReservationID, scheduler.ReservationUncertainConsumed, "execution ended without confirmed provider response; budget not auto-released", time.Now().UTC())
+		resState = scheduler.ReservationUncertainConsumed
+		_ = store.FinalizeReservation(ctx, reservation.ReservationID, resState, "execution ended without confirmed provider response; budget not auto-released", time.Now().UTC())
+	}
+
+	// Preserva telemetria completa e caminho sanitizado da resposta do fornecedor em TODOS os desfechos
+	// (aprovado, rejeitado pela validação independente como DOC_NO_CHANGES, ou falha de infraestrutura).
+	item.ProviderTelemetry = buildQueueProviderTelemetry(implCfg, providerMeta, reservation.ReservationID, resState, runDur)
+	if providerMeta != nil && strings.TrimSpace(providerMeta.DiagnosticEvidencePath) != "" {
+		item.ProviderResponsePath = providerMeta.DiagnosticEvidencePath
+		claimed.EvidenceRefs = append(claimed.EvidenceRefs, providerMeta.DiagnosticEvidencePath)
 	}
 
 	if err != nil {
@@ -721,6 +756,120 @@ func classifyConfinementEvidenceState(ev *selfcycle.ConfinementEvidence, check s
 		return "valid"
 	}
 	return "incompatible"
+}
+
+// persistDeliveredPromptEvidence grava o prompt efetivamente entregue ao fornecedor em
+// <evidenceDir>/prompt-<taskID>.txt com permissão 0600, sanitizando segredos sem alterar
+// quebras de linha/espaços e retornando separadamente os hashes original e sanitizado.
+func persistDeliveredPromptEvidence(evidenceDir, taskID, promptBody string) (path, originalSHA, sanitizedSHA string, redacted bool, err error) {
+	origSum := sha256.Sum256([]byte(promptBody))
+	originalSHA = hex.EncodeToString(origSum[:])
+
+	sanitized := provider.SanitizeTextPreservingWhitespace(promptBody)
+	sanSum := sha256.Sum256([]byte(sanitized))
+	sanitizedSHA = hex.EncodeToString(sanSum[:])
+	redacted = originalSHA != sanitizedSHA
+
+	if err = os.MkdirAll(evidenceDir, 0o700); err != nil {
+		return "", originalSHA, sanitizedSHA, redacted, err
+	}
+	safeTask := strings.NewReplacer("/", "_", "\\", "_", "..", "_").Replace(strings.TrimSpace(taskID))
+	if safeTask == "" {
+		safeTask = "task"
+	}
+	path = filepath.Join(evidenceDir, fmt.Sprintf("prompt-%s.txt", safeTask))
+	if err = os.WriteFile(path, []byte(sanitized), 0o600); err != nil {
+		return "", originalSHA, sanitizedSHA, redacted, err
+	}
+	return path, originalSHA, sanitizedSHA, redacted, nil
+}
+
+// buildQueueProviderTelemetry constrói a telemetria sanitizada da execução real do fornecedor,
+// distinguindo explicitamente campos desconhecidos/não observados de valores zero.
+func buildQueueProviderTelemetry(
+	cfg selfcycle.ProviderImplementerConfig,
+	meta *provider.CLIExecutionMetadata,
+	reservationID string,
+	reservationState scheduler.ReservationState,
+	fallbackDur time.Duration,
+) *QueueProviderTelemetry {
+	tel := &QueueProviderTelemetry{
+		ProviderID:               cfg.ProviderID,
+		ProviderVersion:          cfg.ProviderVersion,
+		ProviderStatus:           "unknown",
+		RequestedModel:           cfg.Model,
+		ObservedModel:            "unknown",
+		IdentityConfirmed:        false,
+		ProviderDurationMS:       fallbackDur.Milliseconds(),
+		TokensObserved:           false,
+		TokenUsageState:          "not_observed",
+		WorkspaceState:           "unknown",
+		ToolInvocationsObserved:  "unknown",
+		NoEditToolsExecutedState: "unknown",
+		BudgetReservationID:      reservationID,
+		BudgetReservationState:   string(reservationState),
+	}
+	if cfg.TelemetryOut != nil {
+		if cfg.TelemetryOut.ImplementationDur > 0 {
+			tel.ProviderDurationMS = cfg.TelemetryOut.ImplementationDur.Milliseconds()
+		}
+		if cfg.TelemetryOut.ContainerCleanedUp != nil {
+			cleaned := *cfg.TelemetryOut.ContainerCleanedUp
+			tel.ContainerCleanedUp = &cleaned
+		}
+	}
+	if meta == nil {
+		return tel
+	}
+	if strings.TrimSpace(meta.ProviderID) != "" {
+		tel.ProviderID = meta.ProviderID
+	}
+	if strings.TrimSpace(meta.ProviderVersion) != "" {
+		tel.ProviderVersion = meta.ProviderVersion
+	}
+	if strings.TrimSpace(meta.ProviderStatus) != "" {
+		tel.ProviderStatus = meta.ProviderStatus
+	}
+	ec := meta.ExitCode
+	tel.ExitCode = &ec
+	if strings.TrimSpace(meta.ObservedModel) != "" {
+		tel.ObservedModel = meta.ObservedModel
+	}
+	tel.IdentityConfirmed = tel.ObservedModel != "" && tel.ObservedModel != "unknown"
+	if meta.ProviderDurationSeconds > 0 {
+		tel.ProviderDurationMS = int64(meta.ProviderDurationSeconds * 1000)
+	}
+	if strings.TrimSpace(meta.TokenUsageState) != "" {
+		tel.TokenUsageState = meta.TokenUsageState
+	}
+	tel.TokensObserved = meta.Tokens.Available
+	if meta.Tokens.Available {
+		inTok := int64(meta.Tokens.InputTokens)
+		outTok := int64(meta.Tokens.OutputTokens)
+		thinkTok := int64(meta.Tokens.ThinkingTokens)
+		cacheTok := int64(meta.Tokens.CacheReadTokens)
+		totTok := int64(meta.Tokens.TotalTokens)
+		tel.InputTokens = &inTok
+		tel.OutputTokens = &outTok
+		tel.ThinkingTokens = &thinkTok
+		tel.CacheReadTokens = &cacheTok
+		tel.TotalTokens = &totTok
+	}
+	if strings.TrimSpace(meta.WorkspaceState) != "" {
+		tel.WorkspaceState = meta.WorkspaceState
+	}
+	if strings.TrimSpace(meta.ToolInvocationsObserved) != "" {
+		tel.ToolInvocationsObserved = meta.ToolInvocationsObserved
+	}
+	if strings.TrimSpace(meta.NoEditToolsExecutedState) != "" {
+		tel.NoEditToolsExecutedState = meta.NoEditToolsExecutedState
+	}
+	tel.StdoutTruncated = meta.StdoutTruncated
+	tel.StderrTruncated = meta.StderrTruncated
+	tel.ErrorKind = string(meta.ErrorKind)
+	tel.FailureStage = meta.FailureStage
+	tel.DiagnosticEvidencePath = meta.DiagnosticEvidencePath
+	return tel
 }
 
 // suppress unused import warning if selector is only referenced via types

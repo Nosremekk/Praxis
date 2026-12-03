@@ -229,8 +229,8 @@ Restrições obrigatórias:
 // BuildAgentExecutionSpec constrói a especificação determinística do container
 // para o implementador real, sem argumentos arbitrários fornecidos por agentes.
 func BuildAgentExecutionSpec(cfg ProviderImplementerConfig, exportDir string) isolation.ExecutionSpec {
-	prompt := strings.TrimSpace(cfg.Prompt)
-	if prompt == "" {
+	prompt := cfg.Prompt
+	if strings.TrimSpace(prompt) == "" {
 		prompt = BuildFirstContributionPrompt()
 	}
 	agyBin := strings.TrimSpace(cfg.AgyBinaryInImage)
@@ -370,6 +370,11 @@ func NewProviderImplementer(cfg ProviderImplementerConfig, outMeta **provider.CL
 			if outMeta != nil {
 				meta := buildMetaFromOutcome(provID, provVer, execMode, cfg.Model, outcome, err, "unknown")
 				meta.FailureStage = "workspace_sync"
+				if strings.TrimSpace(cfg.EvidenceDir) != "" {
+					if diagPath, wErr := saveProviderFailureDiagnostic(cfg.EvidenceDir, cfg.TaskID, meta); wErr == nil {
+						meta.DiagnosticEvidencePath = diagPath
+					}
+				}
 				*outMeta = &meta
 			}
 			return fmt.Errorf("sync exported workspace back to candidate worktree: %w", err)
@@ -534,25 +539,43 @@ func saveSanitizedProviderResponse(evidenceDir, taskID, stdout, stderr string, m
 	sanitizedErr, errTrunc := provider.SanitizeDiagnosticText(stderr, provider.DefaultDiagnosticPreviewMax)
 
 	payload := struct {
-		TaskID            string `json:"task_id"`
-		ProviderID        string `json:"provider_id"`
-		ProviderStatus    string `json:"provider_status"`
-		ExitCode          int    `json:"exit_code"`
-		WorkspaceState    string `json:"workspace_state"`
-		ResponseText      string `json:"response_text,omitempty"`
-		ResponseTruncated bool   `json:"response_truncated"`
-		StderrPreview     string `json:"stderr_preview,omitempty"`
-		StderrTruncated   bool   `json:"stderr_truncated"`
+		TaskID                   string                         `json:"task_id"`
+		ProviderID               string                         `json:"provider_id"`
+		ProviderVersion          string                         `json:"provider_version,omitempty"`
+		ProviderStatus           string                         `json:"provider_status"`
+		RequestedModel           string                         `json:"requested_model,omitempty"`
+		ObservedModel            string                         `json:"observed_model"`
+		ExitCode                 int                            `json:"exit_code"`
+		ProviderDurationSeconds  float64                        `json:"provider_duration_seconds,omitempty"`
+		WorkspaceState           string                         `json:"workspace_state"`
+		Mode                     provider.ModeEnforcementStatus `json:"mode"`
+		TokenUsageState          string                         `json:"token_usage_state"`
+		Tokens                   provider.CLITokenUsage         `json:"tokens"`
+		ToolInvocationsObserved  string                         `json:"tool_invocations_observed"`
+		NoEditToolsExecutedState string                         `json:"no_edit_tools_executed_state"`
+		ResponseText             string                         `json:"response_text,omitempty"`
+		ResponseTruncated        bool                           `json:"response_truncated"`
+		StderrPreview            string                         `json:"stderr_preview,omitempty"`
+		StderrTruncated          bool                           `json:"stderr_truncated"`
 	}{
-		TaskID:            taskID,
-		ProviderID:        meta.ProviderID,
-		ProviderStatus:    meta.ProviderStatus,
-		ExitCode:          meta.ExitCode,
-		WorkspaceState:    meta.WorkspaceState,
-		ResponseText:      sanitizedResp,
-		ResponseTruncated: respTrunc,
-		StderrPreview:     sanitizedErr,
-		StderrTruncated:   errTrunc,
+		TaskID:                   taskID,
+		ProviderID:               meta.ProviderID,
+		ProviderVersion:          meta.ProviderVersion,
+		ProviderStatus:           meta.ProviderStatus,
+		RequestedModel:           meta.RequestedModel,
+		ObservedModel:            meta.ObservedModel,
+		ExitCode:                 meta.ExitCode,
+		ProviderDurationSeconds:  meta.ProviderDurationSeconds,
+		WorkspaceState:           meta.WorkspaceState,
+		Mode:                     meta.Mode,
+		TokenUsageState:          meta.TokenUsageState,
+		Tokens:                   meta.Tokens,
+		ToolInvocationsObserved:  meta.ToolInvocationsObserved,
+		NoEditToolsExecutedState: meta.NoEditToolsExecutedState,
+		ResponseText:             sanitizedResp,
+		ResponseTruncated:        respTrunc,
+		StderrPreview:            sanitizedErr,
+		StderrTruncated:          errTrunc,
 	}
 	path := filepath.Join(evidenceDir, fmt.Sprintf("provider-response-%s.json", safeTask))
 	raw, err := json.MarshalIndent(payload, "", "  ")

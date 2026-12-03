@@ -11,7 +11,7 @@ import (
 	"praxis/internal/tools"
 )
 
-const PromptTemplateVersion = "praxis.prompt.v1"
+const PromptTemplateVersion = "praxis.prompt.v2"
 
 // DependencyArtifact representa a saída estruturada, limitada e com proveniência de uma dependência concluída.
 type DependencyArtifact struct {
@@ -83,7 +83,7 @@ func BuildImplementationPrompt(req PromptBuildRequest) BuiltPrompt {
 	b.WriteString("## Subtask Objective\n")
 	b.WriteString(sanitizePromptData(strings.TrimSpace(req.Subtask.Objective)) + "\n\n")
 
-	b.WriteString("## Authorized Scope (Strict)\n")
+	b.WriteString("## Authorized Write Scope (Strict)\n")
 	scopes := append([]string(nil), req.Subtask.Scope...)
 	sort.Strings(scopes)
 	if len(scopes) == 0 {
@@ -95,6 +95,21 @@ func BuildImplementationPrompt(req PromptBuildRequest) BuiltPrompt {
 	}
 	b.WriteString("\n")
 
+	if req.Subtask.ModifiesCode || req.Subtask.ValidationProfile == "documentation" {
+		b.WriteString("## Mandatory Execution Contract (File Persistence)\n")
+		if len(scopes) > 0 {
+			fmt.Fprintf(&b, "- Target file(s) to create or update on disk: %s\n", strings.Join(scopes, ", "))
+		}
+		b.WriteString("- Returning a text-only response (even containing the full document or code) is NOT sufficient and will be REJECTED by the independent validator")
+		if req.Subtask.ValidationProfile == "documentation" {
+			b.WriteString(" (DOC_NO_CHANGES)")
+		}
+		b.WriteString(".\n")
+		b.WriteString("- You MUST persist all required edits directly to the target file(s) inside the workspace using your runtime's native file read/search/edit/write tools.\n")
+		b.WriteString("- Do NOT rely on interactive terminal commands or on a .git directory; the isolated workspace intentionally omits .git metadata.\n")
+		b.WriteString("- Before finishing, verify that every modified target file exists on disk and is non-empty. If a write error, permission restriction, or missing tool prevents writing, stop and report the exact impediment honestly.\n\n")
+	}
+
 	if len(req.Subtask.AcceptanceCriteria) > 0 {
 		b.WriteString("## Acceptance Criteria\n")
 		for _, c := range req.Subtask.AcceptanceCriteria {
@@ -103,15 +118,15 @@ func BuildImplementationPrompt(req PromptBuildRequest) BuiltPrompt {
 		b.WriteString("\n")
 	}
 
+	b.WriteString("## Runtime Tools Boundary\n")
+	b.WriteString("- Use ONLY your agent runtime's native file read/search/edit/write tools inside the workspace.\n")
 	if len(req.AvailableTools) > 0 {
-		b.WriteString("## Available Registered Tools\n")
+		b.WriteString("- Internal Praxis deterministic tools (already executed by the supervisor to prepare context; NOT callable by the agent): ")
 		tList := append([]string(nil), req.AvailableTools...)
 		sort.Strings(tList)
-		for _, t := range tList {
-			fmt.Fprintf(&b, "- %s\n", t)
-		}
-		b.WriteString("\n")
+		b.WriteString(strings.Join(tList, ", ") + "\n")
 	}
+	b.WriteString("\n")
 
 	b.WriteString("## Constraints & Validation\n")
 	for _, c := range req.Constraints {

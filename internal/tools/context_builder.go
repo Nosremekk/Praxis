@@ -339,8 +339,20 @@ func BuildContext(ctx context.Context, req ContextRequest) (ContextBundle, error
 			score += 40
 			reason = "objective_keyword_match"
 		} else if !inScope {
-			bundle.OmittedFiles = append(bundle.OmittedFiles, OmittedContextFile{Path: f.Path, Reason: "out_of_scope"})
-			continue
+			// Em tarefas documentais, AllowedScope define o escopo de ESCRITA (ex.: docs/architecture.md),
+			// não um bloqueio de leitura do código-fonte não protegido necessário para documentar o projeto.
+			if strings.EqualFold(strings.TrimSpace(req.ValidationProfile), "documentation") && isDocumentationReadContextFile(f.Path) {
+				if matchesObjectiveToken(f.Path, objTokens) {
+					score += 35
+				} else {
+					score += 25
+				}
+				reason = "documentation_source_context"
+				mandatory = false
+			} else {
+				bundle.OmittedFiles = append(bundle.OmittedFiles, OmittedContextFile{Path: f.Path, Reason: "out_of_scope"})
+				continue
+			}
 		} else {
 			score += 10
 			reason = "tracked_text_file"
@@ -469,6 +481,23 @@ func matchesAnyScopePrefix(path string, prefixes []string) bool {
 func isStructuralManifestFile(path string) bool {
 	base := strings.ToLower(filepath.Base(path))
 	return base == "go.mod" || base == "pyproject.toml" || base == "requirements.txt" || base == "readme.md" || strings.HasSuffix(base, ".yyp")
+}
+
+// isDocumentationReadContextFile identifica arquivos textuais de código-fonte, configuração e
+// documentação relevantes para leitura somente-leitura durante tarefas documentais,
+// respeitando separadamente ProtectedScopes, limites de tamanho, binários e symlinks.
+func isDocumentationReadContextFile(path string) bool {
+	base := strings.ToLower(filepath.Base(path))
+	if base == "makefile" || base == "dockerfile" {
+		return true
+	}
+	ext := strings.ToLower(filepath.Ext(base))
+	switch ext {
+	case ".go", ".py", ".gml", ".yy", ".md", ".yaml", ".yml", ".toml", ".json", ".sql", ".sh", ".proto":
+		return true
+	default:
+		return false
+	}
 }
 
 func extractObjectiveTokens(obj string) []string {

@@ -39,6 +39,37 @@ type QueueStatusReport struct {
 	CheckedAt        time.Time      `json:"checked_at"`
 }
 
+// QueueProviderTelemetry consolida telemetria sanitizada da execução real do fornecedor,
+// distinguindo explicitamente campos desconhecidos/não observados de zeros reais.
+type QueueProviderTelemetry struct {
+	ProviderID               string `json:"provider_id"`
+	ProviderVersion          string `json:"provider_version,omitempty"`
+	ProviderStatus           string `json:"provider_status"`
+	ExitCode                 *int   `json:"exit_code,omitempty"`
+	RequestedModel           string `json:"requested_model,omitempty"`
+	ObservedModel            string `json:"observed_model"`
+	IdentityConfirmed        bool   `json:"identity_confirmed"`
+	ProviderDurationMS       int64  `json:"provider_duration_ms"`
+	TokensObserved           bool   `json:"tokens_observed"`
+	TokenUsageState          string `json:"token_usage_state"`
+	InputTokens              *int64 `json:"input_tokens,omitempty"`
+	OutputTokens             *int64 `json:"output_tokens,omitempty"`
+	ThinkingTokens           *int64 `json:"thinking_tokens,omitempty"`
+	CacheReadTokens          *int64 `json:"cache_read_tokens,omitempty"`
+	TotalTokens              *int64 `json:"total_tokens,omitempty"`
+	WorkspaceState           string `json:"workspace_state"`
+	ContainerCleanedUp       *bool  `json:"container_cleaned_up,omitempty"`
+	ToolInvocationsObserved  string `json:"tool_invocations_observed"`
+	NoEditToolsExecutedState string `json:"no_edit_tools_executed_state"`
+	StdoutTruncated          bool   `json:"stdout_truncated,omitempty"`
+	StderrTruncated          bool   `json:"stderr_truncated,omitempty"`
+	BudgetReservationID      string `json:"budget_reservation_id,omitempty"`
+	BudgetReservationState   string `json:"budget_reservation_state,omitempty"`
+	ErrorKind                string `json:"error_kind,omitempty"`
+	FailureStage             string `json:"failure_stage,omitempty"`
+	DiagnosticEvidencePath   string `json:"diagnostic_evidence_path,omitempty"`
+}
+
 // QueueExecutionItem registra o resultado factual de uma tarefa processada pela fila.
 type QueueExecutionItem struct {
 	TaskID                string                  `json:"task_id"`
@@ -46,6 +77,8 @@ type QueueExecutionItem struct {
 	Kind                  task.Kind               `json:"kind"`
 	Priority              task.Priority           `json:"priority"`
 	TaskCategory          string                  `json:"task_category,omitempty"`
+	PlannedCategory       string                  `json:"planned_category,omitempty"`
+	EffectiveCategory     string                  `json:"effective_category,omitempty"`
 	FinalState            task.State              `json:"final_state"`
 	OperationalOutcome    string                  `json:"operational_outcome"`
 	TechnicalVerdict      string                  `json:"technical_verdict,omitempty"`
@@ -56,6 +89,11 @@ type QueueExecutionItem struct {
 	ContextBundleHash     string                  `json:"context_bundle_hash,omitempty"`
 	ContextDelivered      bool                    `json:"context_delivered,omitempty"`
 	ExecutionFingerprint  string                  `json:"execution_fingerprint,omitempty"`
+	PromptOriginalSHA256  string                  `json:"prompt_original_sha256,omitempty"`
+	PromptSanitizedSHA256 string                  `json:"prompt_sanitized_sha256,omitempty"`
+	PromptEvidencePath    string                  `json:"prompt_evidence_path,omitempty"`
+	ProviderResponsePath  string                  `json:"provider_response_path,omitempty"`
+	ProviderTelemetry     *QueueProviderTelemetry `json:"provider_telemetry,omitempty"`
 	RealPreflight         *QueueRealPreflightPlan `json:"real_preflight,omitempty"`
 	Duration              string                  `json:"duration"`
 	EvidenceRefs          []string                `json:"evidence_refs,omitempty"`
@@ -585,6 +623,10 @@ func executeAgentQueueTask(
 	}
 
 	// 2. Classificação determinística T0-T4 e seleção determinística de modelo (quando catálogo existe).
+	// Preserva separadamente planned_category (do plano materializado) e effective_category (reavaliação em runtime)
+	// para rastreabilidade completa caso o contexto ou palavras-chave do objetivo reclassifiquem a tarefa.
+	plannedCat := extractEvidenceRefValue(claimed.EvidenceRefs, "planned_category:")
+	item.PlannedCategory = plannedCat
 	cls := selector.ClassifyTask(selector.TaskClassificationInput{
 		TaskKind:          claimed.Kind,
 		Title:             claimed.Title,
@@ -597,7 +639,11 @@ func executeAgentQueueTask(
 		ValidationProfile: string(profile),
 		PreviousAttempts:  claimed.Attempts - 1,
 	})
+	item.EffectiveCategory = string(cls.Category)
 	item.TaskCategory = string(cls.Category)
+	if plannedCat != "" && plannedCat != item.EffectiveCategory {
+		claimed.EvidenceRefs = append(claimed.EvidenceRefs, fmt.Sprintf("category_reclassified:%s->%s", plannedCat, item.EffectiveCategory))
+	}
 
 	effectiveModel := strings.TrimSpace(claimed.RequestedModel)
 	if effectiveModel == "" {
