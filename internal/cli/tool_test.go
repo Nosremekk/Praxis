@@ -38,6 +38,8 @@ func initCLITestRepo(t *testing.T, files map[string][]byte) string {
 		}
 	}
 	runGit("init", "-b", "main")
+	runGit("config", "user.name", "Praxis CLI Test")
+	runGit("config", "user.email", "cli@praxis.local")
 	runGit("add", ".")
 	runGit("commit", "-m", "baseline")
 	return dir

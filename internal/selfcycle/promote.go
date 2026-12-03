@@ -48,6 +48,8 @@ type PromotionRequest struct {
 	GrantAuth             *GrantPromotionAuth
 	ApprovalLedgerPath    string
 	CommitTitle           string
+	CommitAuthorName      string // opcional: override explícito (fallback: PRAXIS_GIT_AUTHOR_NAME -> git config --local)
+	CommitAuthorEmail     string // opcional: override explícito (fallback: PRAXIS_GIT_AUTHOR_EMAIL -> git config --local)
 	AuthorizePromotion    bool
 	Now                   func() time.Time
 }
@@ -343,13 +345,22 @@ func PromoteApprovedCandidate(ctx context.Context, req PromotionRequest) (Promot
 	if targetRepo == "" {
 		targetRepo = "."
 	}
+
+	// Resolve e valida identidade Git dedicada ANTES de aplicar qualquer patch (fail-closed).
+	// Nunca depende de ~/.gitconfig global nem usa automaticamente a identidade pessoal do operador.
+	authorName, authorEmail, idErr := resolvePromotionGitIdentity(ctx, targetRepo, req)
+	if idErr != nil {
+		return PromotionResult{Plan: plan, Approval: approval}, fmt.Errorf("%w: %v", ErrPromotionBlocked, idErr)
+	}
+
 	if err := applyPatchStrict(ctx, targetRepo, plan.DiffBytes); err != nil {
 		return PromotionResult{Plan: plan, Approval: approval}, fmt.Errorf("%w: %v", ErrPromotionBlocked, err)
 	}
 
 	addArgs := append([]string{"add", "--"}, plan.Files...)
 	if _, err := runGitInDir(ctx, targetRepo, addArgs...); err != nil {
-		return PromotionResult{Plan: plan, Approval: approval}, fmt.Errorf("stage promoted files: %w", err)
+		rollbackAppliedPromotionFiles(ctx, targetRepo, plan.Files)
+		return PromotionResult{Plan: plan, Approval: approval}, fmt.Errorf("stage promoted files (rolled back cleanly): %w", err)
 	}
 
 	title := strings.TrimSpace(req.CommitTitle)
@@ -366,8 +377,9 @@ func PromoteApprovedCandidate(ctx context.Context, req PromotionRequest) (Promot
 			title, plan.ProjectID, plan.Profile, plan.TaskID, plan.BaseCommit, plan.ManifestHash, plan.CandidateHash, plan.DiffSHA256, approval.ApprovedBy, approval.ApprovalHash, plan.OriginalProviderID)
 	}
 
-	if _, err := runGitInDir(ctx, targetRepo, "commit", "-m", msg); err != nil {
-		return PromotionResult{Plan: plan, Approval: approval}, fmt.Errorf("commit promoted candidate: %w", err)
+	if _, err := runGitInDir(ctx, targetRepo, "-c", "user.name="+authorName, "-c", "user.email="+authorEmail, "commit", "-m", msg); err != nil {
+		rollbackAppliedPromotionFiles(ctx, targetRepo, plan.Files)
+		return PromotionResult{Plan: plan, Approval: approval}, fmt.Errorf("commit promoted candidate (rolled back cleanly): %w", err)
 	}
 
 	newHead, err := runGitInDir(ctx, targetRepo, "rev-parse", "HEAD")
@@ -437,4 +449,50 @@ func appendPromotionLedger(ledgerPath string, entry PromotionLedgerEntry) error 
 		return err
 	}
 	return os.WriteFile(ledgerPath, append(out, '\n'), 0o600)
+}
+
+// resolvePromotionGitIdentity resolve a identidade Git dedicada para commits locais do Praxis
+// seguindo precedência explícita: PromotionRequest -> PRAXIS_GIT_AUTHOR_NAME/EMAIL ->
+// git config --local do repositório alvo. Nunca depende de ~/.gitconfig global do operador.
+func resolvePromotionGitIdentity(ctx context.Context, targetRepo string, req PromotionRequest) (string, string, error) {
+	name := strings.TrimSpace(req.CommitAuthorName)
+	email := strings.TrimSpace(req.CommitAuthorEmail)
+	if name == "" {
+		name = strings.TrimSpace(os.Getenv("PRAXIS_GIT_AUTHOR_NAME"))
+	}
+	if email == "" {
+		email = strings.TrimSpace(os.Getenv("PRAXIS_GIT_AUTHOR_EMAIL"))
+	}
+	if name == "" {
+		if out, err := runGitInDir(ctx, targetRepo, "config", "--local", "--get", "user.name"); err == nil {
+			name = strings.TrimSpace(string(out))
+		}
+	}
+	if email == "" {
+		if out, err := runGitInDir(ctx, targetRepo, "config", "--local", "--get", "user.email"); err == nil {
+			email = strings.TrimSpace(string(out))
+		}
+	}
+	if name == "" || email == "" {
+		return "", "", fmt.Errorf("identidade Git dedicada não configurada (informe -git-author-name/-git-author-email, PRAXIS_GIT_AUTHOR_NAME/PRAXIS_GIT_AUTHOR_EMAIL ou git config --local user.name/user.email no repositório alvo)")
+	}
+	return name, email, nil
+}
+
+// rollbackAppliedPromotionFiles reverte cirurgicamente alterações aplicadas e staged caso git add
+// ou git commit falhem, preservando o repositório alvo limpo sem usar git reset --hard.
+func rollbackAppliedPromotionFiles(ctx context.Context, targetRepo string, files []string) {
+	if len(files) == 0 {
+		return
+	}
+	resetArgs := append([]string{"reset", "-q", "HEAD", "--"}, files...)
+	_, _ = runGitInDir(ctx, targetRepo, resetArgs...)
+	for _, rel := range files {
+		clean := filepath.ToSlash(filepath.Clean(rel))
+		if _, err := runGitInDir(ctx, targetRepo, "ls-files", "--error-unmatch", "--", clean); err == nil {
+			_, _ = runGitInDir(ctx, targetRepo, "checkout", "--", clean)
+		} else {
+			_ = os.Remove(filepath.Join(targetRepo, filepath.FromSlash(clean)))
+		}
+	}
 }

@@ -40,7 +40,20 @@ type PodmanRootlessConfig struct {
 // PodmanRootlessBackend implementa ExecutionBackend utilizando `podman` rootless
 // exclusivamente via os/exec com argumentos estruturados (zero shell).
 type PodmanRootlessBackend struct {
-	cfg PodmanRootlessConfig
+	cfg            PodmanRootlessConfig
+	mu             sync.Mutex
+	selinuxChecked bool
+	selinuxActive  bool
+}
+
+func (b *PodmanRootlessBackend) isSELinuxActive() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.selinuxChecked {
+		return b.selinuxActive
+	}
+	_, err := os.Stat("/sys/fs/selinux/enforce")
+	return err == nil
 }
 
 // NewPodmanRootlessBackend cria o backend mínimo Podman rootless.
@@ -160,6 +173,10 @@ func (b *PodmanRootlessBackend) Capabilities(ctx context.Context) (BackendCapabi
 	if info.Host.Security.SeccompProfilePath != "" {
 		rep.Seccomp = CapabilityAnnounced
 	}
+	b.mu.Lock()
+	b.selinuxChecked = true
+	b.selinuxActive = info.Host.Security.SELinuxEnabled
+	b.mu.Unlock()
 	if info.Host.Security.SELinuxEnabled {
 		rep.MACLabeling = CapabilityAnnounced
 	} else {
@@ -394,10 +411,11 @@ func (b *PodmanRootlessBackend) BuildRunArgs(containerName string, spec Executio
 		args = append(args, "--label", sanitizeContainerToken(k)+"="+sanitizeContainerToken(v))
 	}
 
-	// Workspace autorizado em RW (com relabel SELinux privado :Z quando SELinux ativo).
+	// Workspace autorizado em RW (com relabel SELinux privado :Z somente quando SELinux está ativo no host).
+	useSELinuxLabels := !spec.DisableSELinux && b.isSELinuxActive()
 	workAbs, _ := filepath.Abs(spec.WorkDir)
 	rwOpt := ":rw"
-	if !spec.DisableSELinux {
+	if useSELinuxLabels {
 		rwOpt = ":rw,Z"
 	}
 	args = append(args, "-v", workAbs+":"+cWorkDir+rwOpt, "-w", cWorkDir)
@@ -411,12 +429,12 @@ func (b *PodmanRootlessBackend) BuildRunArgs(containerName string, spec Executio
 		}
 	}
 
-	// Montagens explícitas validadas (:ro,z para compartilhamento somente leitura sob SELinux).
+	// Montagens explícitas validadas (:ro,z para compartilhamento somente leitura quando SELinux ativo).
 	for _, m := range spec.Mounts {
 		srcAbs, _ := filepath.Abs(m.Source)
 		mode := rwOpt
 		if m.ReadOnly {
-			if !spec.DisableSELinux {
+			if useSELinuxLabels {
 				mode = ":ro,z"
 			} else {
 				mode = ":ro"

@@ -6,7 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased] — Proposed `v0.1.0-alpha.1`
+## [Unreleased] — Phase 3.0.3.1 Portability + Proposed `v0.1.0-alpha.1`
+
+### Fixed (Phase 3.0.3.1 — Linux Portability & Independent Installation)
+
+- **Dedicated Git Identity & Safe Commit Rollback:** `PromoteApprovedCandidate` now validates explicit Git identity (`-git-author-name`/`-git-author-email`, `PRAXIS_GIT_AUTHOR_NAME`/`PRAXIS_GIT_AUTHOR_EMAIL`, or repository `--local` config) before patching, never relying on global `~/.gitconfig`, and rolls back staged/applied files cleanly without consuming approval ledger entries if `git commit` fails.
+- **Trusted External Toolchain Discovery & Minimal Bubblewrap Mounts:** `internal/tools/executor.go` supports versioned Go toolchains outside `/usr` (`/opt/praxis/bin`, `PRAXIS_TRUSTED_BIN_DIRS`, `PRAXIS_TRUSTED_TOOLCHAIN_DIRS`) with strict canonical symlink, ownership, non-world-writable, and anti-workspace-substitution checks; mounts only `GOROOT`, trusted bin dir, and read-only `GOMODCACHE` inside Bubblewrap (never `/opt` wholesale), enforcing `GOPROXY=off`, `GOSUMDB=off`, `GOTOOLCHAIN=local`, and validated `GOMAXPROCS`.
+- **POSIX Shell JSON Fixture Portability:** Replaced non-portable `echo` with `\n` escapes by `printf '%s\n'` in test fake binaries so fixtures work identically under Ubuntu `dash` and Fedora `bash`.
+- **Podman Without SELinux & Explicit CGO/`-race` Diagnostics:** `PodmanRootlessBackend` omits SELinux `:Z`/`:z` mount suffixes when SELinux is disabled on the host (e.g., Ubuntu 24.04 with AppArmor); `validator.RunOfficialValidation` reports an explicit failure diagnostic when `RunRace=true` is requested with `CGO_ENABLED=0` or no C compiler.
+
+---
+
+## Proposed `v0.1.0-alpha.1`
 
 > **Release proposal status:** Pending explicit owner authorization to create the Git tag `v0.1.0-alpha.1` and publish a GitHub Release. Compatible with `internal/version/version.go` (`0.1.0-dev` -> `0.1.0-alpha.1`).
 

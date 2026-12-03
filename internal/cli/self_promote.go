@@ -54,6 +54,8 @@ func runSelfPromote(args []string, appPaths config.AppPaths, dbPath string, stdo
 		approver           string
 		ledgerPath         string
 		commitTitle        string
+		gitAuthorName      string
+		gitAuthorEmail     string
 		integratedCommit   string
 		dryRun             bool
 		authorizePromotion bool
@@ -71,6 +73,8 @@ func runSelfPromote(args []string, appPaths config.AppPaths, dbPath string, stdo
 	fs.StringVar(&approver, "approved-by", "", "identidade explícita do proprietário humano aprovador (obrigatório na promoção real)")
 	fs.StringVar(&ledgerPath, "approval-ledger", "", "caminho opcional do ledger JSON para impedir reutilização de aprovações")
 	fs.StringVar(&commitTitle, "commit-title", "", "título opcional do commit local resultante")
+	fs.StringVar(&gitAuthorName, "git-author-name", "", "nome de autor Git dedicado para o commit (opcional; fallback: PRAXIS_GIT_AUTHOR_NAME ou git config --local)")
+	fs.StringVar(&gitAuthorEmail, "git-author-email", "", "email de autor Git dedicado para o commit (opcional; fallback: PRAXIS_GIT_AUTHOR_EMAIL ou git config --local)")
 	fs.StringVar(&integratedCommit, "commit", "", "hash do commit já integrado no repositório alvo (obrigatório em -reconcile)")
 	fs.BoolVar(&dryRun, "dry-run", false, "verifica integridade, baseline, escopo e aplicabilidade sem modificar o repositório nem o SQLite")
 	fs.BoolVar(&authorizePromotion, "authorize-promotion", false, "autorização humana explícita para integrar o diff aprovado")
@@ -138,6 +142,8 @@ func runSelfPromote(args []string, appPaths config.AppPaths, dbPath string, stdo
 		Approver:              strings.TrimSpace(approver),
 		ApprovalLedgerPath:    strings.TrimSpace(ledgerPath),
 		CommitTitle:           strings.TrimSpace(commitTitle),
+		CommitAuthorName:      strings.TrimSpace(gitAuthorName),
+		CommitAuthorEmail:     strings.TrimSpace(gitAuthorEmail),
 		AuthorizePromotion:    authorizePromotion,
 	}
 

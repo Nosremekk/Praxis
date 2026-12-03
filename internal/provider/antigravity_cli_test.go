@@ -612,7 +612,7 @@ func TestAntigravityCLI_ModeIgnoredWarningAndBlocking(t *testing.T) {
 	script := writeFakeAgyScript(t, `
 echo "1" >> "`+counterFile+`"
 echo 'warning: --mode plan has no effect while slash command expansion is disabled.' >&2
-echo '{"status":"SUCCESS","response":"PRAXIS_OK\n","num_turns":1}'
+printf '%s\n' '{"status":"SUCCESS","response":"PRAXIS_OK\n","num_turns":1}'
 `)
 	cfgBlock := DefaultSafeAntigravityCLIConfig(auth)
 	cfgBlock.BinaryPath = script

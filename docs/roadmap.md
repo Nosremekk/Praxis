@@ -52,7 +52,8 @@ flowchart LR
 ### Fases 2.5–2.6 — Validação Real Local (Experimentos A, B e C), Reconciliação e Encerramento da Fase 2 `[CONCLUÍDA]`
 - Integração completa da fila real com `PodmanRootlessBackend`, emissão ativa de evidência de confinamento (`-verify-confinement`), `PromptBuilder v2`, preservação de prompts/respostas/telemetria, política configurável de timeouts `T0`–`T4` com deadlines separados, reconciliação criptográfica persistente (`self-promote -reconcile`) e validação real ponta a ponta nos Experimentos A (determinístico), B (documental supervisionado + promoção humana + reconciliação) e C (`unattended` + validação Go com 10 subtestes protegidos + auto-promoção local N4). Detalhes em `docs/operations/phase-2-experiments-report.md`.
 
-### Fase 3.0 — Implantação Experimental na VPS `[PRÓXIMA ETAPA]`
+### Fase 3.0 — Implantação Experimental na VPS `[EM ANDAMENTO]`
+- **Fase 3.0.3.1 — Portabilidade Linux e Instalação Independente `[CONCLUÍDA]`:** suporte seguro a toolchains externos (`/opt/praxis/bin` + `PRAXIS_TRUSTED_BIN_DIRS`/`PRAXIS_TRUSTED_TOOLCHAIN_DIRS`) com validação canônica e montagens mínimas no Bubblewrap, identidade Git dedicada + rollback seguro de commit na promoção, portabilidade `dash`/`bash` nas fixtures JSON, detecção de ausência de SELinux no Podman 4.9.3 (Ubuntu 24.04 + AppArmor), propagação segura de `GOMAXPROCS` e diagnóstico explícito de CGO/`-race`.
 - Operação contínua em VPS Linux `amd64` compartilhada (4 GB de RAM) com `systemd`/cgroups v2, limites estritos de CPU/RAM e serialização entre agente e validação pesada.
 
 ### Fase 3.1 — Interface Web e Relatórios `[PLANEJADA]`

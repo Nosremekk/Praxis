@@ -185,7 +185,7 @@ case "$1" in
     exit 0 ;;
   run)
     printf '%s\n' "$@" > "`+runArgsLog+`"
-    echo '{"conversation_id":"00000000-0000-0000-0000-000000000000","status":"SUCCESS","response":"PRAXIS_OK\n","duration_seconds":1.5,"num_turns":1,"usage":{"input_tokens":10805,"output_tokens":38,"thinking_tokens":32,"cache_read_tokens":0,"total_tokens":10843}}'
+    printf '%s\n' '{"conversation_id":"00000000-0000-0000-0000-000000000000","status":"SUCCESS","response":"PRAXIS_OK\n","duration_seconds":1.5,"num_turns":1,"usage":{"input_tokens":10805,"output_tokens":38,"thinking_tokens":32,"cache_read_tokens":0,"total_tokens":10843}}'
     exit 0 ;;
   inspect) echo '{"OOMKilled":false,"ExitCode":0}'; exit 0 ;;
   rm) exit 0 ;;

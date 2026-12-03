@@ -29,7 +29,9 @@ var (
 	ErrCommandTimeout       = errors.New("command timed out")
 	ErrCommandCanceled      = errors.New("command canceled")
 
-	trustedBinDirs = []string{"/usr/bin", "/bin", "/usr/local/bin"}
+	trustedBinDirs = []string{"/usr/bin", "/bin", "/usr/local/bin", "/usr/local/go/bin", "/opt/praxis/bin"}
+
+	trustedCanonicalRoots = []string{"/usr", "/bin", "/lib", "/lib64", "/opt/praxis/toolchains", "/opt/praxis/bin"}
 )
 
 // CommandRequest descreve uma execução controlada de binário externo sem shell intermediário.
@@ -51,6 +53,10 @@ type CommandRequest struct {
 	PythonVenvDir string
 	// ExtraEnv permite ao supervisor injetar variáveis determinísticas adicionais (ex.: PYTHONDONTWRITEBYTECODE=1).
 	ExtraEnv []string
+	// TrustedBinDirs permite sobrescrever/estender explicitamente diretórios confiáveis de binários (ex.: testes ou toolchain versionado).
+	TrustedBinDirs []string
+	// TrustedToolchainRoots restringe quais raízes canônicas são aceitas como alvo de links simbólicos de toolchains.
+	TrustedToolchainRoots []string
 }
 
 // CommandResult registra a saída separada, código de saída e duração real da execução.
@@ -75,17 +81,31 @@ var allowedSupervisorExtraEnv = map[string]bool{
 	"LC_ALL":                  true,
 	"LANG":                    true,
 	"TZ":                      true,
+	"GOMAXPROCS":              true,
 }
 
 func validateSupervisorExtraEnv(extra []string) error {
 	for _, kv := range extra {
-		k, _, ok := strings.Cut(kv, "=")
+		k, v, ok := strings.Cut(kv, "=")
 		key := strings.TrimSpace(k)
 		if !ok || key == "" {
 			return fmt.Errorf("%w: invalid ExtraEnv entry %q", ErrInvalidCommand, kv)
 		}
 		if !allowedSupervisorExtraEnv[key] {
 			return fmt.Errorf("%w: ExtraEnv key %q is forbidden by supervisor allowlist", ErrInvalidCommand, key)
+		}
+		if key == "GOMAXPROCS" {
+			val := strings.TrimSpace(v)
+			n := 0
+			for _, r := range val {
+				if r < '0' || r > '9' {
+					return fmt.Errorf("%w: invalid GOMAXPROCS value %q", ErrInvalidCommand, val)
+				}
+				n = n*10 + int(r-'0')
+			}
+			if val == "" || n <= 0 {
+				return fmt.Errorf("%w: GOMAXPROCS must be a positive integer (got %q)", ErrInvalidCommand, val)
+			}
 		}
 	}
 	return nil
@@ -156,15 +176,17 @@ func (e *CommandExecutor) Run(ctx context.Context, req CommandRequest) (CommandR
 	}
 
 	var resolvedBin string
+	var canonicalBin string
 	if execName == "python3" && strings.TrimSpace(req.PythonVenvDir) != "" {
 		venvPy := filepath.Join(filepath.Clean(req.PythonVenvDir), "bin", "python3")
 		if st, stErr := os.Stat(venvPy); stErr != nil || st.IsDir() {
 			return res, fmt.Errorf("%w: python3 not found in venv %q", ErrInvalidCommand, req.PythonVenvDir)
 		}
 		resolvedBin = venvPy
+		canonicalBin = venvPy
 	} else {
 		var err error
-		resolvedBin, err = resolveTrustedExecutable(execName)
+		resolvedBin, canonicalBin, err = resolveTrustedExecutableWithPolicy(execName, req.WorkDir, e.hostEnv(), req.TrustedBinDirs, req.TrustedToolchainRoots)
 		if err != nil {
 			return res, err
 		}
@@ -194,7 +216,7 @@ func (e *CommandExecutor) Run(ctx context.Context, req CommandRequest) (CommandR
 
 	allowlist := req.EnvAllowlist
 	if len(allowlist) == 0 {
-		allowlist = append(append([]string(nil), provider.DefaultEnvAllowlist...), "GOCACHE", "GOMODCACHE", "GOPATH", "GOTOOLCHAIN")
+		allowlist = append(append([]string(nil), provider.DefaultEnvAllowlist...), "GOCACHE", "GOMODCACHE", "GOPATH", "GOTOOLCHAIN", "GOMAXPROCS", "GOROOT")
 	}
 	safeEnv, _ := provider.BuildSafeEnv(e.hostEnv(), allowlist)
 
@@ -205,10 +227,24 @@ func (e *CommandExecutor) Run(ctx context.Context, req CommandRequest) (CommandR
 	finalArgs := req.Args
 	if reqIso == isolation.LevelSandbox {
 		var roBinds []string
+		// Monta exclusivamente o diretório do binário/symlink confiável quando fora de /usr|/bin|/lib (nunca /opt inteiro!).
+		binDir := filepath.Dir(resolvedBin)
+		if !isStandardSystemRoot(binDir) {
+			roBinds = append(roBinds, binDir)
+		}
+		if execName == "go" || execName == "gofmt" {
+			goRoot := detectGoRoot(execName, resolvedBin, canonicalBin, e.hostEnv())
+			if goRoot != "" && !isStandardSystemRoot(goRoot) {
+				roBinds = append(roBinds, goRoot)
+			}
+			if goRoot != "" {
+				safeEnv = setEnvVar(safeEnv, "GOROOT", goRoot)
+			}
+		}
 		if execName == "go" {
 			// Monta exclusivamente GOMODCACHE em modo somente leitura (sem expor $HOME nem rede)
 			// e direciona caches graváveis (GOCACHE/HOME/GOPATH) para /tmp efêmero dentro do bwrap.
-			if modCache := detectGoModCache(resolvedBin); modCache != "" {
+			if modCache := detectGoModCache(resolvedBin, e.hostEnv()); modCache != "" {
 				roBinds = append(roBinds, modCache)
 				safeEnv = setEnvVar(safeEnv, "GOMODCACHE", modCache)
 			}
@@ -216,6 +252,8 @@ func (e *CommandExecutor) Run(ctx context.Context, req CommandRequest) (CommandR
 			safeEnv = setEnvVar(safeEnv, "GOCACHE", "/tmp/praxis-gocache")
 			safeEnv = setEnvVar(safeEnv, "GOPATH", "/tmp/praxis-gopath")
 			safeEnv = setEnvVar(safeEnv, "GOPROXY", "off")
+			safeEnv = setEnvVar(safeEnv, "GOSUMDB", "off")
+			safeEnv = setEnvVar(safeEnv, "GOTOOLCHAIN", "local")
 		} else if execName == "python3" {
 			// Isola ambiente Python dentro do bwrap: HOME em /tmp, sem .pyc, sem user site-packages,
 			// e virtualenv (quando informado pelo supervisor) montado estritamente em modo :ro.
@@ -305,10 +343,21 @@ func (e *CommandExecutor) Run(ctx context.Context, req CommandRequest) (CommandR
 	return res, nil
 }
 
-func detectGoModCache(goBin string) string {
+func detectGoModCache(goBin string, hostEnv []string) string {
+	// Respeita GOMODCACHE explícito configurado no ambiente do supervisor (ex.: /opt/praxis/cache/gomod).
+	for _, kv := range hostEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == "GOMODCACHE" && strings.TrimSpace(v) != "" {
+			clean := filepath.Clean(strings.TrimSpace(v))
+			if info, err := os.Stat(clean); err == nil && info.IsDir() {
+				return clean
+			}
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, goBin, "env", "GOMODCACHE").Output()
+	cmd := exec.CommandContext(ctx, goBin, "env", "GOMODCACHE")
+	cmd.Env = hostEnv
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}
@@ -320,6 +369,44 @@ func detectGoModCache(goBin string) string {
 		return dir
 	}
 	return ""
+}
+
+func detectGoRoot(execName, resolvedBin, canonicalBin string, hostEnv []string) string {
+	if execName == "go" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, resolvedBin, "env", "GOROOT")
+		cmd.Env = hostEnv
+		if out, err := cmd.Output(); err == nil {
+			dir := strings.TrimSpace(string(out))
+			if dir != "" {
+				if info, stErr := os.Stat(dir); stErr == nil && info.IsDir() {
+					return filepath.Clean(dir)
+				}
+			}
+		}
+	}
+	// Fallback determinístico para gofmt (ex.: /opt/praxis/toolchains/go1.26.11/bin/gofmt -> .../go1.26.11).
+	if canonicalBin != "" {
+		parent := filepath.Dir(canonicalBin)
+		if filepath.Base(parent) == "bin" {
+			root := filepath.Dir(parent)
+			if info, err := os.Stat(root); err == nil && info.IsDir() {
+				return filepath.Clean(root)
+			}
+		}
+	}
+	return ""
+}
+
+func isStandardSystemRoot(path string) bool {
+	clean := filepath.Clean(path)
+	for _, root := range []string{"/usr", "/bin", "/lib", "/lib64"} {
+		if clean == root || strings.HasPrefix(clean, root+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func setEnvVar(env []string, key, val string) []string {
@@ -334,14 +421,174 @@ func setEnvVar(env []string, key, val string) []string {
 }
 
 func resolveTrustedExecutable(name string) (string, error) {
-	for _, dir := range trustedBinDirs {
-		candidate := filepath.Join(dir, name)
-		info, err := os.Stat(candidate)
-		if err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return candidate, nil
+	resolved, _, err := resolveTrustedExecutableWithPolicy(name, "", os.Environ(), nil, nil)
+	return resolved, err
+}
+
+// resolveTrustedExecutableWithPolicy localiza um executável exclusivamente em diretórios
+// confiáveis (padrões do sistema + PRAXIS_TRUSTED_BIN_DIRS ou override explícito), validando
+// propriedade (root ou UID do supervisor), ausência de permissão world-writable e destino
+// canônico de links simbólicos (rejeitando workspace, /tmp ou diretórios não confiáveis).
+func resolveTrustedExecutableWithPolicy(name, workDir string, hostEnv []string, explicitBinDirs, explicitCanonRoots []string) (string, string, error) {
+	searchDirs := append([]string(nil), explicitBinDirs...)
+	if envDirs := envLookup(hostEnv, "PRAXIS_TRUSTED_BIN_DIRS"); envDirs != "" {
+		for _, d := range filepath.SplitList(envDirs) {
+			if clean := strings.TrimSpace(d); clean != "" && filepath.IsAbs(clean) {
+				searchDirs = append(searchDirs, filepath.Clean(clean))
+			}
 		}
 	}
-	return "", fmt.Errorf("%w: %q", ErrUntrustedExecutable, name)
+	searchDirs = append(searchDirs, trustedBinDirs...)
+
+	allowedRoots := append([]string(nil), explicitCanonRoots...)
+	allowedRoots = append(allowedRoots, explicitBinDirs...)
+	if envRoots := envLookup(hostEnv, "PRAXIS_TRUSTED_TOOLCHAIN_DIRS"); envRoots != "" {
+		for _, r := range filepath.SplitList(envRoots) {
+			if clean := strings.TrimSpace(r); clean != "" && filepath.IsAbs(clean) {
+				allowedRoots = append(allowedRoots, filepath.Clean(clean))
+			}
+		}
+	}
+	if envDirs := envLookup(hostEnv, "PRAXIS_TRUSTED_BIN_DIRS"); envDirs != "" {
+		for _, d := range filepath.SplitList(envDirs) {
+			if clean := strings.TrimSpace(d); clean != "" && filepath.IsAbs(clean) {
+				allowedRoots = append(allowedRoots, filepath.Clean(clean))
+			}
+		}
+	}
+	allowedRoots = append(allowedRoots, trustedCanonicalRoots...)
+
+	var canonWorkDir string
+	if strings.TrimSpace(workDir) != "" {
+		if abs, err := filepath.Abs(workDir); err == nil {
+			if ev, evErr := filepath.EvalSymlinks(abs); evErr == nil {
+				canonWorkDir = filepath.Clean(ev)
+			} else {
+				canonWorkDir = filepath.Clean(abs)
+			}
+		}
+	}
+
+	seen := make(map[string]bool, len(searchDirs))
+	for _, dir := range searchDirs {
+		cleanDir := filepath.Clean(dir)
+		if seen[cleanDir] || !filepath.IsAbs(cleanDir) {
+			continue
+		}
+		seen[cleanDir] = true
+		if isInsidePath(cleanDir, canonWorkDir) {
+			continue
+		}
+		// Diretórios configurados via env ou padrão nunca podem estar em /tmp, /var/tmp ou /dev/shm.
+		if !containsPath(explicitBinDirs, cleanDir) && isUntrustedTempPath(cleanDir) {
+			continue
+		}
+		if err := validateTrustedPathOwnershipAndMode(cleanDir); err != nil {
+			continue
+		}
+		candidate := filepath.Join(cleanDir, name)
+		info, err := os.Stat(candidate)
+		if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+			continue
+		}
+		canon, err := filepath.EvalSymlinks(candidate)
+		if err != nil {
+			continue
+		}
+		canon = filepath.Clean(canon)
+		if isInsidePath(canon, canonWorkDir) {
+			return "", "", fmt.Errorf("%w: %q resolves inside workspace %q", ErrUntrustedExecutable, name, canonWorkDir)
+		}
+		if !containsPath(explicitCanonRoots, filepath.Dir(canon)) && !isUnderAnyRoot(canon, explicitCanonRoots) && isUntrustedTempPath(canon) {
+			return "", "", fmt.Errorf("%w: %q resolves to untrusted temporary path %q", ErrUntrustedExecutable, name, canon)
+		}
+		if !isUnderAnyRoot(canon, allowedRoots) {
+			return "", "", fmt.Errorf("%w: %q canonical target %q is outside trusted toolchain roots", ErrUntrustedExecutable, name, canon)
+		}
+		if err := validateTrustedPathOwnershipAndMode(canon); err != nil {
+			return "", "", fmt.Errorf("%w: %q canonical target %q failed ownership/mode check: %v", ErrUntrustedExecutable, name, canon, err)
+		}
+		if err := validateTrustedPathOwnershipAndMode(filepath.Dir(canon)); err != nil {
+			return "", "", fmt.Errorf("%w: %q canonical parent failed ownership/mode check: %v", ErrUntrustedExecutable, name, err)
+		}
+		return candidate, canon, nil
+	}
+	return "", "", fmt.Errorf("%w: %q", ErrUntrustedExecutable, name)
+}
+
+func validateTrustedPathOwnershipAndMode(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm()&0o002 != 0 {
+		return fmt.Errorf("path %q is world-writable (mode=%o)", path, info.Mode().Perm())
+	}
+	// Raízes padrão do sistema (/usr, /bin, /lib, /lib64) podem aparecer como overflowuid (65534)
+	// dentro de user namespaces não privilegiados; a ausência de bit world-writable garante integridade.
+	if isStandardSystemRoot(path) {
+		return nil
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		euid := uint32(os.Geteuid())
+		if st.Uid != 0 && st.Uid != euid && st.Uid != 65534 {
+			return fmt.Errorf("path %q owned by uid %d (expected root or %d)", path, st.Uid, euid)
+		}
+	}
+	return nil
+}
+
+func envLookup(env []string, key string) string {
+	prefix := key + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return strings.TrimPrefix(kv, prefix)
+		}
+	}
+	return ""
+}
+
+func isInsidePath(target, base string) bool {
+	if base == "" {
+		return false
+	}
+	t := filepath.Clean(target)
+	b := filepath.Clean(base)
+	return t == b || strings.HasPrefix(t, b+"/")
+}
+
+func isUntrustedTempPath(p string) bool {
+	clean := filepath.Clean(p)
+	for _, tmp := range []string{"/tmp", "/var/tmp", "/dev/shm"} {
+		if clean == tmp || strings.HasPrefix(clean, tmp+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnderAnyRoot(p string, roots []string) bool {
+	clean := filepath.Clean(p)
+	for _, r := range roots {
+		cr := filepath.Clean(r)
+		if cr == "" || !filepath.IsAbs(cr) {
+			continue
+		}
+		if clean == cr || strings.HasPrefix(clean, cr+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func containsPath(list []string, target string) bool {
+	ct := filepath.Clean(target)
+	for _, item := range list {
+		if filepath.Clean(item) == ct {
+			return true
+		}
+	}
+	return false
 }
 
 func isShellName(name string) bool {

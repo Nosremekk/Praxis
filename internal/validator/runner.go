@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -245,16 +246,22 @@ func RunOfficialValidation(ctx context.Context, candidateDir string, opts RunOpt
 
 	// 4. Detector de race (SOMENTE se explicitamente habilitado; caso contrário permanece CheckNotExecuted).
 	if opts.RunRace {
-		raceRes, raceErr := runStep("go", nil, "test", "-race", "-count=1", "./...")
-		if isInterruptedErr(raceErr) {
-			summary.RaceStatus = CheckInterrupted
-			summary.ExitCode = nonZero(raceRes.ExitCode)
-		} else if raceErr != nil || raceRes.ExitCode != 0 {
+		if diag := checkRaceDetectorPrerequisites(); diag != "" {
 			summary.RaceStatus = CheckFailed
-			summary.ExitCode = nonZero(raceRes.ExitCode)
+			summary.ExitCode = nonZero(summary.ExitCode)
+			summary.StreamDiagnostics = append(summary.StreamDiagnostics, diag)
 		} else {
-			summary.RaceStatus = CheckPassed
-			summary.RaceOK = true
+			raceRes, raceErr := runStep("go", nil, "test", "-race", "-count=1", "./...")
+			if isInterruptedErr(raceErr) {
+				summary.RaceStatus = CheckInterrupted
+				summary.ExitCode = nonZero(raceRes.ExitCode)
+			} else if raceErr != nil || raceRes.ExitCode != 0 {
+				summary.RaceStatus = CheckFailed
+				summary.ExitCode = nonZero(raceRes.ExitCode)
+			} else {
+				summary.RaceStatus = CheckPassed
+				summary.RaceOK = true
+			}
 		}
 	}
 
@@ -294,4 +301,18 @@ func nonZero(code int) int {
 		return 1
 	}
 	return code
+}
+
+// checkRaceDetectorPrerequisites verifica explicitamente se CGO e um compilador C estão
+// disponíveis quando RunRace=true, evitando falha opaca ou omissão silenciosa do detector -race.
+func checkRaceDetectorPrerequisites() string {
+	if strings.TrimSpace(os.Getenv("CGO_ENABLED")) == "0" {
+		return "race detector unavailable: CGO_ENABLED=0 (requires CGO_ENABLED=1 and a C compiler such as gcc or clang)"
+	}
+	for _, cc := range []string{"cc", "gcc", "clang"} {
+		if _, err := exec.LookPath(cc); err == nil {
+			return ""
+		}
+	}
+	return "race detector unavailable: no C compiler (cc, gcc, clang) found in PATH"
 }

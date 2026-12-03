@@ -63,3 +63,35 @@
 - [ ] **Logs estruturados (`journald`):** direcionar `stdout`/`stderr` (`log/slog`) do serviço `praxis` para `systemd-journald` com retenção limitada (`SystemMaxUse`), sem jamais logar tokens, credenciais ou prompts brutos não sanitizados.
 - [ ] **Monitoramento agregado por cgroups v2:** coletar periodicamente `memory.current`, `memory.peak`, `cpu.stat` e `pids.current` do slice `praxis.slice` para auditar o impacto real sobre os 4 GB compartilhados com o Lectoria.
 - [ ] **Verificação pós-implantação (somente após Fase 3.0 autorizada):** validar `praxis confinement-test`, `praxis queue run -once -dry-run -verify-confinement` e uma primeira tarefa `T0` puramente determinística antes de habilitar qualquer concessão real de IA na VPS.
+
+## 7. Portabilidade Linux e Instalação Independente (Fase 3.0.3.1 — Ubuntu 24.04)
+
+### 7.1 Toolchains Externos em Diretórios Personalizados
+- O executor determinístico (`internal/tools/executor.go`) suporta toolchains oficiais fora de `/usr/bin` (incluindo `/opt/praxis/bin` -> `/opt/praxis/toolchains/go1.26.11/bin/`), configuráveis explicitamente via:
+  - `PRAXIS_TRUSTED_BIN_DIRS=/opt/praxis/bin`
+  - `PRAXIS_TRUSTED_TOOLCHAIN_DIRS=/opt/praxis/toolchains`
+- **Regras de segurança preservadas:** o `PATH` herdado nunca é aceito indiscriminadamente; links simbólicos têm o destino canônico validado contra propriedade (`root` ou UID do supervisor), ausência de permissão world-writable e exclusão de `WorkDir`, `/tmp`, `/var/tmp` e `/dev/shm`.
+- No Bubblewrap, montam-se em modo `:ro` **apenas** `GOROOT`, o diretório do symlink confiável (se fora de `/usr`) e `GOMODCACHE` (`/opt/praxis/cache/gomod`). Nunca se monta `/opt` integralmente. `HOME`, `GOCACHE` e `GOPATH` permanecem isolados em `/tmp` efêmero, com `GOPROXY=off`, `GOSUMDB=off` e `GOTOOLCHAIN=local`.
+
+### 7.2 Identidade Git Dedicada
+- Promoções locais (`self-promote` e auto-integração N4) exigem identidade Git dedicada explícita (precedência: `-git-author-name`/`-git-author-email` -> `PRAXIS_GIT_AUTHOR_NAME`/`PRAXIS_GIT_AUTHOR_EMAIL` -> `git config --local` do repositório alvo), nunca dependendo de `~/.gitconfig` global do operador.
+- Caso `git add` ou `git commit` falhem após `applyPatchStrict`, as alterações aplicadas e staged são revertidas cirurgicamente sem gravar o ledger nem consumir a autorização.
+
+### 7.3 Diferenças Fedora vs. Ubuntu 24.04 (Podman 4.9.3, SELinux, AppArmor e CGO/`-race`)
+- **SELinux ausente / AppArmor ativo:** `PodmanRootlessBackend` detecta `selinuxEnabled` via `podman info` (com fallback `/sys/fs/selinux/enforce`) e omite automaticamente `:Z`/`:z` nas montagens quando SELinux está desabilitado no host, preservando o confinamento AppArmor e `--security-opt=no-new-privileges`.
+- **Shell POSIX (`dash`):** fixtures de teste usam `printf '%s\n'` em vez de `echo` com `\n`, garantindo portabilidade idêntica entre `bash` (Fedora) e `dash` (Ubuntu `/bin/sh`).
+- **CGO e `-race`:** quando `RunRace=true` é habilitado, o validador verifica explicitamente `CGO_ENABLED!=0` e a presença de compilador C (`cc`/`gcc`/`clang`), emitindo diagnóstico explícito (`CheckFailed`) se indisponível — nunca omitindo silenciosamente.
+- **Paralelismo e custo de recompilação:** `GOMAXPROCS=1` é validado e propagado com segurança. Como o `GOCACHE` do validador é efêmero dentro do Bubblewrap (para evitar contaminação entre implementador e validador), compilações Go repetidas incorrem em rebuild a frio; em fase futura, pode-se avaliar um cache somente-leitura pré-aquecido de stdlib, mantendo sempre o `GOCACHE` gravável isolado por execução.
+
+### 7.4 Empacotamento Reproduzível, Atualização Segura e Rollback do Binário
+- **Build reproduzível com metadados Git:**
+  ```bash
+  COMMIT=$(git rev-parse --short HEAD)
+  BUILT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+    -ldflags "-s -w -X praxis/internal/version.Version=0.1.0-alpha.1+3031 -X praxis/internal/version.Commit=${COMMIT} -X praxis/internal/version.BuildTime=${BUILT}" \
+    -o /tmp/praxis-linux-amd64 ./cmd/praxis
+  sha256sum /tmp/praxis-linux-amd64
+  ```
+- **Atualização segura na VPS:** preservar o binário anterior como `/opt/praxis/bin/praxis.prev`, instalar o novo em arquivo temporário no mesmo filesystem (`/opt/praxis/bin/praxis.new`), verificar SHA-256 e `./praxis.new version`, e trocar atomicamente via `mv -f /opt/praxis/bin/praxis.new /opt/praxis/bin/praxis`.
+- **Rollback imediato:** `mv -f /opt/praxis/bin/praxis.prev /opt/praxis/bin/praxis` (o schema SQLite não sofreu alteração na Fase 3.0.3.1).
