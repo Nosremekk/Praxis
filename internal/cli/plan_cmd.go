@@ -39,6 +39,7 @@ func runPlan(args []string, appPaths config.AppPaths, dbPath string, stdout, std
 			opProfileStr    string
 			finModeStr      string
 			explicitModel   string
+			explicitTimeout time.Duration
 			requireEvidence bool
 			dryRun          bool
 			asJSON          bool
@@ -51,6 +52,7 @@ func runPlan(args []string, appPaths config.AppPaths, dbPath string, stdout, std
 		fs.StringVar(&opProfileStr, "op-profile", "balanced", "estratégia operacional (economy|balanced|performance|maximum_quality|overnight)")
 		fs.StringVar(&finModeStr, "financial-mode", string(provider.FinancialModeUnknown), "modo financeiro verificado (unknown|existing_subscription|...)")
 		fs.StringVar(&explicitModel, "model", "", "modelo explícito opcional")
+		fs.DurationVar(&explicitTimeout, "timeout", 0, "timeout explícito opcional para implementação de IA (ex.: 10m; respeita teto da categoria)")
 		fs.BoolVar(&requireEvidence, "require-evidence", false, "exige histórico observado para recomendação automática")
 		fs.BoolVar(&dryRun, "dry-run", false, "gera e valida o plano sem persistir no SQLite")
 		fs.BoolVar(&asJSON, "json", false, "exibe saída em JSON estruturado")
@@ -128,6 +130,7 @@ func runPlan(args []string, appPaths config.AppPaths, dbPath string, stdout, std
 			FinancialMode:       provider.FinancialAccessMode(strings.TrimSpace(finModeStr)),
 			RequireEvidence:     requireEvidence,
 			ExplicitModel:       explicitModel,
+			ExplicitTimeout:     explicitTimeout,
 			Now:                 time.Now().UTC(),
 		})
 		if err != nil {

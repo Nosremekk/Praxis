@@ -289,6 +289,12 @@ func (s *SQLiteStore) MaterializePlanTransactional(ctx context.Context, planID s
 		if st.Category != "" {
 			evRefs = append(evRefs, "planned_category:"+string(st.Category))
 		}
+		if st.TimeoutSource != "" {
+			evRefs = append(evRefs, "timeout_source:"+st.TimeoutSource)
+		}
+		if st.Timeout > 0 {
+			evRefs = append(evRefs, "authorized_timeout:"+st.Timeout.String())
+		}
 		if st.ModifiesCode {
 			evRefs = append(evRefs, "modifies_code:true")
 		}

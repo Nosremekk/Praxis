@@ -176,30 +176,31 @@ func EvaluateAgentConfinement(
 // ProviderImplementerConfig configura a ponte entre Project Self, ExecutionBackend
 // (Podman rootless) e o contrato de fornecedor (sem fallback nativo).
 type ProviderImplementerConfig struct {
-	Backend             isolation.ExecutionBackend
-	ProviderID          string
-	ProviderVersion     string
-	Authority           *provider.FinancialAuthority
-	Financial           provider.FinancialStatus
-	TaskID              string
-	Model               string
-	Effort              string // opcional: omitido por padrão para respeitar o esforço definido pelo ID do modelo
-	Timeout             time.Duration
-	Prompt              string
-	Image               string
-	ImageDigest         string
-	BinarySHA256        string
-	ExecutionMode       string // padrão: "accept-edits" (menor privilégio anunciado para edição)
-	DedicatedHomeDir    string
-	AgyBinaryInImage    string // caminho do binário dentro do container (ex.: /opt/agy)
-	ExtraMounts         []isolation.MountSpec
-	ForbiddenPaths      []string
-	Network             isolation.NetworkPolicy
-	Limits              isolation.ResourceLimits
-	DisableSELinux      bool
-	ConfinementEvidence *ConfinementEvidence
-	EvidenceDir         string                // opcional: persiste diagnóstico sanitizado em caso de falha do provedor
-	TelemetryOut        *ImplementerTelemetry // opcional: recebe métricas/limpeza do container e durações de etapa
+	Backend                isolation.ExecutionBackend
+	ProviderID             string
+	ProviderVersion        string
+	Authority              *provider.FinancialAuthority
+	Financial              provider.FinancialStatus
+	TaskID                 string
+	Model                  string
+	Effort                 string        // opcional: omitido por padrão para respeitar o esforço definido pelo ID do modelo
+	Timeout                time.Duration // limite exato de implementação (--print-timeout)
+	ExternalProcessTimeout time.Duration // opcional: timeout total do container (startup + impl + shutdown)
+	Prompt                 string
+	Image                  string
+	ImageDigest            string
+	BinarySHA256           string
+	ExecutionMode          string // padrão: "accept-edits" (menor privilégio anunciado para edição)
+	DedicatedHomeDir       string
+	AgyBinaryInImage       string // caminho do binário dentro do container (ex.: /opt/agy)
+	ExtraMounts            []isolation.MountSpec
+	ForbiddenPaths         []string
+	Network                isolation.NetworkPolicy
+	Limits                 isolation.ResourceLimits
+	DisableSELinux         bool
+	ConfinementEvidence    *ConfinementEvidence
+	EvidenceDir            string                // opcional: persiste diagnóstico sanitizado em caso de falha do provedor
+	TelemetryOut           *ImplementerTelemetry // opcional: recebe métricas/limpeza do container e durações de etapa
 }
 
 // FirstRealContributionAllowedScope define os únicos arquivos autorizados para a primeira tarefa real N2.
@@ -253,6 +254,10 @@ func BuildAgentExecutionSpec(cfg ProviderImplementerConfig, exportDir string) is
 		DisableSlashCmds: false, // evita anulação de --mode por incompatibilidade conhecida com --disable-slash-commands
 	})
 	agyArgs := cliProv.BuildArgs(strings.TrimSpace(cfg.Model), cfg.Timeout, `{"useG1Credits":false}`, nil, prompt)
+	specTimeout := cfg.Timeout
+	if cfg.ExternalProcessTimeout > specTimeout {
+		specTimeout = cfg.ExternalProcessTimeout
+	}
 
 	return isolation.ExecutionSpec{
 		TaskID:           cfg.TaskID,
@@ -265,7 +270,7 @@ func BuildAgentExecutionSpec(cfg ProviderImplementerConfig, exportDir string) is
 		Mounts:           append([]isolation.MountSpec(nil), cfg.ExtraMounts...),
 		Network:          netPol,
 		Limits:           cfg.Limits,
-		Timeout:          cfg.Timeout,
+		Timeout:          specTimeout,
 		Command:          append([]string{agyBin}, agyArgs...),
 		ForbiddenPaths:   append([]string(nil), cfg.ForbiddenPaths...),
 		DisableSELinux:   cfg.DisableSELinux,

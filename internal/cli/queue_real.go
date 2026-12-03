@@ -62,6 +62,22 @@ type QueueRealPreflightPlan struct {
 	WindowKey                  string                          `json:"window_key,omitempty"`
 	WindowBudgetUsed           int                             `json:"window_budget_used"`
 	WindowBudgetLimit          int                             `json:"window_budget_limit,omitempty"`
+	PlannedCategory            string                          `json:"planned_category,omitempty"`
+	EffectiveCategory          string                          `json:"effective_category,omitempty"`
+	RequestedTimeout           string                          `json:"requested_timeout,omitempty"`
+	EffectiveTimeout           string                          `json:"effective_timeout,omitempty"`
+	TimeoutSource              string                          `json:"timeout_source,omitempty"`
+	StartupTimeout             string                          `json:"startup_timeout,omitempty"`
+	ImplementationTimeout      string                          `json:"implementation_timeout,omitempty"`
+	ValidationTimeout          string                          `json:"validation_timeout,omitempty"`
+	ShutdownCleanupTimeout     string                          `json:"shutdown_cleanup_timeout,omitempty"`
+	ExternalProcessTimeout     string                          `json:"external_process_timeout,omitempty"`
+	TotalOperationalBudget     string                          `json:"total_operational_budget,omitempty"`
+	EffectiveDeadline          string                          `json:"effective_deadline,omitempty"`
+	WindowRemaining            string                          `json:"window_remaining,omitempty"`
+	GrantRemaining             string                          `json:"grant_remaining,omitempty"`
+	GrantMaxDuration           string                          `json:"grant_max_duration,omitempty"`
+	DeadlineCompatible         bool                            `json:"deadline_compatible"`
 	BaseCommit                 string                          `json:"base_commit"`
 	DedicatedHomeDir           string                          `json:"dedicated_home_dir,omitempty"`
 	Backend                    isolation.BackendKind           `json:"backend"`
@@ -285,6 +301,38 @@ func prepareRealQueueExecution(
 		}
 	}
 
+	// 4b. Separa os deadlines (startup, implementação, validação independente, encerramento e total operacional)
+	// e verifica compatibilidade com janela, concessão e eventual reclassificação SEM reduzir timeout silenciosamente.
+	plannedCatStr := extractEvidenceRefValue(claimed.EvidenceRefs, "planned_category:")
+	timeoutSource := extractEvidenceRefValue(claimed.EvidenceRefs, "timeout_source:")
+	effectiveCls := selector.ClassifyTask(selector.TaskClassificationInput{
+		TaskKind:          claimed.Kind,
+		Title:             claimed.Title,
+		Objective:         claimed.Objective,
+		Scope:             claimed.Scope,
+		ProtectedScopes:   proj.ProtectedScopes,
+		RelevantFileCount: len(ctxBundle.SelectedFiles),
+		ContextBytes:      ctxBundle.BudgetReport.PreparedBundleBytes,
+		DependencyCount:   len(ctxBundle.Dependencies),
+		ValidationProfile: string(profile),
+		PreviousAttempts:  max(claimed.Attempts-1, 0),
+	})
+	effectiveCatStr := string(effectiveCls.Category)
+	deadlines := scheduler.ComputeExecutionDeadlines(now, claimed.Timeout, string(profile))
+	hasExplicitOverride := timeoutSource == "plan_override" || timeoutSource == "task_override" || timeoutSource == ""
+	dlCompat := scheduler.EvaluateDeadlineCompatibility(
+		now,
+		deadlines,
+		winEval,
+		grant,
+		selector.TaskCategory(plannedCatStr),
+		effectiveCls.Category,
+		hasExplicitOverride,
+	)
+	if !dlCompat.Compatible {
+		blocking = append(blocking, dlCompat.BlockingReasons...)
+	}
+
 	// 5. Constrói o prompt efetivo (usando os bytes exatos autorizados na tarefa/ContextBundle).
 	promptBody := ""
 	if claimed.AgentRequest != nil {
@@ -321,25 +369,26 @@ func prepareRealQueueExecution(
 	}
 
 	implCfg := selfcycle.ProviderImplementerConfig{
-		Backend:          backend,
-		ProviderID:       "antigravity-cli",
-		ProviderVersion:  binVer,
-		TaskID:           claimed.ID,
-		Model:            strings.TrimSpace(effectiveModel),
-		Effort:           effEffort,
-		Timeout:          claimed.Timeout,
-		Prompt:           promptBody,
-		Image:            image,
-		ImageDigest:      imageDigest,
-		BinarySHA256:     binSHA,
-		ExecutionMode:    selfContributeDefaultExecMode,
-		DedicatedHomeDir: validHome,
-		ExtraMounts:      extraMounts,
-		ForbiddenPaths:   []string{absRepo, canonRepo, absSup, canonSup},
-		Network:          isolation.NetworkIsolatedPasta,
-		Limits:           isolation.ResourceLimits{MemoryMB: memMB, PIDsMax: pidsMax, CPUs: cpus},
-		EvidenceDir:      appPaths.EvidenceDir,
-		TelemetryOut:     &selfcycle.ImplementerTelemetry{},
+		Backend:                backend,
+		ProviderID:             "antigravity-cli",
+		ProviderVersion:        binVer,
+		TaskID:                 claimed.ID,
+		Model:                  strings.TrimSpace(effectiveModel),
+		Effort:                 effEffort,
+		Timeout:                deadlines.ImplementationTimeout,
+		ExternalProcessTimeout: deadlines.ExternalProcessTimeout,
+		Prompt:                 promptBody,
+		Image:                  image,
+		ImageDigest:            imageDigest,
+		BinarySHA256:           binSHA,
+		ExecutionMode:          selfContributeDefaultExecMode,
+		DedicatedHomeDir:       validHome,
+		ExtraMounts:            extraMounts,
+		ForbiddenPaths:         []string{absRepo, canonRepo, absSup, canonSup},
+		Network:                isolation.NetworkIsolatedPasta,
+		Limits:                 isolation.ResourceLimits{MemoryMB: memMB, PIDsMax: pidsMax, CPUs: cpus},
+		EvidenceDir:            appPaths.EvidenceDir,
+		TelemetryOut:           &selfcycle.ImplementerTelemetry{},
 	}
 	spec := selfcycle.BuildAgentExecutionSpec(implCfg, "<disposable-exported-workspace-without-.git>")
 	ev := opts.ConfinementEvidenceOverride
@@ -383,11 +432,13 @@ func prepareRealQueueExecution(
 	if baseCommit == "" {
 		baseCommit = "unknown"
 	}
+	timeoutFingerprintPart := fmt.Sprintf("impl=%s|ext=%s|val=%s|total=%s",
+		deadlines.ImplementationTimeout, deadlines.ExternalProcessTimeout, deadlines.ValidationTimeout, deadlines.TotalOperationalBudget)
 	execFP := ComputeExternalExecutionFingerprintWithDocPolicy(
 		proj.ID, canonRepo, baseCommit, claimed.ID,
 		claimed.Scope, promptSHA, profile, "", "", docPolicy,
 		strings.TrimSpace(effectiveModel), effEffort, fmt.Sprintf("N%d", claimed.AuthLevel),
-		claimed.Timeout.String(), selfContributeDefaultExecMode, confCheck.ConfigFingerprint,
+		timeoutFingerprintPart, selfContributeDefaultExecMode, confCheck.ConfigFingerprint,
 	)
 	contribAuth := EvaluateContributionAuthorization(
 		claimed.ID, claimed.Scope, execFP, opts.AuthorizeFingerprint, opts.AcceptRisksCSV,
@@ -424,6 +475,22 @@ func prepareRealQueueExecution(
 		WindowKey:                  winKey,
 		WindowBudgetUsed:           winUsed,
 		WindowBudgetLimit:          winLimit,
+		PlannedCategory:            plannedCatStr,
+		EffectiveCategory:          effectiveCatStr,
+		RequestedTimeout:           claimed.Timeout.String(),
+		EffectiveTimeout:           deadlines.ImplementationTimeout.String(),
+		TimeoutSource:              timeoutSource,
+		StartupTimeout:             deadlines.StartupTimeout.String(),
+		ImplementationTimeout:      deadlines.ImplementationTimeout.String(),
+		ValidationTimeout:          deadlines.ValidationTimeout.String(),
+		ShutdownCleanupTimeout:     deadlines.ShutdownCleanupTimeout.String(),
+		ExternalProcessTimeout:     deadlines.ExternalProcessTimeout.String(),
+		TotalOperationalBudget:     deadlines.TotalOperationalBudget.String(),
+		EffectiveDeadline:          deadlines.EffectiveDeadline.Format(time.RFC3339),
+		WindowRemaining:            dlCompat.WindowRemaining.Truncate(time.Second).String(),
+		GrantRemaining:             dlCompat.GrantRemaining.Truncate(time.Second).String(),
+		GrantMaxDuration:           dlCompat.GrantMaxDur.String(),
+		DeadlineCompatible:         dlCompat.Compatible,
 		BaseCommit:                 baseCommit,
 		DedicatedHomeDir:           validHome,
 		Backend:                    backend.Kind(),
@@ -637,7 +704,8 @@ func executeRealQueueAgentTask(
 		TaskObjective:      claimed.Objective,
 		AllowedScope:       claimed.Scope,
 		AuthLevel:          claimed.AuthLevel,
-		Timeout:            claimed.Timeout,
+		Timeout:            implCfg.ExternalProcessTimeout,
+		ValidationTimeout:  scheduler.ComputeExecutionDeadlines(now, claimed.Timeout, string(profile)).ValidationTimeout,
 		ValidatorProfile:   profile,
 		ProviderID:         implCfg.ProviderID,
 		Implementer:        impl,

@@ -64,7 +64,7 @@ func DefaultPlanLimits() PlanLimits {
 		MaxDAGDepth:        6,
 		MaxPlannedAICalls:  4,
 		MaxAttemptsPerTask: 2,
-		MaxTotalDuration:   30 * time.Minute,
+		MaxTotalDuration:   4 * time.Hour,
 		MaxContextBytes:    128 * 1024,
 		MaxEvidenceBytes:   16 * 1024 * 1024,
 		LimitsAreExact:     true,
@@ -90,6 +90,7 @@ type Subtask struct {
 	AcceptanceCriteria []string                    `json:"acceptance_criteria,omitempty"`
 	Priority           task.Priority               `json:"priority"`
 	Timeout            time.Duration               `json:"timeout"`
+	TimeoutSource      string                      `json:"timeout_source,omitempty"`
 	MaxAttempts        int                         `json:"max_attempts"`
 	RequestedModel     string                      `json:"requested_model,omitempty"`
 	RoutingDecision    *selector.SelectionDecision `json:"routing_decision,omitempty"`

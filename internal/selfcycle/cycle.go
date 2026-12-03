@@ -80,7 +80,8 @@ type CycleRequest struct {
 	AllowedScope             []string
 	AuthorizedTools          []string
 	AuthLevel                task.AuthLevel // padrão: N2 (AuthLevelDevLocal)
-	Timeout                  time.Duration  // padrão: 60s
+	Timeout                  time.Duration  // padrão: 60s (orçamento do implementador/processo externo)
+	ValidationTimeout        time.Duration  // opcional: orçamento temporal independente da validação (fallback: Timeout)
 	ValidatorProfile         validator.ValidationProfile
 	PythonVenvDir            string
 	PythonFramework          validator.PythonTestFramework
@@ -389,14 +390,18 @@ func RunCycle(ctx context.Context, req CycleRequest) (CycleResult, error) {
 		return CycleResult{}, fmt.Errorf("audit candidate: %w", err)
 	}
 
-	// 8. Validação independente (exigindo isolamento obrigatório).
+	// 8. Validação independente (exigindo isolamento obrigatório) com orçamento temporal próprio.
+	valTimeout := req.ValidationTimeout
+	if valTimeout <= 0 {
+		valTimeout = req.Timeout
+	}
 	valStart := time.Now()
 	var candRun *validator.TestRunSummary
 	realRun, runErr := validator.RunOfficialValidation(ctx, ws.WorktreePath, validator.RunOptions{
 		Profile:           profile,
 		RequiredIsolation: req.RequiredIsolation,
 		IsolationProbe:    req.IsolationProbe,
-		Timeout:           req.Timeout,
+		Timeout:           valTimeout,
 		RunRace:           req.RunRace && profile == validator.ProfileGo,
 		PythonVenvDir:     req.PythonVenvDir,
 		PythonFramework:   req.PythonFramework,

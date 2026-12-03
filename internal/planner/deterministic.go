@@ -8,6 +8,7 @@ import (
 
 	"praxis/internal/project"
 	"praxis/internal/provider"
+	"praxis/internal/scheduler"
 	"praxis/internal/selector"
 	"praxis/internal/task"
 	"praxis/internal/tools"
@@ -54,6 +55,7 @@ type DeterministicPlanRequest struct {
 	FinancialMode       provider.FinancialAccessMode
 	RequireEvidence     bool
 	ExplicitModel       string
+	ExplicitTimeout     time.Duration // opcional: override explícito do proprietário para subtarefas de IA do plano
 	Now                 time.Time
 }
 
@@ -144,16 +146,25 @@ func PlanDeterministic(_ context.Context, req DeterministicPlanRequest) (Plan, e
 		if st.MaxAttempts <= 0 {
 			st.MaxAttempts = 1
 		}
-		if st.Timeout <= 0 {
-			st.Timeout = req.Project.DefaultTimeout
-			if st.Timeout <= 0 {
-				st.Timeout = 60 * time.Second
-			}
-		}
 
-		// T0 nunca seleciona IA nem gera prompt de implementação.
+		// T0 nunca seleciona IA nem gera prompt de implementação; utiliza timeout da ferramenta.
 		if !st.NeedsAI {
 			st.Category = selector.CategoryT0
+			toolDef := scheduler.DefaultToolTimeout
+			if req.Project.DefaultTimeout > 0 && req.Project.DefaultTimeout <= scheduler.MaxToolTimeout {
+				toolDef = req.Project.DefaultTimeout
+			}
+			rt, tErr := scheduler.ResolveTaskTimeout(scheduler.TimeoutResolutionInput{
+				Category:     selector.CategoryT0,
+				ToolDefault:  toolDef,
+				TaskOverride: st.Timeout,
+			})
+			if tErr != nil {
+				return Plan{}, fmt.Errorf("subtask %q timeout policy: %w", st.ID, tErr)
+			}
+			st.Timeout = rt.Effective
+			st.TimeoutSource = rt.Source
+
 			dec := selector.SelectModel(selector.SelectionInput{
 				Now:            now,
 				TaskID:         st.ID,
@@ -176,6 +187,26 @@ func PlanDeterministic(_ context.Context, req DeterministicPlanRequest) (Plan, e
 			UserOverride:      st.Category,
 		})
 		st.Category = cls.Category
+
+		// Resolve timeout determinístico por categoria (T1-T4) com precedência explícita:
+		// task_override > plan_override > project_override (>60s explícito) > category_default.
+		// Valores legados de project.DefaultTimeout (30s/60s de projetos anteriores) não truncam
+		// silenciosamente os padrões T1-T4.
+		var projOverride time.Duration
+		if req.Project.DefaultTimeout > 60*time.Second {
+			projOverride = req.Project.DefaultTimeout
+		}
+		rt, tErr := scheduler.ResolveTaskTimeout(scheduler.TimeoutResolutionInput{
+			Category:        st.Category,
+			ProjectOverride: projOverride,
+			PlanOverride:    req.ExplicitTimeout,
+			TaskOverride:    st.Timeout,
+		})
+		if tErr != nil {
+			return Plan{}, fmt.Errorf("subtask %q timeout policy: %w", st.ID, tErr)
+		}
+		st.Timeout = rt.Effective
+		st.TimeoutSource = rt.Source
 
 		explicitModel := strings.TrimSpace(req.ExplicitModel)
 		if explicitModel == "" {
