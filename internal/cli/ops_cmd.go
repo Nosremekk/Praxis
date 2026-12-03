@@ -440,17 +440,29 @@ func runSchedule(args []string, appPaths config.AppPaths, dbPath string, stdout,
 		fs := flag.NewFlagSet("praxis schedule run", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		var (
-			dryRun         bool
-			once           bool
-			grantID        string
-			nowStr         string
-			simulatedAgent bool
-			supervisorRoot string
-			asJSON         bool
+			dryRun                 bool
+			once                   bool
+			grantID                string
+			execMode               string
+			dedicatedHome          string
+			authorizeRealInference bool
+			confirmNoPaidFallback  bool
+			authorizeFingerprint   string
+			acceptRisks            string
+			nowStr                 string
+			simulatedAgent         bool
+			supervisorRoot         string
+			asJSON                 bool
 		)
 		fs.BoolVar(&dryRun, "dry-run", false, "avalia elegibilidade e bloqueios sem executar tarefas")
 		fs.BoolVar(&once, "once", false, "executa no máximo uma tarefa")
 		fs.StringVar(&grantID, "grant", "", "ID da concessão operacional autorizada")
+		fs.StringVar(&execMode, "mode", "supervised", "modalidade de execução (supervised|unattended)")
+		fs.StringVar(&dedicatedHome, "dedicated-home", "", "perfil dedicado do provedor (nunca HOME real)")
+		fs.BoolVar(&authorizeRealInference, "authorize-real-inference", false, "autorização explícita para execução real")
+		fs.BoolVar(&confirmNoPaidFallback, "confirm-no-paid-fallback", false, "confirmação financeira explícita")
+		fs.StringVar(&authorizeFingerprint, "authorize-fingerprint", "", "fingerprint exato do dry-run")
+		fs.StringVar(&acceptRisks, "accept-risks", "", "riscos residuais aceitos separados por vírgula")
 		fs.StringVar(&nowStr, "now", "", "relógio simulado RFC3339 opcional")
 		fs.BoolVar(&simulatedAgent, "simulated-agent", false, "executa tarefas de agente em modo simulado")
 		fs.StringVar(&supervisorRoot, "supervisor-root", ".", "diretório raiz do Praxis")
@@ -545,13 +557,34 @@ func runSchedule(args []string, appPaths config.AppPaths, dbPath string, stdout,
 			return ExitOK
 		}
 
-		// Delega execução real/simulada para a fila existente (sem criar segundo motor!).
+		// Delega execução real/simulada para a fila existente (nunca contorna verificações de queue run).
 		qArgs := []string{"run", "-supervisor-root", supervisorRoot}
 		if once {
 			qArgs = append(qArgs, "-once")
 		}
 		if simulatedAgent {
 			qArgs = append(qArgs, "-simulated-agent")
+		}
+		if strings.TrimSpace(grantID) != "" {
+			qArgs = append(qArgs, "-grant", grantID)
+		}
+		if strings.TrimSpace(execMode) != "" {
+			qArgs = append(qArgs, "-mode", execMode)
+		}
+		if strings.TrimSpace(dedicatedHome) != "" {
+			qArgs = append(qArgs, "-dedicated-home", dedicatedHome)
+		}
+		if authorizeRealInference {
+			qArgs = append(qArgs, "-authorize-real-inference")
+		}
+		if confirmNoPaidFallback {
+			qArgs = append(qArgs, "-confirm-no-paid-fallback")
+		}
+		if strings.TrimSpace(authorizeFingerprint) != "" {
+			qArgs = append(qArgs, "-authorize-fingerprint", authorizeFingerprint)
+		}
+		if strings.TrimSpace(acceptRisks) != "" {
+			qArgs = append(qArgs, "-accept-risks", acceptRisks)
 		}
 		if asJSON {
 			qArgs = append(qArgs, "-json")

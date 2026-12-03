@@ -41,25 +41,26 @@ type QueueStatusReport struct {
 
 // QueueExecutionItem registra o resultado factual de uma tarefa processada pela fila.
 type QueueExecutionItem struct {
-	TaskID                string        `json:"task_id"`
-	ProjectID             string        `json:"project_id"`
-	Kind                  task.Kind     `json:"kind"`
-	Priority              task.Priority `json:"priority"`
-	TaskCategory          string        `json:"task_category,omitempty"`
-	FinalState            task.State    `json:"final_state"`
-	OperationalOutcome    string        `json:"operational_outcome"`
-	TechnicalVerdict      string        `json:"technical_verdict,omitempty"`
-	RequestedModel        string        `json:"requested_model,omitempty"`
-	SelectedModel         string        `json:"selected_model,omitempty"`
-	ObservedModel         string        `json:"observed_model,omitempty"`
-	SelectionDecisionHash string        `json:"selection_decision_hash,omitempty"`
-	ContextBundleHash     string        `json:"context_bundle_hash,omitempty"`
-	ContextDelivered      bool          `json:"context_delivered,omitempty"`
-	ExecutionFingerprint  string        `json:"execution_fingerprint,omitempty"`
-	Duration              string        `json:"duration"`
-	EvidenceRefs          []string      `json:"evidence_refs,omitempty"`
-	ReportPath            string        `json:"report_path,omitempty"`
-	Reason                string        `json:"reason,omitempty"`
+	TaskID                string                  `json:"task_id"`
+	ProjectID             string                  `json:"project_id"`
+	Kind                  task.Kind               `json:"kind"`
+	Priority              task.Priority           `json:"priority"`
+	TaskCategory          string                  `json:"task_category,omitempty"`
+	FinalState            task.State              `json:"final_state"`
+	OperationalOutcome    string                  `json:"operational_outcome"`
+	TechnicalVerdict      string                  `json:"technical_verdict,omitempty"`
+	RequestedModel        string                  `json:"requested_model,omitempty"`
+	SelectedModel         string                  `json:"selected_model,omitempty"`
+	ObservedModel         string                  `json:"observed_model,omitempty"`
+	SelectionDecisionHash string                  `json:"selection_decision_hash,omitempty"`
+	ContextBundleHash     string                  `json:"context_bundle_hash,omitempty"`
+	ContextDelivered      bool                    `json:"context_delivered,omitempty"`
+	ExecutionFingerprint  string                  `json:"execution_fingerprint,omitempty"`
+	RealPreflight         *QueueRealPreflightPlan `json:"real_preflight,omitempty"`
+	Duration              string                  `json:"duration"`
+	EvidenceRefs          []string                `json:"evidence_refs,omitempty"`
+	ReportPath            string                  `json:"report_path,omitempty"`
+	Reason                string                  `json:"reason,omitempty"`
 }
 
 // QueueRunReport consolida uma rodada operacional da fila (`praxis queue run`).
@@ -182,16 +183,30 @@ func runQueue(args []string, appPaths config.AppPaths, dbPath string, stdout, st
 			asJSON         bool
 			simulatedAgent bool
 			supervisorRoot string
+			realOpts       QueueRealExecOptions
 		)
 		fs.BoolVar(&once, "once", false, "executa no máximo uma tarefa elegível da fila")
-		fs.BoolVar(&dryRun, "dry-run", false, "inspeciona a ordem de execução sem alterar o banco nem executar tarefas")
+		fs.BoolVar(&dryRun, "dry-run", false, "inspeciona a ordem de execução e preflight real sem alterar o banco nem executar tarefas")
 		fs.BoolVar(&asJSON, "json", false, "exibe saída em JSON estruturado")
 		fs.BoolVar(&simulatedAgent, "simulated-agent", false, "usa implementador simulado determinístico em worktree descartável para tarefas kind=agent (sem inferência real)")
 		fs.StringVar(&supervisorRoot, "supervisor-root", ".", "diretório raiz do supervisor Praxis protegido pelo SelfGuard")
+		fs.StringVar(&realOpts.GrantID, "grant", "", "ID da concessão operacional persistente para execução real pela fila")
+		fs.StringVar(&realOpts.ExecutionMode, "mode", "supervised", "modalidade de execução real (supervised|unattended)")
+		fs.StringVar(&realOpts.DedicatedHomeDir, "dedicated-home", "", "diretório do perfil OAuth dedicado do provedor (nunca o HOME real)")
+		fs.StringVar(&realOpts.Image, "image", selfContributeDefaultImage, "imagem OCI do container Podman rootless")
+		fs.StringVar(&realOpts.ImageDigest, "image-digest", selfContributeDefaultImageDigest, "digest SHA-256 esperado da imagem OCI")
+		fs.IntVar(&realOpts.MemoryMB, "memory-mb", 1536, "limite de memória do container em MiB")
+		fs.IntVar(&realOpts.PIDsMax, "pids-max", 256, "limite máximo de PIDs no container")
+		fs.Float64Var(&realOpts.CPUs, "cpus", 1.5, "limite de CPUs no container")
+		fs.BoolVar(&realOpts.AuthorizeRealInference, "authorize-real-inference", false, "autorização explícita para 1 inferência real supervisionada")
+		fs.BoolVar(&realOpts.ConfirmNoPaidFallback, "confirm-no-paid-fallback", false, "confirmação financeira explícita de ausência de fallback pago")
+		fs.StringVar(&realOpts.AuthorizeFingerprint, "authorize-fingerprint", "", "execution_fingerprint exato retornado pelo -dry-run")
+		fs.StringVar(&realOpts.AcceptRisksCSV, "accept-risks", "", "lista de riscos residuais explicitamente aceitos separados por vírgula")
 		if err := fs.Parse(rest); err != nil {
 			fmt.Fprintf(stderr, "praxis queue run: %v\n", err)
 			return ExitUsage
 		}
+		realOpts.DryRun = dryRun
 
 		if !dryRun {
 			if err := appPaths.EnsureDirs(); err != nil {
@@ -229,9 +244,10 @@ func runQueue(args []string, appPaths config.AppPaths, dbPath string, stdout, st
 			for _, t := range tasks {
 				byID[t.ID] = t
 			}
+			absSupDry, _ := filepath.Abs(strings.TrimSpace(supervisorRoot))
 			for _, t := range tasks {
 				if isQueueEligible(t, byID) {
-					rep.Processed = append(rep.Processed, QueueExecutionItem{
+					item := QueueExecutionItem{
 						TaskID:             t.ID,
 						ProjectID:          t.ProjectID,
 						Kind:               t.Kind,
@@ -240,7 +256,36 @@ func runQueue(args []string, appPaths config.AppPaths, dbPath string, stdout, st
 						OperationalOutcome: "dry_run_eligible",
 						RequestedModel:     t.RequestedModel,
 						Duration:           "0s",
-					})
+					}
+					if t.Kind == task.KindAgent && !simulatedAgent {
+						if proj, pErr := store.GetProject(ctx, t.ProjectID); pErr == nil {
+							prof, _ := validator.NormalizeProfile(validator.ValidationProfile(t.ValidationProfile))
+							toolCache, _ := tools.NewToolCache(filepath.Join(appPaths.DataDir, "cache", "tools"))
+							ctxBundle, _ := tools.BuildContext(ctx, tools.ContextRequest{
+								ProjectID: proj.ID, RepoDir: proj.RootPath, Objective: t.Objective,
+								AllowedScope: t.Scope, ProtectedScopes: proj.ProtectedScopes,
+								ValidationProfile: string(prof), TaskKind: string(t.Kind),
+								Budget: tools.DefaultContextBudget(), Cache: toolCache,
+							})
+							effModel := strings.TrimSpace(t.RequestedModel)
+							if effModel == "" {
+								effModel = strings.TrimSpace(proj.DefaultModel)
+							}
+							tCopy := t
+							pre, _, _, _, _, _ := prepareRealQueueExecution(ctx, store, appPaths, absSupDry, proj, &tCopy, prof, ctxBundle, effModel, realOpts)
+							item.RealPreflight = &pre
+							item.ExecutionFingerprint = pre.ExecutionFingerprint
+							item.ContextBundleHash = pre.ContextBundleHash
+							item.SelectedModel = effModel
+							if !pre.ReadyForExecution {
+								item.OperationalOutcome = "dry_run_blocked"
+								item.Reason = strings.Join(pre.BlockingReasons, "; ")
+							} else {
+								item.OperationalOutcome = "dry_run_ready"
+							}
+						}
+					}
+					rep.Processed = append(rep.Processed, item)
 					if once {
 						break
 					}
@@ -278,7 +323,7 @@ func runQueue(args []string, appPaths config.AppPaths, dbPath string, stdout, st
 			if !ok {
 				break
 			}
-			item := executeClaimedQueueTask(ctx, store, appPaths, absSup, claimed, simulatedAgent)
+			item := executeClaimedQueueTask(ctx, store, appPaths, absSup, claimed, simulatedAgent, realOpts)
 			rep.Processed = append(rep.Processed, item)
 			_, _ = store.PropagateDependencyBlocks(ctx, time.Now().UTC())
 			if once {
@@ -321,6 +366,7 @@ func executeClaimedQueueTask(
 	supervisorRoot string,
 	claimed task.Task,
 	simulatedAgent bool,
+	realOpts QueueRealExecOptions,
 ) QueueExecutionItem {
 	start := time.Now()
 	item := QueueExecutionItem{
@@ -398,7 +444,7 @@ func executeClaimedQueueTask(
 		item.TaskCategory = string(selector.CategoryT0)
 		return executeDeterministicQueueTask(ctx, proj, &claimed, finish)
 	}
-	return executeAgentQueueTask(ctx, store, appPaths, supervisorRoot, proj, &claimed, &item, simulatedAgent, finish)
+	return executeAgentQueueTask(ctx, store, appPaths, supervisorRoot, proj, &claimed, &item, simulatedAgent, realOpts, finish)
 }
 
 func extractEvidenceRefValue(refs []string, prefix string) string {
@@ -497,6 +543,7 @@ func executeAgentQueueTask(
 	claimed *task.Task,
 	item *QueueExecutionItem,
 	simulatedAgent bool,
+	realOpts QueueRealExecOptions,
 	finish func(task.State, string, string, string, *task.Result) QueueExecutionItem,
 ) QueueExecutionItem {
 	if claimed.AgentRequest == nil || strings.TrimSpace(claimed.AgentRequest.Prompt) == "" || len(claimed.Scope) == 0 {
@@ -504,11 +551,6 @@ func executeAgentQueueTask(
 	}
 	if claimed.AuthLevel > proj.MaxAuthLevel {
 		return finish(task.StateBlocked, "authorization_failure", "", fmt.Sprintf("task auth level N%d exceeds project ceiling N%d", claimed.AuthLevel, proj.MaxAuthLevel), nil)
-	}
-	if !simulatedAgent {
-		// Autorização persistente autônoma para inferência real permanece bloqueada fail-closed na Fase 2.2.
-		return finish(task.StateAwaitingApproval, "authorization_failure", "",
-			"autonomous real inference from persistent queue is blocked fail-closed; use 'praxis contribute' with single-run fingerprint authorization or pass -simulated-agent for deterministic cycle tests", nil)
 	}
 
 	profile, err := validator.NormalizeProfile(validator.ValidationProfile(claimed.ValidationProfile))
@@ -559,6 +601,12 @@ func executeAgentQueueTask(
 	effectiveModel := strings.TrimSpace(claimed.RequestedModel)
 	if effectiveModel == "" {
 		effectiveModel = strings.TrimSpace(proj.DefaultModel)
+	}
+
+	// Se não é modo simulado, executa pelo caminho real integrado (PodmanRootlessBackend + ProviderImplementer + Grant + Reserva Atômica).
+	if !simulatedAgent {
+		item.SelectedModel = effectiveModel
+		return executeRealQueueAgentTask(ctx, store, appPaths, supervisorRoot, proj, claimed, item, profile, ctxBundle, effectiveModel, realOpts, finish)
 	}
 
 	catalogModels, _ := store.ListModels(ctx, proj.DefaultProvider, true)

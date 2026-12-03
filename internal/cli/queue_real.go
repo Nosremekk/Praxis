@@ -1,0 +1,585 @@
+package cli
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"praxis/internal/config"
+	"praxis/internal/isolation"
+	"praxis/internal/project"
+	"praxis/internal/provider"
+	"praxis/internal/scheduler"
+	"praxis/internal/selector"
+	"praxis/internal/selfcycle"
+	"praxis/internal/storage"
+	"praxis/internal/task"
+	"praxis/internal/tools"
+	"praxis/internal/validator"
+)
+
+// QueueRealExecOptions concentra os parâmetros explícitos e fail-closed para execução
+// real supervisionada (ou dry-run real) de tarefas de agente pela fila operacional.
+type QueueRealExecOptions struct {
+	GrantID                string
+	ExecutionMode          string // "supervised" | "unattended"
+	DedicatedHomeDir       string
+	Image                  string
+	ImageDigest            string
+	MemoryMB               int
+	PIDsMax                int
+	CPUs                   float64
+	AuthorizeRealInference bool
+	ConfirmNoPaidFallback  bool
+	AuthorizeFingerprint   string
+	AcceptRisksCSV         string
+	DryRun                 bool
+	Now                    time.Time
+
+	// Hooks opcionais exclusivos para testes de integração (nunca expostos por CLI).
+	BackendOverride             isolation.ExecutionBackend
+	ConfinementEvidenceOverride *selfcycle.ConfinementEvidence
+	BinaryPathOverride          string
+	BinaryVersionOverride       string
+}
+
+// QueueRealPreflightPlan representa a inspeção completa pré-execução real (usada em dry-run e validação).
+type QueueRealPreflightPlan struct {
+	TaskID                string                          `json:"task_id"`
+	ProjectID             string                          `json:"project_id"`
+	ExecutionMode         string                          `json:"execution_mode"`
+	GrantID               string                          `json:"grant_id,omitempty"`
+	GrantHash             string                          `json:"grant_hash,omitempty"`
+	BaseCommit            string                          `json:"base_commit"`
+	DedicatedHomeDir      string                          `json:"dedicated_home_dir,omitempty"`
+	Backend               isolation.BackendKind           `json:"backend"`
+	BackendVersion        string                          `json:"backend_version"`
+	Image                 string                          `json:"image"`
+	ImageDigest           string                          `json:"image_digest"`
+	ProviderID            string                          `json:"provider_id"`
+	ProviderVersion       string                          `json:"provider_version"`
+	BinaryPath            string                          `json:"binary_path,omitempty"`
+	BinarySHA256          string                          `json:"binary_sha256,omitempty"`
+	RequestedModel        string                          `json:"requested_model"`
+	EffectiveEffort       string                          `json:"effective_effort,omitempty"`
+	EffectiveEffortMode   string                          `json:"effective_effort_mode"`
+	ContextBundleHash     string                          `json:"context_bundle_hash"`
+	PromptSHA256          string                          `json:"prompt_sha256"`
+	PromptBytes           int                             `json:"prompt_bytes"`
+	SpecFingerprint       string                          `json:"spec_fingerprint"`
+	ExecutionFingerprint  string                          `json:"execution_fingerprint"`
+	PreparedSanitizedArgs []string                        `json:"prepared_sanitized_args,omitempty"`
+	ConfinementCheck      selfcycle.AgentConfinementCheck `json:"confinement_check"`
+	ContributionAuth      ContributionAuthorization       `json:"contribution_auth"`
+	BlockingReasons       []string                        `json:"blocking_reasons,omitempty"`
+	ReadyForExecution     bool                            `json:"ready_for_execution"`
+}
+
+// ValidateDedicatedProfileDir garante que o perfil dedicado do provedor existe, é diretório real,
+// não aponta para o HOME real do usuário e não se sobrepõe ao repositório-alvo nem ao supervisor.
+func ValidateDedicatedProfileDir(dedicatedDir, repoDir, supervisorRoot string) (string, error) {
+	if strings.TrimSpace(dedicatedDir) == "" {
+		return "", fmt.Errorf("dedicated provider profile directory (-dedicated-home) is required for real execution")
+	}
+	abs, err := filepath.Abs(strings.TrimSpace(dedicatedDir))
+	if err != nil {
+		return "", fmt.Errorf("resolve dedicated profile path: %w", err)
+	}
+	fi, err := os.Lstat(abs)
+	if err != nil {
+		return "", fmt.Errorf("dedicated profile directory %q unavailable: %w", abs, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("dedicated profile directory %q cannot be a symlink", abs)
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("dedicated profile path %q is not a directory", abs)
+	}
+	canon, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		canon = abs
+	}
+	if hostHome, hErr := os.UserHomeDir(); hErr == nil && strings.TrimSpace(hostHome) != "" {
+		canonHome, _ := filepath.EvalSymlinks(hostHome)
+		if canonHome == "" {
+			canonHome = filepath.Clean(hostHome)
+		}
+		if canon == canonHome {
+			return "", fmt.Errorf("dedicated profile directory cannot be the host HOME directory (%s)", canonHome)
+		}
+	}
+	for _, forbidden := range []string{repoDir, supervisorRoot} {
+		if strings.TrimSpace(forbidden) == "" {
+			continue
+		}
+		cForb, _ := filepath.EvalSymlinks(forbidden)
+		if cForb == "" {
+			cForb, _ = filepath.Abs(forbidden)
+		}
+		if canon == cForb || strings.HasPrefix(canon, cForb+string(filepath.Separator)) || strings.HasPrefix(cForb, canon+string(filepath.Separator)) {
+			return "", fmt.Errorf("dedicated profile directory %q overlaps protected path %q", canon, cForb)
+		}
+	}
+	return canon, nil
+}
+
+// prepareRealQueueExecution prepara integralmente o preflight real de uma tarefa de agente da fila,
+// reutilizando PodmanRootlessBackend, ProviderImplementerConfig, OperationalGrant, EvaluateQuotaGate,
+// ProviderBinaryFingerprint e ComputeExternalExecutionFingerprintWithDocPolicy.
+func prepareRealQueueExecution(
+	ctx context.Context,
+	store *storage.SQLiteStore,
+	appPaths config.AppPaths,
+	supervisorRoot string,
+	proj project.Project,
+	claimed *task.Task,
+	profile validator.ValidationProfile,
+	ctxBundle tools.ContextBundle,
+	effectiveModel string,
+	opts QueueRealExecOptions,
+) (QueueRealPreflightPlan, selfcycle.ProviderImplementerConfig, isolation.ExecutionBackend, isolation.BackendCapabilityReport, *scheduler.OperationalGrant, *scheduler.ProviderBinaryFingerprint) {
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	mode := strings.TrimSpace(opts.ExecutionMode)
+	if mode == "" {
+		mode = "supervised"
+	}
+	image := strings.TrimSpace(opts.Image)
+	if image == "" {
+		image = selfContributeDefaultImage
+	}
+	imageDigest := strings.TrimSpace(opts.ImageDigest)
+	if imageDigest == "" {
+		imageDigest = selfContributeDefaultImageDigest
+	}
+	memMB := opts.MemoryMB
+	if memMB <= 0 {
+		memMB = 1536
+	}
+	pidsMax := opts.PIDsMax
+	if pidsMax <= 0 {
+		pidsMax = 256
+	}
+	cpus := opts.CPUs
+	if cpus <= 0 {
+		cpus = 1.5
+	}
+
+	absRepo, _ := filepath.Abs(proj.RootPath)
+	canonRepo, err := filepath.EvalSymlinks(absRepo)
+	if err != nil {
+		canonRepo = absRepo
+	}
+	absSup, _ := filepath.Abs(supervisorRoot)
+	canonSup, err := filepath.EvalSymlinks(absSup)
+	if err != nil {
+		canonSup = absSup
+	}
+
+	var blocking []string
+
+	// 1. Resolve e valida o perfil dedicado do provedor (nunca HOME real).
+	dedHome := strings.TrimSpace(opts.DedicatedHomeDir)
+	if dedHome == "" {
+		dedHome = filepath.Join(appPaths.ProfilesDir, "antigravity")
+	}
+	validHome, homeErr := ValidateDedicatedProfileDir(dedHome, canonRepo, canonSup)
+	if homeErr != nil {
+		blocking = append(blocking, fmt.Sprintf("perfil dedicado inválido: %v", homeErr))
+	}
+
+	// 2. Valida concessão operacional (OperationalGrant) + bloqueios financeiro e contratual.
+	var grant *scheduler.OperationalGrant
+	if strings.TrimSpace(opts.GrantID) == "" {
+		blocking = append(blocking, "concessão operacional (-grant <id>) é obrigatória para execução real pela fila")
+	} else {
+		g, ok, gErr := store.GetGrant(ctx, opts.GrantID)
+		if gErr != nil || !ok {
+			blocking = append(blocking, fmt.Sprintf("concessão operacional %q não encontrada", opts.GrantID))
+		} else {
+			grant = &g
+			if err := scheduler.ValidateGrantForRealInference(g, proj, *claimed, "antigravity-cli", effectiveModel, now); err != nil {
+				blocking = append(blocking, fmt.Sprintf("concessão bloqueada: %v", err))
+			}
+			if mode == "unattended" && !g.ContractualCompatibilityOK {
+				blocking = append(blocking, "execução não assistida bloqueada: compatibilidade contratual não confirmada")
+			}
+		}
+	}
+
+	// 3. Verifica integridade e possível rotação do binário oficial do provedor (`agy`).
+	binPath := strings.TrimSpace(opts.BinaryPathOverride)
+	binVer := strings.TrimSpace(opts.BinaryVersionOverride)
+	var binFP *scheduler.ProviderBinaryFingerprint
+	if binPath == "" {
+		resolved, _, ver, rErr := resolveRealAgyBinary(ctx)
+		if rErr != nil {
+			blocking = append(blocking, fmt.Sprintf("executável oficial agy indisponível: %v", rErr))
+		} else {
+			binPath = resolved
+			binVer = ver
+		}
+	}
+	if binPath != "" {
+		fp, fpErr := scheduler.InspectProviderBinary("antigravity-cli", binPath, binVer, now)
+		if fpErr != nil {
+			blocking = append(blocking, fmt.Sprintf("falha ao inspecionar binário do provedor: %v", fpErr))
+		} else {
+			binFP = &fp
+			prevFP, _ := store.GetProviderBinaryFingerprint(ctx, "antigravity-cli")
+			binCheck := scheduler.VerifyProviderBinaryConsistency(prevFP, fp)
+			if !binCheck.Consistent {
+				blocking = append(blocking, fmt.Sprintf("provider_binary_changed: %s", binCheck.Reason))
+			}
+		}
+	}
+
+	// 4. Verifica cotas observadas do grupo do modelo selecionado.
+	quotas, _ := store.LatestQuotaObservations(ctx, "antigravity-cli")
+	if len(quotas) > 0 {
+		schedCfg, _, _ := store.GetScheduleConfig(ctx)
+		qGroup := ""
+		if cm, ok, _ := store.GetModel(ctx, "antigravity-cli", effectiveModel); ok && cm.QuotaGroup != "" {
+			qGroup = cm.QuotaGroup
+		}
+		if qGroup != "" {
+			qg := scheduler.EvaluateQuotaGate(now, qGroup, quotas, 15*time.Minute, schedCfg.MinimumQuotaRemainingPercent, schedCfg.MinQuotaPollInterval)
+			if !qg.Allowed {
+				blocking = append(blocking, fmt.Sprintf("cota insuficiente/inválida: %s", qg.Reason))
+			}
+		}
+	}
+
+	// 5. Constrói o prompt efetivo (usando os bytes exatos autorizados na tarefa/ContextBundle).
+	promptBody := ""
+	if claimed.AgentRequest != nil {
+		promptBody = claimed.AgentRequest.Prompt
+	}
+	promptSum := sha256.Sum256([]byte(promptBody))
+	promptSHA := hex.EncodeToString(promptSum[:])
+
+	// 6. Configura o backend PodmanRootlessBackend (ou override de teste) e monta spec de confinamento.
+	backend := opts.BackendOverride
+	if backend == nil {
+		backend = isolation.NewPodmanRootlessBackend(isolation.PodmanRootlessConfig{})
+	}
+	caps, capErr := backend.Capabilities(ctx)
+	if capErr != nil {
+		blocking = append(blocking, fmt.Sprintf("PodmanRootlessBackend indisponível: %v", capErr))
+	}
+
+	effEffort, effEffortMode, effortErr := provider.ResolveModelEffort(strings.TrimSpace(effectiveModel), "")
+	if effortErr != nil {
+		blocking = append(blocking, fmt.Sprintf("seleção de modelo/esforço inválida: %v", effortErr))
+	}
+
+	var extraMounts []isolation.MountSpec
+	if binPath != "" {
+		extraMounts = append(extraMounts, isolation.MountSpec{Source: binPath, Target: "/opt/agy", ReadOnly: true})
+	}
+	binSHA := ""
+	if binFP != nil {
+		binSHA = binFP.BinarySHA256
+	}
+	if binVer == "" {
+		binVer = "unknown"
+	}
+
+	implCfg := selfcycle.ProviderImplementerConfig{
+		Backend:          backend,
+		ProviderID:       "antigravity-cli",
+		ProviderVersion:  binVer,
+		TaskID:           claimed.ID,
+		Model:            strings.TrimSpace(effectiveModel),
+		Effort:           effEffort,
+		Timeout:          claimed.Timeout,
+		Prompt:           promptBody,
+		Image:            image,
+		ImageDigest:      imageDigest,
+		BinarySHA256:     binSHA,
+		ExecutionMode:    selfContributeDefaultExecMode,
+		DedicatedHomeDir: validHome,
+		ExtraMounts:      extraMounts,
+		ForbiddenPaths:   []string{absRepo, canonRepo, absSup, canonSup},
+		Network:          isolation.NetworkIsolatedPasta,
+		Limits:           isolation.ResourceLimits{MemoryMB: memMB, PIDsMax: pidsMax, CPUs: cpus},
+		TelemetryOut:     &selfcycle.ImplementerTelemetry{},
+	}
+	spec := selfcycle.BuildAgentExecutionSpec(implCfg, "<disposable-exported-workspace-without-.git>")
+	confCheck := selfcycle.EvaluateAgentConfinement(backend, caps, spec, opts.ConfinementEvidenceOverride)
+	blocking = append(blocking, confCheck.BlockingReasons...)
+
+	var docPolicy *validator.DocValidationPolicy
+	if profile == validator.ProfileDocumentation {
+		dp := validator.NormalizeDocValidationPolicy(validator.DefaultDocValidationPolicy())
+		docPolicy = &dp
+	}
+	baseCommit := ctxBundle.BaselineCommit
+	if baseCommit == "" {
+		baseCommit = "unknown"
+	}
+	execFP := ComputeExternalExecutionFingerprintWithDocPolicy(
+		proj.ID, canonRepo, baseCommit, claimed.ID,
+		claimed.Scope, promptSHA, profile, "", "", docPolicy,
+		strings.TrimSpace(effectiveModel), effEffort, fmt.Sprintf("N%d", claimed.AuthLevel),
+		claimed.Timeout.String(), selfContributeDefaultExecMode, confCheck.ConfigFingerprint,
+	)
+	contribAuth := EvaluateContributionAuthorization(
+		claimed.ID, claimed.Scope, execFP, opts.AuthorizeFingerprint, opts.AcceptRisksCSV,
+	)
+
+	if !opts.AuthorizeRealInference {
+		blocking = append(blocking, "autorização explícita -authorize-real-inference não fornecida")
+	}
+	if !opts.ConfirmNoPaidFallback {
+		blocking = append(blocking, "confirmação financeira -confirm-no-paid-fallback não fornecida")
+	}
+	if !contribAuth.FingerprintMatched {
+		blocking = append(blocking, fmt.Sprintf("autorização não vinculada ao execution_fingerprint atual (%s)", execFP))
+	}
+	if !contribAuth.AllRisksAccepted {
+		blocking = append(blocking, fmt.Sprintf("riscos residuais não aceitos: %s", strings.Join(contribAuth.MissingRisks, ", ")))
+	}
+
+	preflight := QueueRealPreflightPlan{
+		TaskID:                claimed.ID,
+		ProjectID:             proj.ID,
+		ExecutionMode:         mode,
+		GrantID:               opts.GrantID,
+		BaseCommit:            baseCommit,
+		DedicatedHomeDir:      validHome,
+		Backend:               backend.Kind(),
+		BackendVersion:        caps.RuntimeVersion,
+		Image:                 image,
+		ImageDigest:           imageDigest,
+		ProviderID:            "antigravity-cli",
+		ProviderVersion:       binVer,
+		BinaryPath:            binPath,
+		BinarySHA256:          binSHA,
+		RequestedModel:        strings.TrimSpace(effectiveModel),
+		EffectiveEffort:       effEffort,
+		EffectiveEffortMode:   effEffortMode,
+		ContextBundleHash:     ctxBundle.BundleHash,
+		PromptSHA256:          promptSHA,
+		PromptBytes:           len(promptBody),
+		SpecFingerprint:       confCheck.ConfigFingerprint,
+		ExecutionFingerprint:  execFP,
+		PreparedSanitizedArgs: provider.SanitizeCommandArgsForReport(spec.Command, promptSHA),
+		ConfinementCheck:      confCheck,
+		ContributionAuth:      contribAuth,
+		BlockingReasons:       blocking,
+		ReadyForExecution:     len(blocking) == 0,
+	}
+	if grant != nil {
+		preflight.GrantHash = grant.GrantHash
+	}
+	return preflight, implCfg, backend, caps, grant, binFP
+}
+
+func resolveRealAgyBinary(ctx context.Context) (string, string, string, error) {
+	agyProv := provider.NewAntigravityCLIProvider(provider.DefaultSafeAntigravityCLIConfig(nil))
+	rawPath, err := agyProv.ResolveBinary()
+	if err != nil {
+		return "", "", "unknown", err
+	}
+	resolved, err := filepath.EvalSymlinks(rawPath)
+	if err != nil {
+		resolved = rawPath
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ver := "unknown"
+	if pr, pErr := agyProv.Probe(pCtx); pErr == nil && strings.TrimSpace(pr.Info.Version) != "" {
+		ver = pr.Info.Version
+	}
+	return resolved, rawPath, ver, nil
+}
+
+// executeRealQueueAgentTask executa uma única tarefa real supervisionada pela fila usando o caminho
+// completo validado (PodmanRootlessBackend + ProviderImplementer + FinancialAuthority + RunCycle +
+// reserva atômica de orçamento + evidências + validação independente).
+func executeRealQueueAgentTask(
+	ctx context.Context,
+	store *storage.SQLiteStore,
+	appPaths config.AppPaths,
+	supervisorRoot string,
+	proj project.Project,
+	claimed *task.Task,
+	item *QueueExecutionItem,
+	profile validator.ValidationProfile,
+	ctxBundle tools.ContextBundle,
+	effectiveModel string,
+	opts QueueRealExecOptions,
+	finish func(task.State, string, string, string, *task.Result) QueueExecutionItem,
+) QueueExecutionItem {
+	preflight, implCfg, backend, caps, grant, binFP := prepareRealQueueExecution(
+		ctx, store, appPaths, supervisorRoot, proj, claimed, profile, ctxBundle, effectiveModel, opts,
+	)
+	item.ExecutionFingerprint = preflight.ExecutionFingerprint
+	claimed.EvidenceRefs = append(claimed.EvidenceRefs, "exec_fingerprint:"+preflight.ExecutionFingerprint, "prompt_sha256:"+preflight.PromptSHA256)
+
+	// Persiste preflight sanitizado em evidências para auditoria.
+	if rawPre, mErr := json.MarshalIndent(preflight, "", "  "); mErr == nil {
+		prePath := filepath.Join(appPaths.EvidenceDir, fmt.Sprintf("preflight-%s.json", claimed.ID))
+		_ = os.WriteFile(prePath, append(rawPre, '\n'), 0o600)
+		claimed.EvidenceRefs = append(claimed.EvidenceRefs, prePath)
+	}
+
+	if !preflight.ReadyForExecution {
+		return finish(task.StateAwaitingApproval, "authorization_failure", "",
+			"real queue execution blocked fail-closed: "+strings.Join(preflight.BlockingReasons, "; "), nil)
+	}
+
+	// Emite evidência de confinamento e autoridade financeira fail-closed.
+	spec := selfcycle.BuildAgentExecutionSpec(implCfg, "<disposable-exported-workspace-without-.git>")
+	var ev *selfcycle.ConfinementEvidence
+	if opts.ConfinementEvidenceOverride != nil {
+		ev = opts.ConfinementEvidenceOverride
+	} else if pb, ok := backend.(*isolation.PodmanRootlessBackend); ok {
+		var verErr error
+		ev, verErr = verifyAndIssueContributionConfinement(ctx, pb, caps, spec, preflight.ProviderVersion)
+		if verErr != nil {
+			return finish(task.StateFailed, "infrastructure_failure", "",
+				fmt.Sprintf("confinement verification failed: %v", verErr), nil)
+		}
+	} else {
+		return finish(task.StateFailed, "infrastructure_failure", "", "confinement evidence required for non-podman backend", nil)
+	}
+	implCfg.ConfinementEvidence = ev
+	if binFP != nil {
+		_ = store.SaveProviderBinaryFingerprint(ctx, *binFP)
+	}
+
+	// Emite autoridade financeira fail-closed assinada por HMAC para esta execução única.
+	finAuth, finErr := provider.NewFinancialAuthority()
+	if finErr != nil {
+		return finish(task.StateFailed, "infrastructure_failure", "", fmt.Sprintf("init financial authority: %v", finErr), nil)
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	finStatus, finIssueErr := finAuth.Issue(
+		provider.EvidenceSourceHostPolicy,
+		fmt.Sprintf("queue:%s:%s:%s", proj.ID, claimed.ID, preflight.ExecutionFingerprint),
+		fmt.Sprintf("grant=%s hash=%s confirm_no_paid_fallback=true", grant.ID, grant.GrantHash),
+		now,
+		10*time.Minute,
+	)
+	if finIssueErr != nil {
+		return finish(task.StateFailed, "authorization_failure", "", fmt.Sprintf("issue financial attestation: %v", finIssueErr), nil)
+	}
+	implCfg.Authority = finAuth
+	implCfg.Financial = finStatus
+
+	// Reserva atômica de orçamento ANTES de iniciar qualquer inferência real.
+	schedCfg, _, _ := store.GetScheduleConfig(ctx)
+	winEval := schedCfg.EvaluateWindow(now, 0)
+	winKey := winEval.WindowKey
+	if winKey == "" {
+		winKey = "supervised-" + now.Format("2006-01-02")
+	}
+	reservation, resErr := store.ReserveBudgetSlot(ctx, scheduler.BudgetReservation{
+		GrantID:    grant.ID,
+		WindowKey:  winKey,
+		TaskID:     claimed.ID,
+		ProviderID: implCfg.ProviderID,
+		ModelID:    implCfg.Model,
+		Simulated:  false,
+		ReservedAt: now,
+	}, grant.MaxRealAICalls, schedCfg.MaxAICalls)
+	if resErr != nil {
+		return finish(task.StateBlocked, "budget_exhausted", "", resErr.Error(), nil)
+	}
+	claimed.EvidenceRefs = append(claimed.EvidenceRefs, "budget_reservation:"+reservation.ReservationID)
+
+	var providerMeta *provider.CLIExecutionMetadata
+	impl := selfcycle.NewProviderImplementer(implCfg, &providerMeta)
+
+	cycleDB := filepath.Join(appPaths.StateDir, fmt.Sprintf("cycle-%s-%d.db", claimed.ID, time.Now().UTC().UnixNano()))
+	defer os.Remove(cycleDB)
+	defer os.Remove(cycleDB + ".lock")
+
+	startRun := time.Now()
+	res, err := selfcycle.RunCycle(ctx, selfcycle.CycleRequest{
+		SupervisorRoot:     supervisorRoot,
+		TargetRepoDir:      proj.RootPath,
+		ProjectID:          proj.ID,
+		WorktreeBaseDir:    appPaths.WorktreesDir,
+		EvidenceDir:        appPaths.EvidenceDir,
+		DBPath:             cycleDB,
+		TaskID:             claimed.ID,
+		TaskTitle:          claimed.Title,
+		TaskObjective:      claimed.Objective,
+		AllowedScope:       claimed.Scope,
+		AuthLevel:          claimed.AuthLevel,
+		Timeout:            claimed.Timeout,
+		ValidatorProfile:   profile,
+		ProviderID:         implCfg.ProviderID,
+		Implementer:        impl,
+		ProviderMetaRef:    &providerMeta,
+		RequiredIsolation:  isolation.LevelSandbox,
+		AllowSimulatedRun:  false,
+		CleanupWorktreeEnd: false,
+	})
+	runDur := time.Since(startRun)
+
+	// Finaliza reserva de orçamento com rigor: consumo incerto nunca é liberado automaticamente!
+	if providerMeta != nil && providerMeta.ProviderStatus != "" && providerMeta.ProviderStatus != "unknown" {
+		_ = store.FinalizeReservation(ctx, reservation.ReservationID, scheduler.ReservationConfirmedConsumed, "provider returned status "+providerMeta.ProviderStatus, time.Now().UTC())
+		item.ObservedModel = providerMeta.ObservedModel
+		_ = store.RecordModelPerformance(ctx, provider.ModelPerformanceRecord{
+			TaskID:             claimed.ID,
+			ProjectID:          proj.ID,
+			ProviderID:         implCfg.ProviderID,
+			RequestedModel:     implCfg.Model,
+			ObservedModel:      providerMeta.ObservedModel,
+			IdentityConfirmed:  providerMeta.ObservedModel != "" && providerMeta.ObservedModel != "unknown",
+			TaskCategory:       item.TaskCategory,
+			ValidationProfile:  string(profile),
+			ContextHash:        ctxBundle.BundleHash,
+			ContextBytes:       ctxBundle.BudgetReport.PreparedBundleBytes,
+			InputTokens:        providerMeta.Tokens.InputTokens,
+			OutputTokens:       providerMeta.Tokens.OutputTokens,
+			ThinkingTokens:     providerMeta.Tokens.ThinkingTokens,
+			CacheReadTokens:    providerMeta.Tokens.CacheReadTokens,
+			TotalTokens:        providerMeta.Tokens.TotalTokens,
+			TokensObserved:     providerMeta.Tokens.Available,
+			DurationMS:         runDur.Milliseconds(),
+			TechnicalVerdict:   string(res.Report.Comparison.Verdict),
+			OperationalOutcome: deriveOperationalOutcome(res.Report.Comparison.Verdict, res.FailureClass),
+			Attempts:           claimed.Attempts,
+			RecordedAt:         time.Now().UTC(),
+		})
+	} else {
+		_ = store.FinalizeReservation(ctx, reservation.ReservationID, scheduler.ReservationUncertainConsumed, "execution ended without confirmed provider response; budget not auto-released", time.Now().UTC())
+	}
+
+	if err != nil {
+		fc := selfcycle.ClassifyCycleFailure(err, nil, providerMeta)
+		return finish(task.StateFailed, deriveOperationalOutcome("", fc), "", err.Error(), &task.Result{Summary: err.Error(), ExitCode: 1})
+	}
+
+	item.ContextDelivered = true
+	claimed.EvidenceRefs = append(claimed.EvidenceRefs, "context_delivered:"+ctxBundle.BundleHash, res.Bundle.RunDir, "manifest:"+res.Bundle.Manifest.ManifestHash)
+	verdict := res.Report.Comparison.Verdict
+	outcome := deriveOperationalOutcome(verdict, res.FailureClass)
+	summary := fmt.Sprintf("verdict=%s manifest=%s", verdict, res.Bundle.Manifest.ManifestHash)
+	taskRes := &task.Result{Summary: summary, ExitCode: 0, Duration: runDur}
+	if verdict == validator.VerdictApprovedTechnical || verdict == validator.VerdictNeedsHumanReview {
+		return finish(task.StateAwaitingApproval, outcome, string(verdict), summary, taskRes)
+	}
+	taskRes.ExitCode = 1
+	return finish(task.StateFailed, outcome, string(verdict), summary+": "+strings.Join(res.Report.Comparison.Reasons, "; "), taskRes)
+}
+
+// suppress unused import warning if selector is only referenced via types
+var _ = selector.ProfileBalanced
