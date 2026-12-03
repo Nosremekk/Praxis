@@ -75,6 +75,9 @@ Detailed architectural documentation is available in [`docs/architecture/overvie
 - **Operational planning, DAG decomposition, prompt generation, and queue materialization (Phase 2.3):**
   - Versioned DAG plans (`praxis.plan.v1`) persisted in SQLite v5 (`plans`, `plan_subtasks`) with cycle/limit/policy validation, 9 reusable deterministic templates (`internal/planner`), provider-agnostic `AIPlanner` contract (tested with `SimulatedAIPlanner`), versioned `PromptBuilder` (`praxis.prompt.v1`) separating trusted instructions from untrusted project content, safe deduplication/grouping, and supervised model-bootstrap maturity tracking.
   - Transactional, idempotent materialization into the existing SQLite queue (`praxis plan create|list|show|validate|approve|enqueue|status|cancel`) with cascade dependency blocking, baseline drift detection (`baseline_mismatch`), and fail-closed blocking of downstream steps when an intermediate code-modifying candidate awaits human integration.
+- **Controlled operational grants, overnight scheduling, binary integrity guard, and daily reports (Phase 2.4):**
+  - Explicit, finite, revocable operational grants (`praxis grant create|list|show|revoke`) persisted in SQLite v6 with canonical `GrantHash`, atomic `BudgetReservation` surviving supervisor crashes as `uncertain_consumed` (never auto-released), and fail-closed contractual/financial gates.
+  - Midnight-crossing operational scheduler (`praxis schedule configure|status|run|pause|resume`) with IANA timezone support, minimum quota reserve checks, reset-confirmation requirement, VPS 4 GB resource limits, provider binary rotation detection (`ProviderBinaryFingerprint`), controlled N4 local-only auto-integration (`explicitly_authorized_auto_integration` with `plan_lineage` advancement), and consolidated daily reports (`praxis report daily|show` in text, Markdown, or JSON).
 - **Supervised lifecycle (`internal/selfcycle`):**
   - Single-run execution fingerprints binding project, canonical repository path, baseline commit, scope, prompt hash, validation profile/policy, model/effort, timeout, and backend spec.
   - Deterministic candidate recovery without re-running inference (`praxis self-revalidate`).
@@ -148,6 +151,12 @@ PRAXIS_REAL_BWRAP_TEST=1 go test -v -count=1 ./internal/validator -run TestPytho
 ./praxis plan enqueue -id <plan_id>
 ./praxis plan status -id <plan_id>
 
+# Configure overnight schedule, manage operational grants, and inspect daily reports (no auto-daemon)
+./praxis grant create -id grant-01 -project my-project -authorized-by <your-name> -max-auth 2 -expires-in 12h -max-ai-calls 10
+./praxis schedule configure -timezone America/Sao_Paulo -window-start 23:00 -window-end 07:00 -min-quota 10 -max-ai-calls 10 -profile overnight
+./praxis schedule run -dry-run -json
+./praxis report daily -format markdown
+
 # Inspect local isolation capabilities (Bubblewrap, namespaces, cgroups)
 ./praxis isolation
 
@@ -206,11 +215,10 @@ Praxis currently integrates with the **Antigravity CLI** (`agy 1.5.22`) over its
 
 ## Roadmap
 
-### Completed (Phases 1.0–2.3)
-- Modular Go foundation, SQLite persistence (migrations v1–v5), XDG persistent directories, Podman/Bubblewrap isolation, independent Go/Python/documentation validators, deterministic inventory, persistent project/task registry, operational queue (`praxis queue`), reusable deterministic tool catalog (`praxis tool`), per-project deterministic `ToolCache` with working-tree digest invalidation, provider-agnostic `ContextBuilder`, dynamic model/quota catalog (`praxis provider|model|quota`), deterministic `T0`–`T4` task classifier & model selector (`internal/selector`), DAG planner, 9 deterministic templates, automatic `PromptBuilder`, transactional plan materialization (`praxis plan`), first supervised self-contribution, and first supervised external contribution.
+### Completed (Phases 1.0–2.4 — Operational MVP Complete)
+- Modular Go foundation, SQLite persistence (migrations v1–v6), XDG persistent directories, Podman/Bubblewrap isolation, independent Go/Python/documentation validators, deterministic inventory, persistent project/task registry, operational queue (`praxis queue`), reusable deterministic tool catalog (`praxis tool`), per-project deterministic `ToolCache` with working-tree digest invalidation, provider-agnostic `ContextBuilder`, dynamic model/quota catalog (`praxis provider|model|quota`), deterministic `T0`–`T4` task classifier & model selector (`internal/selector`), DAG planner, 9 deterministic templates, automatic `PromptBuilder`, transactional plan materialization (`praxis plan`), revocable operational grants (`praxis grant`), midnight-crossing scheduler (`praxis schedule`), provider binary integrity guard, controlled N4 local-only integration lineage, consolidated daily reports (`praxis report`), first supervised self-contribution, and first supervised external contribution.
 
 ### Planned
-- **2.4:** Autonomous scheduling, deterministic recovery, and overnight execution workflows.
 - **3.0:** Experimental deployment on a 4 GB RAM Linux VPS (`systemd`/cgroups v2).
 - **3.1:** Private web interface for queues, diffs, reports, and human approvals.
 - **3.2:** First supervised recurring overnight routine.

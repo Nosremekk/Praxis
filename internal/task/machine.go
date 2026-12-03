@@ -47,9 +47,10 @@ var allowedTransitions = map[State]map[State]struct{}{
 		StateCanceled:         {},
 	},
 	StateAwaitingApproval: {
-		StateReady:    {},
-		StateBlocked:  {},
-		StateCanceled: {},
+		StateReady:     {},
+		StateSucceeded: {},
+		StateBlocked:   {},
+		StateCanceled:  {},
 	},
 	StateSucceeded: {},
 	StateCanceled:  {},

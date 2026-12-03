@@ -115,7 +115,7 @@ func PlanDeterministic(_ context.Context, req DeterministicPlanRequest) (Plan, e
 		return basePlan, nil
 	}
 
-	subtasks, risks, criteria, err := buildTemplateSubtasks(tplID, req.Project, req.Objective, scopes, valProfile)
+	subtasks, risks, criteria, err := buildTemplateSubtasks(tplID, req.Project, req.Objective, scopes, valProfile, basePlan.BaselineCommit)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -267,7 +267,11 @@ func detectUnambiguousTemplate(objective string) string {
 	}
 }
 
-func buildTemplateSubtasks(tplID string, proj project.Project, objective string, scopes []string, valProfile string) ([]Subtask, []string, []string, error) {
+func buildTemplateSubtasks(tplID string, proj project.Project, objective string, scopes []string, valProfile, baselineCommit string) ([]Subtask, []string, []string, error) {
+	diffBase := strings.TrimSpace(baselineCommit)
+	if diffBase == "" {
+		diffBase = "HEAD"
+	}
 	symbolTool := "go.symbols"
 	symbolInput := map[string]any{}
 	if valProfile == "python" {
@@ -396,7 +400,7 @@ func buildTemplateSubtasks(tplID string, proj project.Project, objective string,
 			{
 				ID: "st-4-diff-check", Title: "Verificação determinística pós-execução",
 				Objective: "Inspecionar resumo de diff da baseline para confirmar integridade do repositório principal.",
-				ToolID:    "git.diff.summary", ToolInput: map[string]any{},
+				ToolID:    "git.diff.summary", ToolInput: map[string]any{"base": diffBase},
 				NeedsAI: false, Category: selector.CategoryT0, AuthLevel: task.AuthLevelObserve,
 				Dependencies: []string{"st-3-optimize"}, Priority: task.PriorityNormal,
 				AcceptanceCriteria: []string{"Resumo determinístico de diff auditado"},
@@ -432,7 +436,7 @@ func buildTemplateSubtasks(tplID string, proj project.Project, objective string,
 			{
 				ID: "st-1-diff", Title: "Resumo determinístico do diff",
 				Objective: "Coletar diff resumido do repositório.",
-				ToolID:    "git.diff.summary", ToolInput: map[string]any{},
+				ToolID:    "git.diff.summary", ToolInput: map[string]any{"base": diffBase},
 				NeedsAI: false, Category: selector.CategoryT0, AuthLevel: task.AuthLevelObserve, Priority: task.PriorityHigh,
 			},
 			{

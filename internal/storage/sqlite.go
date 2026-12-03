@@ -497,6 +497,74 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		}
 	}
 
+	if current < 6 {
+		v6Stmts := []string{
+			`CREATE TABLE IF NOT EXISTS operational_grants (
+				grant_id TEXT PRIMARY KEY,
+				project_id TEXT NOT NULL,
+				authorized_by TEXT NOT NULL,
+				grant_hash TEXT NOT NULL,
+				revoked INTEGER NOT NULL DEFAULT 0,
+				expires_at TEXT NOT NULL,
+				grant_json TEXT NOT NULL,
+				created_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_grants_project ON operational_grants(project_id, revoked, expires_at)`,
+			`CREATE TABLE IF NOT EXISTS budget_reservations (
+				reservation_id TEXT PRIMARY KEY,
+				grant_id TEXT NOT NULL,
+				window_key TEXT NOT NULL,
+				task_id TEXT NOT NULL,
+				provider_id TEXT NOT NULL DEFAULT '',
+				model_id TEXT NOT NULL DEFAULT '',
+				simulated INTEGER NOT NULL DEFAULT 0,
+				state TEXT NOT NULL,
+				reason TEXT NOT NULL DEFAULT '',
+				reserved_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_budget_res_grant_win ON budget_reservations(grant_id, window_key, state)`,
+			`CREATE TABLE IF NOT EXISTS schedule_config (
+				id INTEGER PRIMARY KEY CHECK (id = 1),
+				config_json TEXT NOT NULL,
+				updated_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS provider_binary_fingerprints (
+				provider_id TEXT PRIMARY KEY,
+				resolved_path TEXT NOT NULL,
+				version TEXT NOT NULL,
+				binary_sha256 TEXT NOT NULL,
+				observed_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS plan_lineage (
+				lineage_id TEXT PRIMARY KEY,
+				plan_id TEXT NOT NULL,
+				subtask_id TEXT NOT NULL,
+				parent_commit TEXT NOT NULL,
+				integrated_commit TEXT NOT NULL,
+				authorization_origin TEXT NOT NULL,
+				recorded_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_plan_lineage_plan ON plan_lineage(plan_id, recorded_at DESC)`,
+			`CREATE TABLE IF NOT EXISTS daily_reports (
+				report_id TEXT PRIMARY KEY,
+				window_key TEXT NOT NULL,
+				report_json TEXT NOT NULL,
+				generated_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_daily_reports_win ON daily_reports(window_key, generated_at DESC)`,
+		}
+		for _, stmt := range v6Stmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("migration v6 failed (%s): %w", stmt, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (6, ?)`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return fmt.Errorf("record migration v6: %w", err)
+		}
+	}
+
 	return tx.Commit()
 }
 

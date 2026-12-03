@@ -23,8 +23,19 @@ var (
 	ErrPromotionBlocked = errors.New("supervised candidate promotion blocked fail-closed")
 )
 
+// GrantPromotionAuth vincula uma promoção local automática controlada a uma concessão
+// operacional persistente N4 explicitamente autorizada (sem inventar aprovação humana individual).
+type GrantPromotionAuth struct {
+	GrantID           string `json:"grant_id"`
+	GrantHash         string `json:"grant_hash"`
+	AuthorizedBy      string `json:"authorized_by"`
+	Policy            string `json:"policy"` // deve ser "explicitly_authorized_auto_integration"
+	GrantMaxAuthLevel int    `json:"grant_max_auth_level"`
+}
+
 // PromotionRequest define todos os vínculos obrigatórios para inspecionar ou promover
-// um candidato previamente aprovado tecnicamente mediante aprovação humana explícita.
+// um candidato previamente aprovado tecnicamente mediante aprovação humana explícita
+// ou concessão operacional N4 explicitamente autorizada.
 type PromotionRequest struct {
 	TargetRepoDir         string
 	SourceEvidenceDir     string
@@ -34,6 +45,7 @@ type PromotionRequest struct {
 	ExpectedDiffSHA256    string
 	AllowedScope          []string
 	Approver              string
+	GrantAuth             *GrantPromotionAuth
 	ApprovalLedgerPath    string
 	CommitTitle           string
 	AuthorizePromotion    bool
@@ -275,10 +287,18 @@ func InspectPromotionCandidate(ctx context.Context, req PromotionRequest) (Promo
 // e cria o commit local com trailers completos de proveniência.
 func PromoteApprovedCandidate(ctx context.Context, req PromotionRequest) (PromotionResult, error) {
 	if !req.AuthorizePromotion {
-		return PromotionResult{}, fmt.Errorf("%w: promoção exige autorização humana explícita", ErrPromotionBlocked)
+		return PromotionResult{}, fmt.Errorf("%w: promoção exige autorização explícita", ErrPromotionBlocked)
 	}
 	approver := strings.TrimSpace(req.Approver)
-	if approver == "" {
+	isGrantAuto := req.GrantAuth != nil
+	if isGrantAuto {
+		ga := req.GrantAuth
+		if ga.Policy != "explicitly_authorized_auto_integration" || ga.GrantMaxAuthLevel < 4 ||
+			strings.TrimSpace(ga.GrantID) == "" || strings.TrimSpace(ga.GrantHash) == "" || strings.TrimSpace(ga.AuthorizedBy) == "" {
+			return PromotionResult{}, fmt.Errorf("%w: concessão operacional inválida ou insuficiente para integração automática controlada (requer N4 + explicitly_authorized_auto_integration)", ErrPromotionBlocked)
+		}
+		approver = "operational_grant:" + strings.TrimSpace(ga.GrantID)
+	} else if approver == "" {
 		return PromotionResult{}, fmt.Errorf("%w: identidade do aprovador humano é obrigatória", ErrPromotionBlocked)
 	}
 	if strings.TrimSpace(req.ExpectedManifestHash) == "" || strings.TrimSpace(req.ExpectedDiffSHA256) == "" {
@@ -333,8 +353,15 @@ func PromoteApprovedCandidate(ctx context.Context, req PromotionRequest) (Promot
 	if title == "" {
 		title = fmt.Sprintf("feat(self): promote approved candidate %s", plan.TaskID)
 	}
-	msg := fmt.Sprintf("%s\n\nPraxis-Project: %s\nPraxis-Profile: %s\nPraxis-Task: %s\nPraxis-Base-Commit: %s\nPraxis-Manifest-Hash: %s\nPraxis-Candidate-Hash: %s\nPraxis-Diff-SHA256: %s\nPraxis-Approved-By: %s\nPraxis-Approval-Hash: %s\nPraxis-Origin: real_agent/%s\n",
-		title, plan.ProjectID, plan.Profile, plan.TaskID, plan.BaseCommit, plan.ManifestHash, plan.CandidateHash, plan.DiffSHA256, approval.ApprovedBy, approval.ApprovalHash, plan.OriginalProviderID)
+	var msg string
+	if isGrantAuto {
+		msg = fmt.Sprintf("%s\n\nPraxis-Project: %s\nPraxis-Profile: %s\nPraxis-Task: %s\nPraxis-Base-Commit: %s\nPraxis-Manifest-Hash: %s\nPraxis-Candidate-Hash: %s\nPraxis-Diff-SHA256: %s\nPraxis-Authorization-Origin: operational_grant:%s\nPraxis-Grant-Hash: %s\nPraxis-Grant-Authorized-By: %s\nPraxis-Approval-Hash: %s\nPraxis-Origin: real_agent/%s\n",
+			title, plan.ProjectID, plan.Profile, plan.TaskID, plan.BaseCommit, plan.ManifestHash, plan.CandidateHash, plan.DiffSHA256,
+			req.GrantAuth.GrantID, req.GrantAuth.GrantHash, req.GrantAuth.AuthorizedBy, approval.ApprovalHash, plan.OriginalProviderID)
+	} else {
+		msg = fmt.Sprintf("%s\n\nPraxis-Project: %s\nPraxis-Profile: %s\nPraxis-Task: %s\nPraxis-Base-Commit: %s\nPraxis-Manifest-Hash: %s\nPraxis-Candidate-Hash: %s\nPraxis-Diff-SHA256: %s\nPraxis-Approved-By: %s\nPraxis-Approval-Hash: %s\nPraxis-Origin: real_agent/%s\n",
+			title, plan.ProjectID, plan.Profile, plan.TaskID, plan.BaseCommit, plan.ManifestHash, plan.CandidateHash, plan.DiffSHA256, approval.ApprovedBy, approval.ApprovalHash, plan.OriginalProviderID)
+	}
 
 	if _, err := runGitInDir(ctx, targetRepo, "commit", "-m", msg); err != nil {
 		return PromotionResult{Plan: plan, Approval: approval}, fmt.Errorf("commit promoted candidate: %w", err)

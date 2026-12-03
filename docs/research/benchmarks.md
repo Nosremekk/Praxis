@@ -169,6 +169,11 @@ Execução ponta a ponta em repositório Git descartável (`zero` inferências r
 - **Decomposição determinística (`performance_investigation`):** 4 subtarefas em DAG (`st-1-inventory` [T0] → `st-2-symbols` [T0] → `st-3-optimize` [T3, prompt gerado automaticamente via `praxis.prompt.v1`, modelo roteado `gemini-4-carbon-high`] → `st-4-diff-check` [T0]).
 - **Desfecho observado (`0,28s` total em modo simulado):** 2 tarefas determinísticas `succeeded`, 1 candidata simulada validada em `awaiting_approval` (repositório principal intacto, zero promoção automática) e 1 tarefa dependente bloqueada *fail-closed* (`intermediate_candidate_not_integrated`) aguardando integração humana. Drift artificial de `HEAD` bloqueado *fail-closed* com `baseline_mismatch`.
 
+### Fase 2.4 — Demonstração Simulada de Madrugada Completa (`TestPhase24_OvernightOperationalDemoEndToEnd`)
+Execução ponta a ponta em projeto descartável sob a configuração proposta (`America/Sao_Paulo`, `23:00`–`07:00`, reserva `10%`, `max_ai_calls=10`, `concurrency=1`, `profile=overnight`, `paid_fallback=false`, `automatic_ai_retry=false`, `deterministic_recovery=true`, **zero inferências reais**):
+- **Ciclo completo validado (`0,28s`):** cadastro de projeto e concessão limitada, planejamento e materialização, execução de ferramentas determinísticas + agente simulado + validação independente, simulação separada de integração local autorizada avançando `plan_lineage` e desbloqueando a etapa dependente (`st-4-diff-check`), pausa por cota (`5% < 10%`), reinicialização e retomada após nova observação (`85%`), encerramento da janela (`07:30 SP`), relatório matinal consolidado (JSON e Markdown) e revogação da concessão.
+- **Proteção contra crash e rotação de binário:** verificado em testes determinísticos que reservas ativas durante queda passam a `uncertain_consumed` (sem liberação automática) e mudança de SHA-256 do executável do provedor suspende novas inferências exigindo revalidação e reautorização.
+
 ---
 
 ## 2. Como Reproduzir Benchmarks Go (Fase 1.4)

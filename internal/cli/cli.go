@@ -135,6 +135,12 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return runQuota(subargs, dbPath, stdout, stderr)
 	case "plan":
 		return runPlan(subargs, appPaths, dbPath, stdout, stderr)
+	case "grant":
+		return runGrant(subargs, dbPath, stdout, stderr)
+	case "schedule":
+		return runSchedule(subargs, appPaths, dbPath, stdout, stderr)
+	case "report":
+		return runReport(subargs, dbPath, stdout, stderr)
 	case "recover":
 		return runRecover(subargs, dbPath, stdout, stderr, logger)
 	case "isolation":

@@ -46,8 +46,8 @@ flowchart LR
 ### Fase 2.3 — Planejamento, Decomposição e Roteamento Operacional `[CONCLUÍDA — AGUARDANDO REVISÃO]`
 - Planos versionados em DAG (`internal/planner`, migração SQLite `v5` com `plans` e `plan_subtasks`), 9 templates determinísticos reutilizáveis, contrato agnóstico `AIPlanner` testado com provedor simulado, `PromptBuilder` versionado com separação confiável/não confiável e redação de segredos, deduplicação/agrupamento seguro, bootstrap supervisionado de evidências sobre modelos novos, materialização transacional e idempotente na fila, propagação de bloqueios por falha/candidato intermediário não integrado/drift de baseline e CLI `praxis plan create|list|show|validate|approve|enqueue|status|cancel`.
 
-### Fase 2.4 — Agendamento, Recuperação e Execução Noturna `[PLANEJADA]`
-- Agendador determinístico local com política de tentativas, pausa por cota, recuperação determinística sem nova inferência e fila de aprovação humana ao amanhecer.
+### Fase 2.4 — Execução Real pela Fila, Autorização Autônoma Controlada e Agendamento `[CONCLUÍDA — AGUARDANDO REVISÃO]`
+- Encerramento do MVP operacional: concessões persistentes limitadas e revogáveis (`internal/scheduler`, migração SQLite `v6`), reserva atômica de orçamento sobrevivente a crashes (`uncertain_consumed`), agendador com janelas atravessando a meia-noite (`23:00`–`07:00 America/Sao_Paulo`) e limites para VPS 4 GB, controle de reserva mínima/retomada de cotas, detecção de rotação de binário do provedor (`ProviderBinaryFingerprint`), `ProviderAIPlanner`, promoção local automática controlada (`N4` + `explicitly_authorized_auto_integration`), linhagem autorizada (`plan_lineage`), relatório matinal (texto/Markdown/JSON), CLI (`praxis grant|schedule|report`) e avaliação contratual/financeira registrada em `docs/research/contractual-compatibility.md`.
 
 ### Fase 3.0 — Implantação Experimental na VPS `[PLANEJADA]`
 - Operação contínua em VPS Linux `amd64` compartilhada (4 GB de RAM) com `systemd`/cgroups v2, limites estritos de CPU/RAM e serialização entre agente e validação pesada.

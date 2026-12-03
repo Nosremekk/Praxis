@@ -20,8 +20,8 @@ func TestSQLiteV5_PlanPersistenceIdempotentMaterializationAndDependencyBlocks(t 
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if ver, err := store.SchemaVersion(ctx); err != nil || ver != 5 {
-		t.Fatalf("expected schema version 5, got ver=%d err=%v", ver, err)
+	if ver, err := store.SchemaVersion(ctx); err != nil || ver < 5 {
+		t.Fatalf("expected schema version >= 5, got ver=%d err=%v", ver, err)
 	}
 
 	_ = store.CreateProject(ctx, project.Project{

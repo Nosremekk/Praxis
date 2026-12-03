@@ -257,12 +257,14 @@ func runQueue(args []string, appPaths config.AppPaths, dbPath string, stdout, st
 			return ExitOK
 		}
 
-		// Recupera tarefas interrompidas de instâncias anteriores encerradas abruptamente.
-		recovered, err := store.RecoverInterrupted(ctx, "supervisor restarted while task was running", time.Now().UTC())
+		// Recupera tarefas interrompidas e marca reservas de IA órfãs como consumo incerto (nunca libera automaticamente).
+		nowRec := time.Now().UTC()
+		recovered, err := store.RecoverInterrupted(ctx, "supervisor restarted while task was running", nowRec)
 		if err != nil {
 			fmt.Fprintf(stderr, "praxis queue run: recover interrupted: %v\n", err)
 			return ExitError
 		}
+		_, _ = store.MarkOrphanReservationsUncertain(ctx, "supervisor restarted while AI call reservation was active", nowRec)
 		rep.RecoveredTasks = recovered
 
 		absSup, _ := filepath.Abs(strings.TrimSpace(supervisorRoot))
