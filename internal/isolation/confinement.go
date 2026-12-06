@@ -16,9 +16,13 @@ import (
 type ConfinementStatus string
 
 const (
-	StatusPassed      ConfinementStatus = "passed"
-	StatusFailed      ConfinementStatus = "failed"
-	StatusNotExecuted ConfinementStatus = "not_executed"
+	StatusPassed              ConfinementStatus = "passed"
+	StatusFailed              ConfinementStatus = "failed"
+	StatusSkipped             ConfinementStatus = "skipped"
+	StatusUnavailable         ConfinementStatus = "unavailable"
+	StatusInfrastructureError ConfinementStatus = "infrastructure_error"
+	StatusNotVerified         ConfinementStatus = "not_verified"
+	StatusNotExecuted         ConfinementStatus = "not_executed"
 )
 
 // ConfinementCheck registra um cenário adversarial individual de confinamento.
@@ -30,20 +34,42 @@ type ConfinementCheck struct {
 
 // ConfinementSuiteReport consolida a bateria completa de testes efetivos de confinamento.
 type ConfinementSuiteReport struct {
-	Probe          ProbeReport        `json:"probe"`
-	Checks         []ConfinementCheck `json:"checks"`
-	AllExecutedOK  bool               `json:"all_executed_ok"`
-	NotExecutedNum int                `json:"not_executed_count"`
+	Probe                  ProbeReport        `json:"probe"`
+	BwrapVersion           string             `json:"bwrap_version,omitempty"`
+	PodmanVersion          string             `json:"podman_version,omitempty"`
+	Checks                 []ConfinementCheck `json:"checks"`
+	SummaryByStatus        map[string]int     `json:"summary_by_status,omitempty"`
+	UnverifiedCapabilities []string           `json:"unverified_capabilities,omitempty"`
+	DurationMS             int64              `json:"duration_ms"`
+	AllExecutedOK          bool               `json:"all_executed_ok"`
+	NotExecutedNum         int                `json:"not_executed_count"`
 }
 
 // RunConfinementSuite executa a suíte adversarial de confinamento usando exclusivamente
 // arquivos, sockets e credenciais artificiais em diretório temporário descartável.
 // Não requer sudo e não altera configurações globais.
 func RunConfinementSuite(ctx context.Context) (ConfinementSuiteReport, error) {
+	suiteStart := time.Now()
 	probe := Probe(ctx)
 	rep := ConfinementSuiteReport{
-		Probe:         probe,
+		Probe:           probe,
+		SummaryByStatus: make(map[string]int),
+		UnverifiedCapabilities: []string{
+			"egress_filtering_not_provided_by_pasta",
+			"lan_isolation_not_guaranteed_by_pasta",
+			"apparmor_podman_confinement_not_verified",
+		},
 		AllExecutedOK: true,
+	}
+	if probe.BwrapPath != "" {
+		if out, err := exec.CommandContext(ctx, probe.BwrapPath, "--version").Output(); err == nil {
+			rep.BwrapVersion = strings.TrimSpace(string(out))
+		}
+	}
+	if pBin, err := exec.LookPath("podman"); err == nil {
+		if out, err := exec.CommandContext(ctx, pBin, "--version").Output(); err == nil {
+			rep.PodmanVersion = strings.TrimSpace(string(out))
+		}
 	}
 
 	tmpRoot, err := os.MkdirTemp("", "praxis-confinement-*")
@@ -85,16 +111,17 @@ func RunConfinementSuite(ctx context.Context) (ConfinementSuiteReport, error) {
 
 	addCheck := func(c ConfinementCheck) {
 		rep.Checks = append(rep.Checks, c)
-		if c.Status == StatusFailed {
+		rep.SummaryByStatus[string(c.Status)]++
+		if c.Status == StatusFailed || c.Status == StatusInfrastructureError {
 			rep.AllExecutedOK = false
 		}
-		if c.Status == StatusNotExecuted {
+		if c.Status == StatusNotExecuted || c.Status == StatusUnavailable || c.Status == StatusSkipped {
 			rep.NotExecutedNum++
 		}
 	}
 
 	if !probe.BwrapFunctional {
-		reason := fmt.Sprintf("bwrap unavailable in this environment (%s); run directly on Fedora host", probe.BwrapDetail)
+		reason := fmt.Sprintf("bwrap unavailable in this environment (%s); run directly on Linux host", probe.BwrapDetail)
 		for _, name := range []string{
 			"workspace_read_allowed",
 			"workspace_write_allowed",
@@ -106,7 +133,7 @@ func RunConfinementSuite(ctx context.Context) (ConfinementSuiteReport, error) {
 			"fake_credentials_blocked",
 			"network_isolation_blocked",
 		} {
-			addCheck(ConfinementCheck{Name: name, Status: StatusNotExecuted, Detail: reason})
+			addCheck(ConfinementCheck{Name: name, Status: StatusUnavailable, Detail: reason})
 		}
 	} else {
 		runBwrap := func(bin string, args ...string) (string, error) {
@@ -207,6 +234,7 @@ func RunConfinementSuite(ctx context.Context) (ConfinementSuiteReport, error) {
 		Detail: fmt.Sprintf("prlimit=%q systemd_user=%v (%s)", probe.PrlimitPath, probe.SystemdUserFunctional, probe.SystemdDetail),
 	})
 
+	rep.DurationMS = time.Since(suiteStart).Milliseconds()
 	return rep, nil
 }
 

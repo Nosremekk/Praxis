@@ -6,7 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased] — Phase 3.0.3.1 Portability + Proposed `v0.1.0-alpha.1`
+## [Unreleased] — Phase 3.0.5.1 Adversarial Confinement & Resource Probes + Phase 3.0.3.1 Portability + Proposed `v0.1.0-alpha.1`
+
+### Fixed & Added (Phase 3.0.5.1 — Portable Adversarial Probes & No-False-Positive Verification)
+
+- **Portable Real-Podman Test Configuration:** Parameterized `TestPodmanBackend_RealSecuritySuite` and `TestPodmanBackend_RealAgyModels` via `PRAXIS_REAL_PODMAN_TEST=1`, `PRAXIS_TEST_IMAGE`, `PRAXIS_TEST_IMAGE_DIGEST`, `PRAXIS_TEST_MEMORY_MB`, `PRAXIS_TEST_PIDS_MAX`, `PRAXIS_TEST_CPUS`, and `PRAXIS_TEST_TIMEOUT` with fail-closed validation (no automatic image pulls).
+- **No-False-Positive Adversarial Sentinel Probes (`internal/isolation/adversarial.go`):** Separated container boot proof, positive control inside `/workspace`, explicit prohibited operation (`dir_list`, `file_read`, `file_write`, `ro_write`), sentinel integrity check, and cleanup confirmation so infrastructure/timeout failures report `infrastructure_error` instead of passing silently.
+- **Host Loopback Isolation, cgroups v2 Inspection & Explicit Skips:** Verified TCP loopback isolation against host listeners under `NetworkDisabled` and `NetworkIsolatedPasta`, logged effective container `cgroups v2` limits (`pids.max`, `memory.max`, `cpu.max`), synchronized cancellation/timeout tests after container boot, and replaced silent returns in optional Podman/Bubblewrap real tests with explicit `t.Skip`/`t.Skipf`.
+
 
 ### Fixed (Phase 3.0.3.1 — Linux Portability & Independent Installation)
 

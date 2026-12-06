@@ -109,3 +109,8 @@ Objetivo: transformar procedimentos recorrentes de engenharia de software em **s
 - **Estados explícitos obrigatórios:** toda execução de skill deve registrar exatamente `passed`, `failed`, `unavailable`, `not_applicable` ou `not_executed`.
 - **Indisponibilidade ≠ sucesso:** ausência de binário/ferramenta local nunca pode ser convertida em aprovação silenciosa.
 - **Proteção contra adulteração:** é estritamente proibida manipulação de métricas, enfraquecimento de testes, alteração não autorizada de quality gates ou instalação automática de binários/pacotes externos.
+
+### Atualização de Estado — Fase 3.0.5.1 (Testes Adversariais Portáveis e Sem Falsos Positivos)
+- Suítes reais de confinamento Podman (`TestPodmanBackend_RealSecuritySuite`, `TestPodmanBackend_RealAgyModels`) e Bubblewrap (`TestExternalPythonProject_RealBubblewrapEndToEnd`, `TestPythonProfile_RealBubblewrapIsolation`) parametrizadas via variáveis explícitas (`PRAXIS_REAL_PODMAN_TEST`, `PRAXIS_TEST_IMAGE`, `PRAXIS_TEST_IMAGE_DIGEST`, `PRAXIS_TEST_MEMORY_MB`, `PRAXIS_TEST_PIDS_MAX`, `PRAXIS_TEST_CPUS`, `PRAXIS_TEST_TIMEOUT`, `PRAXIS_REAL_BWRAP_TEST`), sem pulls automáticos e com `t.Skip` explícito quando desativadas.
+- Sondas adversariais (`internal/isolation/adversarial.go`) exigem prova de boot, controle positivo no `/workspace`, tentativa específica de violação, bloqueio efetivo, integridade das sentinelas sintéticas e remoção do container, classificando falhas de infraestrutura como `infrastructure_error`.
+- Pendente para encerrar a Etapa 3.0.5: implantação via bundle na VPS Ubuntu 24.04 e execução da bateria real dentro de `user-1002.slice`.

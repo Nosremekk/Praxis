@@ -95,3 +95,15 @@
   ```
 - **Atualização segura na VPS:** preservar o binário anterior como `/opt/praxis/bin/praxis.prev`, instalar o novo em arquivo temporário no mesmo filesystem (`/opt/praxis/bin/praxis.new`), verificar SHA-256 e `./praxis.new version`, e trocar atomicamente via `mv -f /opt/praxis/bin/praxis.new /opt/praxis/bin/praxis`.
 - **Rollback imediato:** `mv -f /opt/praxis/bin/praxis.prev /opt/praxis/bin/praxis` (o schema SQLite não sofreu alteração na Fase 3.0.3.1).
+
+### 7.5 Bateria Real de Confinamento e Recursos na VPS (Fase 3.0.5.1)
+- Executar `TestPodmanBackend_RealSecuritySuite` dentro de `user-$(id -u praxis).slice` utilizando exclusivamente sentinelas sintéticas e perfil fictício (nunca o perfil OAuth real):
+  - `PRAXIS_REAL_PODMAN_TEST=1`
+  - `PRAXIS_TEST_IMAGE=localhost/praxis-antigravity-agent:bookworm-slim`
+  - `PRAXIS_TEST_IMAGE_DIGEST=sha256:fc491a9931178054618b1abbcacac234784afca4cc7cb29d6e93694281852d81`
+  - `PRAXIS_TEST_MEMORY_MB=512`
+  - `PRAXIS_TEST_PIDS_MAX=64`
+  - `PRAXIS_TEST_CPUS=0.5`
+  - `PRAXIS_TEST_TIMEOUT=120s`
+- Confirmar que a suíte valida boot efetivo, controle positivo em `/workspace`, bloqueio e integridade das sentinelas (HOME real, fora do workspace, políticas, evidências, workspace concorrente, symlinks, sockets Docker/Podman, mounts `:ro`, loopback do host em `none` e `pasta`), limites efetivos `cgroups v2`, cancelamento sincronizado pós-boot e limpeza de containers sem órfãos.
+- Executar `TestPodmanBackend_RealAgyModels` separadamente com `PRAXIS_DEDICATED_HOME=/var/lib/praxis/profiles/antigravity` apenas para validação metadata-only do catálogo (`agy models`), sem prompt de inferência.

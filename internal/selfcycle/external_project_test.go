@@ -319,7 +319,7 @@ func TestExternalPythonProject_RealBubblewrapEndToEnd(t *testing.T) {
 		if os.Getenv("PRAXIS_REAL_BWRAP_TEST") == "1" {
 			t.Fatalf("PRAXIS_REAL_BWRAP_TEST=1 requested, but bwrap unavailable: %s", probe.BwrapDetail)
 		}
-		return
+		t.Skipf("real Bubblewrap end-to-end test skipped: bwrap unavailable (%s); set PRAXIS_REAL_BWRAP_TEST=1 to require", probe.BwrapDetail)
 	}
 
 	supRoot := setupMinimalSelfRepo(t)

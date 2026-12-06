@@ -171,8 +171,8 @@ func runConfinementTest(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  [%-12s] %-38s %s\n", c.Status, c.Name, c.Detail)
 	}
 	if rep.NotExecutedNum > 0 {
-		fmt.Fprintf(stdout, "\nAviso: %d teste(s) de bwrap não executados neste ambiente (sandbox aninhado).\n", rep.NotExecutedNum)
-		fmt.Fprintln(stdout, "Execute diretamente no host Fedora: go build -o bin/praxis ./cmd/praxis && ./bin/praxis confinement-test")
+		fmt.Fprintf(stdout, "\nAviso: %d teste(s) de bwrap indisponíveis/não executados neste ambiente.\n", rep.NotExecutedNum)
+		fmt.Fprintln(stdout, "Execute diretamente no host Linux: go build -o bin/praxis ./cmd/praxis && ./bin/praxis confinement-test")
 	}
 	if !rep.AllExecutedOK {
 		return ExitError

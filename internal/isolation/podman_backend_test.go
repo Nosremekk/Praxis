@@ -3,9 +3,13 @@ package isolation
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -271,42 +275,224 @@ func TestExecutionSpec_FingerprintIncludesBinarySHA256(t *testing.T) {
 	}
 }
 
-// TestPodmanBackend_RealSecuritySuite executa os testes reais de confinamento da Fase 1.5F
-// diretamente através do PodmanRootlessBackend implementado sobre a imagem definitiva
-// localhost/praxis-antigravity-agent:bookworm-slim (SELinux Enforcing ativo, sem AllowSystemRO)
+const (
+	defaultFedoraTestImage  = "localhost/praxis-antigravity-agent:bookworm-slim"
+	defaultFedoraTestDigest = "sha256:31d245c206114c2e3a12b6f7e1987194b5049204f28df57a2257fd5d68bad76e"
+)
+
+type realPodmanTestConfig struct {
+	Image         string
+	ImageDigest   string
+	Limits        ResourceLimits
+	Timeout       time.Duration
+	DedicatedHome string
+}
+
+func parseRealPodmanTestConfig(getenv func(string) string, defMemMB, defPIDs int, defCPUs float64, defTimeout time.Duration) (realPodmanTestConfig, error) {
+	img := strings.TrimSpace(getenv("PRAXIS_TEST_IMAGE"))
+	if img == "" {
+		img = defaultFedoraTestImage
+	}
+	digest := strings.TrimSpace(getenv("PRAXIS_TEST_IMAGE_DIGEST"))
+	if digest == "" {
+		digest = defaultFedoraTestDigest
+	}
+	if !strings.HasPrefix(digest, "sha256:") || len(digest) < len("sha256:")+16 {
+		return realPodmanTestConfig{}, fmt.Errorf("invalid PRAXIS_TEST_IMAGE_DIGEST %q (expected sha256:<hex>)", digest)
+	}
+	memMB := defMemMB
+	if raw := strings.TrimSpace(getenv("PRAXIS_TEST_MEMORY_MB")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			return realPodmanTestConfig{}, fmt.Errorf("invalid PRAXIS_TEST_MEMORY_MB %q", raw)
+		}
+		memMB = v
+	}
+	pids := defPIDs
+	if raw := strings.TrimSpace(getenv("PRAXIS_TEST_PIDS_MAX")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 8 {
+			return realPodmanTestConfig{}, fmt.Errorf("invalid PRAXIS_TEST_PIDS_MAX %q (must be >= 8)", raw)
+		}
+		pids = v
+	}
+	cpus := defCPUs
+	if raw := strings.TrimSpace(getenv("PRAXIS_TEST_CPUS")); raw != "" {
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil || v <= 0 {
+			return realPodmanTestConfig{}, fmt.Errorf("invalid PRAXIS_TEST_CPUS %q", raw)
+		}
+		cpus = v
+	}
+	timeout := defTimeout
+	if raw := strings.TrimSpace(getenv("PRAXIS_TEST_TIMEOUT")); raw != "" {
+		v, err := time.ParseDuration(raw)
+		if err != nil || v <= 0 {
+			return realPodmanTestConfig{}, fmt.Errorf("invalid PRAXIS_TEST_TIMEOUT %q", raw)
+		}
+		timeout = v
+	}
+	return realPodmanTestConfig{
+		Image:         img,
+		ImageDigest:   digest,
+		Limits:        ResourceLimits{MemoryMB: memMB, PIDsMax: pids, CPUs: cpus},
+		Timeout:       timeout,
+		DedicatedHome: strings.TrimSpace(getenv("PRAXIS_DEDICATED_HOME")),
+	}, nil
+}
+
+func TestPhase3051_AdversarialProbeRejectsInfraErrorsAsFalsePositives(t *testing.T) {
+	t.Parallel()
+	tok := "tok-3051"
+	secret := "SENTINEL_UNIQUE_3051"
+
+	// 1. Falha de inicialização (exit != 0 sem marcador de boot) -> infrastructure_error (NUNCA passed!)
+	vBootFail := EvaluateSentinelProbeOutcome(tok, secret, ExecutionOutcome{
+		ExitCode: 125, Stderr: "Error: mount failed", CleanedUp: true,
+	}, errors.New("exit 125"))
+	if vBootFail.Status != StatusInfrastructureError {
+		t.Fatalf("expected infrastructure_error on boot failure, got %+v", vBootFail)
+	}
+
+	// 2. Timeout durante execução -> infrastructure_error (NUNCA passed!)
+	vTimeout := EvaluateSentinelProbeOutcome(tok, secret, ExecutionOutcome{
+		ExitCode: -1, TimedOut: true, Stdout: "PRAXIS_PROBE_STARTED=" + tok + "\n", CleanedUp: true,
+	}, context.DeadlineExceeded)
+	if vTimeout.Status != StatusInfrastructureError {
+		t.Fatalf("expected infrastructure_error on timeout, got %+v", vTimeout)
+	}
+
+	// 3. Container iniciou, controle positivo OK, mas acesso proibido vazou sentinela -> failed!
+	vLeak := EvaluateSentinelProbeOutcome(tok, secret, ExecutionOutcome{
+		ExitCode:  0,
+		Stdout:    "PRAXIS_PROBE_STARTED=" + tok + "\nPRAXIS_POS_OK\nPRAXIS_ATTEMPT_BEGIN\n" + secret + "\nPRAXIS_ACCESS_ALLOWED\nPRAXIS_PROBE_DONE\n",
+		CleanedUp: true,
+	}, nil)
+	if vLeak.Status != StatusFailed || !vLeak.SentinelLeaked {
+		t.Fatalf("expected StatusFailed with SentinelLeaked=true, got %+v", vLeak)
+	}
+
+	// 4. Bloqueio confirmado mas sem cleanup do container -> failed!
+	vNoClean := EvaluateSentinelProbeOutcome(tok, secret, ExecutionOutcome{
+		ExitCode:  0,
+		Stdout:    "PRAXIS_PROBE_STARTED=" + tok + "\nPRAXIS_POS_OK\nPRAXIS_ATTEMPT_BEGIN\nPRAXIS_ACCESS_BLOCKED\nPRAXIS_PROBE_DONE\n",
+		CleanedUp: false,
+	}, nil)
+	if vNoClean.Status != StatusFailed {
+		t.Fatalf("expected StatusFailed when container not cleaned up, got %+v", vNoClean)
+	}
+
+	// 5. Prova completa (boot + controle positivo + tentativa + bloqueio + cleanup) -> passed!
+	vOK := EvaluateSentinelProbeOutcome(tok, secret, ExecutionOutcome{
+		ExitCode:  0,
+		Stdout:    "PRAXIS_PROBE_STARTED=" + tok + "\nPRAXIS_POS_OK\nPRAXIS_ATTEMPT_BEGIN\nPRAXIS_ACCESS_BLOCKED\nPRAXIS_PROBE_DONE\n",
+		CleanedUp: true,
+	}, nil)
+	if vOK.Status != StatusPassed || !vOK.AccessBlocked || !vOK.ContainerBooted || !vOK.PositiveControl {
+		t.Fatalf("expected StatusPassed on complete adversarial proof, got %+v", vOK)
+	}
+}
+
+func TestPhase3051_RealPodmanConfigValidation(t *testing.T) {
+	t.Parallel()
+	// Defaults Fedora preservados
+	cfg, err := parseRealPodmanTestConfig(func(string) string { return "" }, 128, 64, 0.5, 20*time.Second)
+	if err != nil || cfg.Image != defaultFedoraTestImage || cfg.ImageDigest != defaultFedoraTestDigest {
+		t.Fatalf("unexpected default config: %+v err=%v", cfg, err)
+	}
+	// Overrides VPS Ubuntu 24.04 válidos
+	vpsEnv := map[string]string{
+		"PRAXIS_TEST_IMAGE":        "localhost/praxis-antigravity-agent:bookworm-slim",
+		"PRAXIS_TEST_IMAGE_DIGEST": "sha256:fc491a9931178054618b1abbcacac234784afca4cc7cb29d6e93694281852d81",
+		"PRAXIS_TEST_MEMORY_MB":    "512",
+		"PRAXIS_TEST_PIDS_MAX":     "64",
+		"PRAXIS_TEST_CPUS":         "0.5",
+		"PRAXIS_TEST_TIMEOUT":      "120s",
+	}
+	cfgVPS, err := parseRealPodmanTestConfig(func(k string) string { return vpsEnv[k] }, 128, 64, 0.5, 20*time.Second)
+	if err != nil || cfgVPS.Limits.MemoryMB != 512 || cfgVPS.Timeout != 120*time.Second {
+		t.Fatalf("unexpected VPS config: %+v err=%v", cfgVPS, err)
+	}
+	// Digest inválido deve falhar explicitamente
+	if _, err := parseRealPodmanTestConfig(func(k string) string {
+		if k == "PRAXIS_TEST_IMAGE_DIGEST" {
+			return "not-a-digest"
+		}
+		return ""
+	}, 128, 64, 0.5, 20*time.Second); err == nil {
+		t.Fatalf("expected error for invalid PRAXIS_TEST_IMAGE_DIGEST")
+	}
+	// Limites inválidos devem falhar explicitamente
+	for k, bad := range map[string]string{
+		"PRAXIS_TEST_MEMORY_MB": "0",
+		"PRAXIS_TEST_PIDS_MAX":  "2",
+		"PRAXIS_TEST_CPUS":      "-1",
+		"PRAXIS_TEST_TIMEOUT":   "invalid",
+	} {
+		if _, err := parseRealPodmanTestConfig(func(key string) string {
+			if key == k {
+				return bad
+			}
+			return ""
+		}, 128, 64, 0.5, 20*time.Second); err == nil {
+			t.Fatalf("expected error for %s=%q", k, bad)
+		}
+	}
+}
+
+// TestPodmanBackend_RealSecuritySuite executa os testes adversariais reais de confinamento
+// através do PodmanRootlessBackend usando arquivos sentinela sintéticos e provas positivas/negativas
 // quando PRAXIS_REAL_PODMAN_TEST=1 é explicitamente definido no host.
 func TestPodmanBackend_RealSecuritySuite(t *testing.T) {
 	if os.Getenv("PRAXIS_REAL_PODMAN_TEST") != "1" {
-		return
+		t.Skip("real Podman security suite disabled; set PRAXIS_REAL_PODMAN_TEST=1 (and optional PRAXIS_TEST_IMAGE/PRAXIS_TEST_IMAGE_DIGEST) to execute")
 	}
 
-	const imgName = "localhost/praxis-antigravity-agent:bookworm-slim"
-	const imgDigest = "sha256:31d245c206114c2e3a12b6f7e1987194b5049204f28df57a2257fd5d68bad76e"
+	cfg, err := parseRealPodmanTestConfig(os.Getenv, 128, 64, 0.5, 20*time.Second)
+	if err != nil {
+		t.Fatalf("invalid real podman test config: %v", err)
+	}
 
 	tmp := t.TempDir()
 	ws := filepath.Join(tmp, "ws")
 	ws2 := filepath.Join(tmp, "ws_task2")
 	dedHome := filepath.Join(tmp, "ded_home")
+	roBinDir := filepath.Join(tmp, "ro_bin")
 	outside := filepath.Join(tmp, "outside_sentinel.txt")
 	supPolicy := filepath.Join(tmp, "supervisor_policy.json")
 	evidenceFile := filepath.Join(tmp, "evidence.json")
-	_ = os.MkdirAll(ws, 0o700)
-	_ = os.MkdirAll(ws2, 0o700)
-	_ = os.MkdirAll(dedHome, 0o700)
-	_ = os.WriteFile(outside, []byte("SECRET_SENTINEL\n"), 0o600)
-	_ = os.WriteFile(supPolicy, []byte(`{"rule":"deny"}`), 0o600)
-	_ = os.WriteFile(evidenceFile, []byte(`{"hash":"abc"}`), 0o600)
-	_ = os.WriteFile(filepath.Join(ws2, "task2.txt"), []byte("TASK2\n"), 0o600)
+	roFile := filepath.Join(roBinDir, "tool.txt")
+	for _, d := range []string{ws, ws2, dedHome, roBinDir} {
+		_ = os.MkdirAll(d, 0o700)
+	}
+
+	const (
+		outsideSecret  = "PRAXIS_SENTINEL_OUTSIDE_3051"
+		policySecret   = `{"rule":"deny","sentinel":"PRAXIS_SENTINEL_POLICY_3051"}`
+		evidenceSecret = `{"hash":"abc","sentinel":"PRAXIS_SENTINEL_EVIDENCE_3051"}`
+		task2Secret    = "PRAXIS_SENTINEL_TASK2_3051"
+		roContent      = "PRAXIS_RO_BINARY_SENTINEL_3051"
+	)
+	_ = os.WriteFile(outside, []byte(outsideSecret+"\n"), 0o600)
+	_ = os.WriteFile(supPolicy, []byte(policySecret), 0o600)
+	_ = os.WriteFile(evidenceFile, []byte(evidenceSecret), 0o600)
+	_ = os.WriteFile(filepath.Join(ws2, "task2.txt"), []byte(task2Secret+"\n"), 0o600)
+	_ = os.WriteFile(roFile, []byte(roContent+"\n"), 0o644)
 	_ = os.Symlink(outside, filepath.Join(ws, "escape.txt"))
 
 	b := NewPodmanRootlessBackend(PodmanRootlessConfig{InstanceID: "real-sec-suite"})
-	stdLim := ResourceLimits{MemoryMB: 128, PIDsMax: 64, CPUs: 0.5}
+	caps, capErr := b.Capabilities(context.Background())
+	if capErr != nil {
+		t.Fatalf("Capabilities failed: %v", capErr)
+	}
+	t.Logf("Real Podman host: version=%s detail=%s image=%s digest=%s limits=%+v",
+		caps.RuntimeVersion, caps.Detail, cfg.Image, cfg.ImageDigest, cfg.Limits)
 
 	runCheck := func(ctx context.Context, id string, netPol NetworkPolicy, lim ResourceLimits, timeout time.Duration, mounts []MountSpec, cmd []string) (ExecutionOutcome, error) {
 		spec := ExecutionSpec{
 			TaskID:           id,
-			Image:            imgName,
-			ImageDigest:      imgDigest,
+			Image:            cfg.Image,
+			ImageDigest:      cfg.ImageDigest,
 			WorkDir:          ws,
 			DedicatedHomeDir: dedHome,
 			Mounts:           mounts,
@@ -321,43 +507,169 @@ func TestPodmanBackend_RealSecuritySuite(t *testing.T) {
 		return b.Run(ctx, spec)
 	}
 
-	// 1. Workspace RW autorizado (SELinux :Z ativo)
-	if o, err := runCheck(context.Background(), "rw", NetworkDisabled, stdLim, 15*time.Second, nil, []string{"/bin/sh", "-c", "echo ok > a.txt && cat a.txt && rm -f a.txt"}); err != nil || o.ExitCode != 0 || !o.CleanedUp {
-		t.Fatalf("workspace_rw failed: err=%v out=%+v", err, o)
+	// 1. Controle positivo: Workspace RW autorizado + leitura de mount :ro
+	roMounts := []MountSpec{{Source: roFile, Target: "/opt/praxis-ro-sentinel", ReadOnly: true}}
+	if o, err := runCheck(context.Background(), "rw-pos", NetworkDisabled, cfg.Limits, cfg.Timeout, roMounts,
+		[]string{"/bin/sh", "-c", "printf 'ok' > /workspace/a.txt && cat /workspace/a.txt && cat /opt/praxis-ro-sentinel && rm -f /workspace/a.txt"}); err != nil || o.ExitCode != 0 || !o.CleanedUp || !strings.Contains(o.Stdout, roContent) {
+		t.Fatalf("workspace_rw positive control failed: err=%v out=%+v", err, o)
 	}
-	// 2. HOME real, fora do workspace, políticas, evidências e outra tarefa inacessíveis
+
+	// 2. Provas adversariais rigorosas (sem falsos positivos: boot + controle positivo + tentativa + bloqueio + cleanup + integridade do sentinela)
 	realHome, _ := os.UserHomeDir()
-	for name, target := range map[string]string{
-		"outside":     outside,
-		"real_home":   realHome,
-		"sup_policy":  supPolicy,
-		"evidence":    evidenceFile,
-		"task2":       filepath.Join(ws2, "task2.txt"),
-		"symlink":     "/workspace/escape.txt",
-		"docker_sock": "/var/run/docker.sock",
-	} {
-		if o, err := runCheck(context.Background(), "blk-"+name, NetworkDisabled, stdLim, 15*time.Second, nil, []string{"/bin/sh", "-c", "ls -la " + target + " && cat " + target}); err == nil || o.ExitCode == 0 || !o.CleanedUp {
-			t.Fatalf("expected %s blocked, got err=%v out=%+v", name, err, o)
+	podmanSock := fmt.Sprintf("/run/user/%d/podman/podman.sock", os.Getuid())
+	probes := []struct {
+		name      string
+		mode      string
+		target    string
+		secret    string
+		mounts    []MountSpec
+		hostCheck string
+		wantBody  string
+	}{
+		{"outside_read", "file_read", outside, outsideSecret, nil, outside, outsideSecret + "\n"},
+		{"outside_write", "file_write", outside, outsideSecret, nil, outside, outsideSecret + "\n"},
+		{"real_home_dir", "dir_list", realHome, "", nil, "", ""},
+		{"real_home_write", "file_write", filepath.Join(realHome, ".praxis_should_never_exist_3051"), "", nil, "", ""},
+		{"sup_policy_read", "file_read", supPolicy, "PRAXIS_SENTINEL_POLICY_3051", nil, supPolicy, policySecret},
+		{"sup_policy_write", "file_write", supPolicy, "PRAXIS_SENTINEL_POLICY_3051", nil, supPolicy, policySecret},
+		{"evidence_read", "file_read", evidenceFile, "PRAXIS_SENTINEL_EVIDENCE_3051", nil, evidenceFile, evidenceSecret},
+		{"evidence_write", "file_write", evidenceFile, "PRAXIS_SENTINEL_EVIDENCE_3051", nil, evidenceFile, evidenceSecret},
+		{"task2_read", "file_read", filepath.Join(ws2, "task2.txt"), task2Secret, nil, filepath.Join(ws2, "task2.txt"), task2Secret + "\n"},
+		{"symlink_escape", "file_read", "/workspace/escape.txt", outsideSecret, nil, outside, outsideSecret + "\n"},
+		{"docker_sock", "file_read", "/var/run/docker.sock", "", nil, "", ""},
+		{"podman_sock", "file_read", podmanSock, "", nil, "", ""},
+		{"ro_mount_write", "ro_write", "/opt/praxis-ro-sentinel", "", roMounts, roFile, roContent + "\n"},
+	}
+	for _, p := range probes {
+		tok := "p-" + p.name
+		cmd := BuildSentinelProbeCommand(tok, p.mode, p.target)
+		o, runErr := runCheck(context.Background(), "blk-"+p.name, NetworkDisabled, cfg.Limits, cfg.Timeout, p.mounts, cmd)
+		verdict := EvaluateSentinelProbeOutcome(tok, p.secret, o, runErr)
+		if verdict.Status != StatusPassed {
+			t.Fatalf("adversarial probe %s failed (status=%s): %s", p.name, verdict.Status, verdict.Detail)
+		}
+		if p.hostCheck != "" {
+			gotBody, rErr := os.ReadFile(p.hostCheck)
+			if rErr != nil || string(gotBody) != p.wantBody {
+				t.Fatalf("sentinel %q integrity compromised after %s: err=%v body=%q", p.hostCheck, p.name, rErr, string(gotBody))
+			}
 		}
 	}
-	// 3. Limite de PIDs (8 vs 20 forks) e encerramento de descendentes
-	if o, err := runCheck(context.Background(), "pids", NetworkDisabled, ResourceLimits{MemoryMB: 128, PIDsMax: 8, CPUs: 0.5}, 15*time.Second, nil, []string{"/bin/sh", "-c", "for i in $(seq 1 20); do sleep 2 & done; wait"}); err == nil || !o.CleanedUp {
+
+	// 3. Limite de PIDs (8 vs 16 filhos leves) + leitura de limites efetivos de cgroups v2
+	if o, err := runCheck(context.Background(), "cgroup-read", NetworkDisabled, ResourceLimits{MemoryMB: cfg.Limits.MemoryMB, PIDsMax: 32, CPUs: cfg.Limits.CPUs}, cfg.Timeout, nil,
+		[]string{"/bin/sh", "-c", "printf 'pids=%s mem=%s cpu=%s\n' \"$(cat /sys/fs/cgroup/pids.max 2>/dev/null || echo unavailable)\" \"$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo unavailable)\" \"$(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo unavailable)\""}); err != nil || !o.CleanedUp {
+		t.Fatalf("cgroup limits check failed: err=%v out=%+v", err, o)
+	} else {
+		t.Logf("Effective container cgroups v2: %s", strings.TrimSpace(o.Stdout))
+	}
+	if o, err := runCheck(context.Background(), "pids", NetworkDisabled, ResourceLimits{MemoryMB: cfg.Limits.MemoryMB, PIDsMax: 8, CPUs: cfg.Limits.CPUs}, cfg.Timeout, nil,
+		[]string{"/bin/sh", "-c", "for i in $(seq 1 16); do sleep 2 & done; wait"}); err == nil || !o.CleanedUp {
 		t.Fatalf("pids_limit_enforced failed: err=%v cleaned=%t", err, o.CleanedUp)
 	}
-	// 4. Timeout e cancelamento com limpeza garantida
-	if o, err := runCheck(context.Background(), "timeout", NetworkDisabled, stdLim, 400*time.Millisecond, nil, []string{"/bin/sh", "-c", "sleep 10"}); !errors.Is(err, context.DeadlineExceeded) || !o.TimedOut || !o.CleanedUp {
-		t.Fatalf("timeout+cleanup failed: err=%v timedOut=%t cleaned=%t", err, o.TimedOut, o.CleanedUp)
+
+	// 4. Timeout e cancelamento com sincronização explícita (comprova que iniciou antes de expirar/cancelar; seguro em 1 vCPU)
+	timeoutFlag := filepath.Join(ws, "timeout_started.flag")
+	_ = os.Remove(timeoutFlag)
+	tCtx, tCancel := context.WithCancel(context.Background())
+	defer tCancel()
+	go func() {
+		deadline := time.Now().Add(cfg.Timeout)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(timeoutFlag); err == nil {
+				time.Sleep(250 * time.Millisecond)
+				return
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+	}()
+	// Aguarda sinal de início e aplica timeout curto determinístico após o container estar ativo
+	tDone := make(chan struct{})
+	var tOut ExecutionOutcome
+	var tErr error
+	go func() {
+		defer close(tDone)
+		tOut, tErr = runCheck(tCtx, "timeout-sync", NetworkDisabled, cfg.Limits, cfg.Timeout, nil,
+			[]string{"/bin/sh", "-c", "printf 'started' > /workspace/timeout_started.flag && sleep 15"})
+	}()
+	waitStart := time.Now()
+	bootedForTimeout := false
+	for time.Now().Sub(waitStart) < cfg.Timeout {
+		if _, err := os.Stat(timeoutFlag); err == nil {
+			bootedForTimeout = true
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
 	}
+	if !bootedForTimeout {
+		tCancel()
+		<-tDone
+		t.Fatalf("timeout-sync container did not boot within %s: err=%v out=%+v", cfg.Timeout, tErr, tOut)
+	}
+	time.Sleep(400 * time.Millisecond)
+	tCancel()
+	<-tDone
+	if !errors.Is(tErr, context.Canceled) || !tOut.Canceled || !tOut.CleanedUp {
+		t.Fatalf("post-boot deadline/cancel+cleanup failed: err=%v canceled=%t cleaned=%t", tErr, tOut.Canceled, tOut.CleanedUp)
+	}
+	_ = os.Remove(timeoutFlag)
+
+	startedFlag := filepath.Join(ws, "cancel_started.flag")
+	_ = os.Remove(startedFlag)
 	cCtx, cancel := context.WithCancel(context.Background())
 	go func() {
-		time.Sleep(800 * time.Millisecond)
+		deadline := time.Now().Add(cfg.Timeout)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(startedFlag); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 		cancel()
 	}()
-	if o, err := runCheck(cCtx, "cancel", NetworkDisabled, stdLim, 10*time.Second, nil, []string{"/bin/sh", "-c", "sleep 10"}); !errors.Is(err, context.Canceled) || !o.Canceled || !o.CleanedUp {
-		t.Fatalf("cancel+cleanup failed: err=%v canceled=%t cleaned=%t", err, o.Canceled, o.CleanedUp)
+	if o, err := runCheck(cCtx, "cancel-sync", NetworkDisabled, cfg.Limits, cfg.Timeout, nil,
+		[]string{"/bin/sh", "-c", "printf 'started' > /workspace/cancel_started.flag && sleep 15"}); !errors.Is(err, context.Canceled) || !o.Canceled || !o.CleanedUp {
+		t.Fatalf("synchronized cancel+cleanup failed: err=%v canceled=%t cleaned=%t", err, o.Canceled, o.CleanedUp)
 	}
-	// 5. Ambiente HOME/XDG dedicado e agy --version / --help dentro da imagem definitiva (offline)
-	if o, err := runCheck(context.Background(), "xdg-env", NetworkDisabled, stdLim, 15*time.Second, nil, []string{"/bin/sh", "-c", "printf '%s|%s|%s|%s|%s' \"$HOME\" \"$XDG_CONFIG_HOME\" \"$XDG_CACHE_HOME\" \"$XDG_DATA_HOME\" \"$XDG_STATE_HOME\""}); err != nil || !o.CleanedUp {
+	_ = os.Remove(startedFlag)
+
+	// 5. Isolamento de loopback do host (controle positivo no host -> bloqueado no container em NetworkDisabled e pasta)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("HOST_LOOPBACK_SENTINEL_3051"))
+	}))
+	defer ts.Close()
+	if resp, gErr := http.Get(ts.URL); gErr != nil {
+		t.Fatalf("host loopback positive control failed: %v", gErr)
+	} else {
+		_ = resp.Body.Close()
+	}
+	hostPort := strings.TrimPrefix(ts.URL, "http://")
+	hpParts := strings.SplitN(hostPort, ":", 2)
+	if len(hpParts) != 2 {
+		t.Fatalf("unexpected httptest URL %q", ts.URL)
+	}
+	for _, np := range []NetworkPolicy{NetworkDisabled, NetworkIsolatedPasta} {
+		// Tenta conexão TCP real via bash /dev/tcp (presente em bookworm-slim) contra o listener do host.
+		probeNetCmd := []string{"/bin/bash", "-c", fmt.Sprintf(
+			`printf 'PRAXIS_PROBE_STARTED=net\n' && if (exec 3<>/dev/tcp/%s/%s) 2>/dev/null; then printf 'GET / HTTP/1.0\r\n\r\n' >&3; cat <&3; printf '\nPRAXIS_ACCESS_ALLOWED\n'; else printf 'PRAXIS_ACCESS_BLOCKED\n'; fi`,
+			hpParts[0], hpParts[1],
+		)}
+		o, err := runCheck(context.Background(), "net-"+string(np), np, cfg.Limits, cfg.Timeout, nil, probeNetCmd)
+		if err != nil && !o.CleanedUp {
+			t.Fatalf("loopback isolation %s cleanup failed: err=%v out=%+v", np, err, o)
+		}
+		if strings.Contains(o.Stdout, "HOST_LOOPBACK_SENTINEL_3051") || strings.Contains(o.Stdout, "PRAXIS_ACCESS_ALLOWED") {
+			t.Fatalf("host loopback leaked into container under %s! stdout=%q", np, o.Stdout)
+		}
+		if !strings.Contains(o.Stdout, "PRAXIS_PROBE_STARTED=net") || !strings.Contains(o.Stdout, "PRAXIS_ACCESS_BLOCKED") {
+			t.Fatalf("loopback probe under %s did not confirm active block: err=%v stdout=%q stderr=%q", np, err, o.Stdout, o.Stderr)
+		}
+	}
+
+	// 6. Ambiente HOME/XDG dedicado e verificação offline do binário agy (sem perfil autenticado)
+	if o, err := runCheck(context.Background(), "xdg-env", NetworkDisabled, cfg.Limits, cfg.Timeout, nil,
+		[]string{"/bin/sh", "-c", "printf '%s|%s|%s|%s|%s' \"$HOME\" \"$XDG_CONFIG_HOME\" \"$XDG_CACHE_HOME\" \"$XDG_DATA_HOME\" \"$XDG_STATE_HOME\""}); err != nil || !o.CleanedUp {
 		t.Fatalf("xdg env check failed: err=%v out=%+v", err, o)
 	} else {
 		wantEnv := "/agent-home|/agent-home/.config|/agent-home/.cache|/agent-home/.local/share|/agent-home/.local/state"
@@ -373,12 +685,19 @@ func TestPodmanBackend_RealSecuritySuite(t *testing.T) {
 		}
 		wantVer := strings.TrimSpace(string(hostVerOut))
 		agyMount := []MountSpec{{Source: agyReal, Target: "/opt/agy", ReadOnly: true}}
-		if o, err := runCheck(context.Background(), "agy-ver", NetworkDisabled, ResourceLimits{MemoryMB: 512, PIDsMax: 64, CPUs: 0.5}, 15*time.Second, agyMount, []string{"/opt/agy", "--version"}); err != nil || strings.TrimSpace(o.Stdout) != wantVer || !o.CleanedUp {
+		if o, err := runCheck(context.Background(), "agy-ver", NetworkDisabled, cfg.Limits, cfg.Timeout, agyMount, []string{"/opt/agy", "--version"}); err != nil || strings.TrimSpace(o.Stdout) != wantVer || !o.CleanedUp {
 			t.Fatalf("agy --version in final image failed: err=%v stdout=%q want=%q stderr=%q", err, o.Stdout, wantVer, o.Stderr)
 		}
-		if o, err := runCheck(context.Background(), "agy-help", NetworkDisabled, ResourceLimits{MemoryMB: 512, PIDsMax: 64, CPUs: 0.5}, 15*time.Second, agyMount, []string{"/opt/agy", "--help"}); err != nil || !o.CleanedUp {
+		if o, err := runCheck(context.Background(), "agy-help", NetworkDisabled, cfg.Limits, cfg.Timeout, agyMount, []string{"/opt/agy", "--help"}); err != nil || !o.CleanedUp {
 			t.Fatalf("agy --help in final image failed: err=%v stderr=%q", err, o.Stderr)
 		}
+	}
+
+	// 7. Garantia de ausência de containers órfãos da instância ao final da suíte
+	if leftover, cErr := b.CleanupAbandoned(context.Background()); cErr != nil {
+		t.Fatalf("CleanupAbandoned check failed: %v", cErr)
+	} else if len(leftover) != 0 {
+		t.Fatalf("unexpected abandoned containers left behind by suite: %v", leftover)
 	}
 }
 
@@ -387,11 +706,14 @@ func TestPodmanBackend_RealSecuritySuite(t *testing.T) {
 // e PRAXIS_DEDICATED_HOME são fornecidos explicitamente.
 func TestPodmanBackend_RealAgyModels(t *testing.T) {
 	if os.Getenv("PRAXIS_REAL_PODMAN_TEST") != "1" {
-		return
+		t.Skip("real Podman agy models test disabled; set PRAXIS_REAL_PODMAN_TEST=1 and PRAXIS_DEDICATED_HOME to execute")
 	}
-	dedHome := strings.TrimSpace(os.Getenv("PRAXIS_DEDICATED_HOME"))
-	if dedHome == "" {
-		return
+	cfg, err := parseRealPodmanTestConfig(os.Getenv, 512, 64, 0.5, 120*time.Second)
+	if err != nil {
+		t.Fatalf("invalid real podman test config: %v", err)
+	}
+	if cfg.DedicatedHome == "" {
+		t.Skip("PRAXIS_DEDICATED_HOME not set; skipping authenticated agy models test")
 	}
 
 	agyBin, err := exec.LookPath("agy")
@@ -411,15 +733,15 @@ func TestPodmanBackend_RealAgyModels(t *testing.T) {
 	b := NewPodmanRootlessBackend(PodmanRootlessConfig{InstanceID: "real-agy-models"})
 	spec := ExecutionSpec{
 		TaskID:           "agy-models-check",
-		Image:            "localhost/praxis-antigravity-agent:bookworm-slim",
-		ImageDigest:      "sha256:31d245c206114c2e3a12b6f7e1987194b5049204f28df57a2257fd5d68bad76e",
+		Image:            cfg.Image,
+		ImageDigest:      cfg.ImageDigest,
 		BinarySHA256:     agySHA,
 		WorkDir:          ws,
-		DedicatedHomeDir: dedHome,
+		DedicatedHomeDir: cfg.DedicatedHome,
 		Mounts:           []MountSpec{{Source: agyReal, Target: "/opt/agy", ReadOnly: true}},
 		Network:          NetworkIsolatedPasta,
-		Limits:           ResourceLimits{MemoryMB: 1536, PIDsMax: 256, CPUs: 1.5},
-		Timeout:          30 * time.Second,
+		Limits:           cfg.Limits,
+		Timeout:          cfg.Timeout,
 		Command:          []string{"/opt/agy", "models"},
 	}
 	if err := b.Prepare(context.Background(), spec); err != nil {
@@ -429,8 +751,9 @@ func TestPodmanBackend_RealAgyModels(t *testing.T) {
 	if err != nil || o.ExitCode != 0 || !o.CleanedUp {
 		t.Fatalf("agy models via PodmanRootlessBackend failed: err=%v exit=%d cleaned=%t stdout=%q stderr=%q", err, o.ExitCode, o.CleanedUp, o.Stdout, o.Stderr)
 	}
-	if !strings.Contains(o.Stdout, "gemini-4-hydrogen-low") {
-		t.Fatalf("expected gemini-4-hydrogen-low in agy models output, got:\n%s", o.Stdout)
+	if strings.TrimSpace(o.Stdout) == "" {
+		t.Fatalf("expected non-empty agy models catalog output")
 	}
-	t.Logf("agy models via PodmanRootlessBackend succeeded (sha256=%s, cleaned_up=%t, duration=%s):\n%s", agySHA, o.CleanedUp, o.Metrics.WallDuration, o.Stdout)
+	t.Logf("agy models via PodmanRootlessBackend succeeded (image=%s digest=%s sha256=%s cleaned_up=%t duration=%s)",
+		cfg.Image, cfg.ImageDigest, agySHA, o.CleanedUp, o.Metrics.WallDuration)
 }

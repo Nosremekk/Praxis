@@ -591,25 +591,33 @@ func (b *PodmanRootlessBackend) CleanupAbandoned(ctx context.Context) ([]string,
 		return nil, fmt.Errorf("%w: %v", ErrBackendCleanup, err)
 	}
 	instLabel := "label=praxis.instance=" + sanitizeContainerToken(b.cfg.InstanceID)
-	lsCmd := exec.CommandContext(ctx, binPath, "ps", "-a",
-		"--filter", "label=praxis.managed=true",
-		"--filter", instLabel,
-		"--filter", "status=created",
-		"--filter", "status=exited",
-		"--filter", "status=dead",
-		"--format", "{{.Names}}",
-	)
-	raw, err := lsCmd.CombinedOutput()
-	if err != nil {
-		return nil, fmt.Errorf("%w: list abandoned containers: %v", ErrBackendCleanup, err)
-	}
-	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	var removed []string
-	for _, name := range lines {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
+	seen := make(map[string]struct{})
+	var candidates []string
+	for _, st := range []string{"created", "exited"} {
+		lsCmd := exec.CommandContext(ctx, binPath, "ps", "-a",
+			"--filter", "label=praxis.managed=true",
+			"--filter", instLabel,
+			"--filter", "status="+st,
+			"--format", "{{.Names}}",
+		)
+		raw, err := lsCmd.CombinedOutput()
+		if err != nil {
+			return nil, fmt.Errorf("%w: list abandoned containers (%s): %v (%s)", ErrBackendCleanup, st, err, strings.TrimSpace(string(raw)))
 		}
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			name := strings.TrimSpace(line)
+			if name == "" {
+				continue
+			}
+			if _, ok := seen[name]; ok {
+				continue
+			}
+			seen[name] = struct{}{}
+			candidates = append(candidates, name)
+		}
+	}
+	var removed []string
+	for _, name := range candidates {
 		if err := b.Cleanup(ctx, name); err != nil {
 			return removed, err
 		}

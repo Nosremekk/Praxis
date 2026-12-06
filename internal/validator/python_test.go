@@ -387,7 +387,7 @@ func TestPythonProfile_RealBubblewrapIsolation(t *testing.T) {
 		if os.Getenv("PRAXIS_REAL_BWRAP_TEST") == "1" {
 			t.Fatalf("PRAXIS_REAL_BWRAP_TEST=1 requested, but bwrap is not functional: %s", probe.BwrapDetail)
 		}
-		return
+		t.Skipf("real Bubblewrap test skipped: bwrap unavailable (%s); set PRAXIS_REAL_BWRAP_TEST=1 to require", probe.BwrapDetail)
 	}
 
 	// 1. Execução real com venv offline (--without-pip) montado :ro sob Bubblewrap
