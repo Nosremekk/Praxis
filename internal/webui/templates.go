@@ -100,7 +100,7 @@ button:hover { border-color: var(--accent); }
         {{if .Schedule.Paused}}<span class="badge badge-failed">Paused</span>{{else}}<span class="badge badge-succeeded">Active</span>{{end}}
         <span class="muted">Window: {{.Schedule.WindowStart}}–{{.Schedule.WindowEnd}} ({{.Schedule.Timezone}}) — {{.WindowEval.Reason}}</span>
       </div>
-      <form method="POST" action="/schedule/toggle">
+      <form method="POST" action="{{$.BasePath}}/schedule/toggle">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <button type="submit">{{if .Schedule.Paused}}Resume Scheduler{{else}}Pause Scheduler{{end}}</button>
       </form>
@@ -123,8 +123,8 @@ button:hover { border-color: var(--accent); }
       <tbody>
         {{range .Tasks}}
         <tr class="{{if eq .State "awaiting_approval"}}highlight-approval{{end}}">
-          <td><a href="/tasks/{{.ID}}">{{.ID}}</a></td>
-          <td><a href="/tasks/{{.ID}}">{{.Title}}</a></td>
+          <td><a href="{{$.BasePath}}/tasks/{{.ID}}">{{.ID}}</a></td>
+          <td><a href="{{$.BasePath}}/tasks/{{.ID}}">{{.Title}}</a></td>
           <td>{{.ProjectID}}</td>
           <td><span class="badge badge-{{.State}}">{{.State}}</span></td>
           <td>{{.Attempts}}/{{.MaxAttempts}}</td>
@@ -233,7 +233,7 @@ pre.diff {
 </head>
 <body>
 <header>
-  <h1><a href="/">← Dashboard</a> / Task {{.Task.ID}}</h1>
+  <h1><a href="{{$.BasePath}}/">← Dashboard</a> / Task {{.Task.ID}}</h1>
   <span class="badge badge-{{.Task.State}}">{{.Task.State}}</span>
 </header>
 <main>
@@ -248,20 +248,20 @@ pre.diff {
     <h2>Actions</h2>
     <div class="actions">
       {{if eq .Task.State "awaiting_approval"}}
-      <form method="POST" action="/tasks/{{.Task.ID}}/promote">
+      <form method="POST" action="{{$.BasePath}}/tasks/{{.Task.ID}}/promote">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <button class="primary" type="submit">Approve &amp; Promote</button>
       </form>
-      <form method="POST" action="/tasks/{{.Task.ID}}/reject">
+      <form method="POST" action="{{$.BasePath}}/tasks/{{.Task.ID}}/reject">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <button class="danger" type="submit">Reject</button>
       </form>
       {{end}}
-      <form method="POST" action="/tasks/{{.Task.ID}}/cancel">
+      <form method="POST" action="{{$.BasePath}}/tasks/{{.Task.ID}}/cancel">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <button type="submit">Cancel</button>
       </form>
-      <form method="POST" action="/tasks/{{.Task.ID}}/retry">
+      <form method="POST" action="{{$.BasePath}}/tasks/{{.Task.ID}}/retry">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <button type="submit">Retry</button>
       </form>

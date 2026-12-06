@@ -25,11 +25,13 @@ func runWeb(args []string, appPaths config.AppPaths, dbPath string, stdout, stde
 
 	var (
 		listenAddr     string
+		basePath       string
 		approver       string
 		approvalLedger string
 	)
 
 	fs.StringVar(&listenAddr, "listen", "127.0.0.1:8090", "endereço privado/Tailscale para escuta HTTP (ex.: 100.82.105.34:8090)")
+	fs.StringVar(&basePath, "base-path", "", "prefixo opcional de URL quando publicado atrás de proxy reverso (ex.: /praxis)")
 	fs.StringVar(&approver, "approver", "emerson", "identificador padrão do aprovador humano registrado no ledger")
 	fs.StringVar(&approvalLedger, "approval-ledger", defaultLedger, "caminho do ledger JSONL de aprovações")
 
@@ -49,6 +51,7 @@ func runWeb(args []string, appPaths config.AppPaths, dbPath string, stdout, stde
 
 	srv, err := webui.NewServer(webui.ServerOptions{
 		ListenAddr:         listenAddr,
+		BasePath:           basePath,
 		DBPath:             dbPath,
 		AppPaths:           appPaths,
 		DefaultApprover:    approver,

@@ -31,6 +31,7 @@ const (
 // ServerOptions configures the Praxis WebUI HTTP server.
 type ServerOptions struct {
 	ListenAddr         string
+	BasePath           string
 	DBPath             string
 	AppPaths           config.AppPaths
 	DefaultApprover    string
@@ -42,6 +43,7 @@ type ServerOptions struct {
 type Server struct {
 	opts       ServerOptions
 	listenAddr string
+	basePath   string
 	mux        *http.ServeMux
 	tmpl       *template.Template
 	now        func() time.Time
@@ -58,6 +60,7 @@ type dashboardData struct {
 	AwaitingCount int
 	Schedule      scheduler.ScheduleConfig
 	WindowEval    scheduler.WindowEvaluation
+	BasePath      string
 	CSRFToken     string
 }
 
@@ -65,7 +68,29 @@ type taskDetailData struct {
 	Task      task.Task
 	Events    any
 	DiffLines []diffLine
+	BasePath  string
 	CSRFToken string
+}
+
+func normalizeBasePath(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" || p == "/" {
+		return ""
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return strings.TrimRight(p, "/")
+}
+
+func (s *Server) path(suffix string) string {
+	if s.basePath == "" {
+		return suffix
+	}
+	if suffix == "/" {
+		return s.basePath + "/"
+	}
+	return s.basePath + suffix
 }
 
 // NewServer validates the listen address and constructs a configured Server.
@@ -88,23 +113,29 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	s := &Server{
 		opts:       opts,
 		listenAddr: addr,
+		basePath:   normalizeBasePath(opts.BasePath),
 		mux:        http.NewServeMux(),
 		tmpl:       tmpl,
 		now:        nowFn,
 	}
 	s.registerRoutes()
+	if s.basePath != "" {
+		s.mux.HandleFunc("GET "+s.basePath, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, s.basePath+"/", http.StatusMovedPermanently)
+		})
+	}
 	return s, nil
 }
 
 func (s *Server) registerRoutes() {
-	s.mux.HandleFunc("GET /healthz", s.handleHealthz)
-	s.mux.HandleFunc("GET /", s.handleDashboard)
-	s.mux.HandleFunc("GET /tasks/{id}", s.handleTaskDetail)
-	s.mux.HandleFunc("POST /tasks/{id}/promote", s.requireCSRF(s.handleTaskPromote))
-	s.mux.HandleFunc("POST /tasks/{id}/reject", s.requireCSRF(s.handleTaskReject))
-	s.mux.HandleFunc("POST /tasks/{id}/cancel", s.requireCSRF(s.handleTaskCancel))
-	s.mux.HandleFunc("POST /tasks/{id}/retry", s.requireCSRF(s.handleTaskRetry))
-	s.mux.HandleFunc("POST /schedule/toggle", s.requireCSRF(s.handleScheduleToggle))
+	s.mux.HandleFunc("GET "+s.path("/healthz"), s.handleHealthz)
+	s.mux.HandleFunc("GET "+s.path("/"), s.handleDashboard)
+	s.mux.HandleFunc("GET "+s.path("/tasks/{id}"), s.handleTaskDetail)
+	s.mux.HandleFunc("POST "+s.path("/tasks/{id}/promote"), s.requireCSRF(s.handleTaskPromote))
+	s.mux.HandleFunc("POST "+s.path("/tasks/{id}/reject"), s.requireCSRF(s.handleTaskReject))
+	s.mux.HandleFunc("POST "+s.path("/tasks/{id}/cancel"), s.requireCSRF(s.handleTaskCancel))
+	s.mux.HandleFunc("POST "+s.path("/tasks/{id}/retry"), s.requireCSRF(s.handleTaskRetry))
+	s.mux.HandleFunc("POST "+s.path("/schedule/toggle"), s.requireCSRF(s.handleScheduleToggle))
 }
 
 // Handler returns the HTTP handler wrapped with security headers.
@@ -205,7 +236,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	token, err := ensureCSRFCookie(w, r)
+	token, err := s.ensureCSRFCookie(w, r)
 	if err != nil {
 		http.Error(w, "failed to generate csrf token", http.StatusInternalServerError)
 		return
@@ -217,6 +248,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		AwaitingCount: awaiting,
 		Schedule:      schedCfg,
 		WindowEval:    schedCfg.EvaluateWindow(s.now(), 0),
+		BasePath:      s.basePath,
 		CSRFToken:     token,
 	}
 
@@ -246,7 +278,7 @@ func (s *Server) handleTaskDetail(w http.ResponseWriter, r *http.Request) {
 		events = nil
 	}
 
-	token, err := ensureCSRFCookie(w, r)
+	token, err := s.ensureCSRFCookie(w, r)
 	if err != nil {
 		http.Error(w, "failed to generate csrf token", http.StatusInternalServerError)
 		return
@@ -256,6 +288,7 @@ func (s *Server) handleTaskDetail(w http.ResponseWriter, r *http.Request) {
 		Task:      t,
 		Events:    events,
 		DiffLines: parseDiffLines(s.loadTaskDiff(&t)),
+		BasePath:  s.basePath,
 		CSRFToken: token,
 	}
 
@@ -397,7 +430,7 @@ func (s *Server) handleScheduleToggle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	http.Redirect(w, r, s.path("/"), http.StatusSeeOther)
 }
 
 func (s *Server) taskEvidenceDir(t *task.Task) string {
@@ -450,7 +483,7 @@ func parseDiffLines(raw string) []diffLine {
 	return out
 }
 
-func ensureCSRFCookie(w http.ResponseWriter, r *http.Request) (string, error) {
+func (s *Server) ensureCSRFCookie(w http.ResponseWriter, r *http.Request) (string, error) {
 	if c, err := r.Cookie(csrfCookieName); err == nil && c.Value != "" {
 		return c.Value, nil
 	}
@@ -462,7 +495,7 @@ func ensureCSRFCookie(w http.ResponseWriter, r *http.Request) (string, error) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     csrfCookieName,
 		Value:    token,
-		Path:     "/",
+		Path:     s.path("/"),
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
 	})
