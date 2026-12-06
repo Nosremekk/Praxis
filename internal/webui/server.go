@@ -120,6 +120,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	}
 	s.registerRoutes()
 	if s.basePath != "" {
+		s.mux.HandleFunc("GET "+s.basePath+"/{$}", s.handleDashboard)
 		s.mux.HandleFunc("GET "+s.basePath, func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, s.basePath+"/", http.StatusMovedPermanently)
 		})
