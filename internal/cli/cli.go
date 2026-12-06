@@ -157,6 +157,8 @@ func Run(args []string, stdout, stderr io.Writer, getenv func(string) string) in
 		return runSelfRevalidate(subargs, stdout, stderr)
 	case "self-promote":
 		return runSelfPromote(subargs, appPaths, dbPath, stdout, stderr)
+	case "web":
+		return runWeb(subargs, appPaths, dbPath, stdout, stderr, logger)
 	default:
 		logger.Debug("unknown subcommand", "command", subcmd)
 		fmt.Fprintf(stderr, "praxis: comando desconhecido %q\n\nExecute 'praxis help' para listar os comandos disponíveis.\n", subcmd)
@@ -263,6 +265,7 @@ Comandos disponíveis:
   grant                Concessões operacionais limitadas e revogáveis (create, list, show, revoke)
   schedule             Agendamento operacional com janelas e reserva de cota (configure, status, run, pause, resume)
   report               Relatórios matinais consolidados (daily, show)
+  web                  Inicia o painel web privado de supervisão e aprovação
   inventory            Inventário determinístico somente leitura de repositório Git
   contribute           Execução supervisionada única em projeto externo (com -dry-run)
   self-revalidate      Revalidação determinística de candidato sem nova inferência
