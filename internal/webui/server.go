@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"praxis/internal/config"
+	"praxis/internal/project"
+	"praxis/internal/provider"
 	"praxis/internal/scheduler"
 	"praxis/internal/selfcycle"
 	"praxis/internal/storage"
@@ -70,6 +72,27 @@ type taskDetailData struct {
 	DiffLines []diffLine
 	BasePath  string
 	CSRFToken string
+}
+
+type scopeQuestion struct {
+	Key         string
+	Label       string
+	Placeholder string
+	Value       string
+}
+
+type objectiveFormData struct {
+	Projects          []project.Project
+	SelectedProjectID string
+	Title             string
+	Goal              string
+	AllowedScope      string
+	Constraints       string
+	Questions         []scopeQuestion
+	Step              string
+	Error             string
+	BasePath          string
+	CSRFToken         string
 }
 
 func normalizeBasePath(raw string) string {
@@ -130,6 +153,9 @@ func NewServer(opts ServerOptions) (*Server, error) {
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET "+s.path("/healthz"), s.handleHealthz)
 	s.mux.HandleFunc("GET "+s.path("/"), s.handleDashboard)
+	s.mux.HandleFunc("GET "+s.path("/objectives/new"), s.handleObjectiveNew)
+	s.mux.HandleFunc("POST "+s.path("/objectives/refine"), s.requireCSRF(s.handleObjectiveRefine))
+	s.mux.HandleFunc("POST "+s.path("/objectives/enqueue"), s.requireCSRF(s.handleObjectiveEnqueue))
 	s.mux.HandleFunc("GET "+s.path("/tasks/{id}"), s.handleTaskDetail)
 	s.mux.HandleFunc("POST "+s.path("/tasks/{id}/promote"), s.requireCSRF(s.handleTaskPromote))
 	s.mux.HandleFunc("POST "+s.path("/tasks/{id}/reject"), s.requireCSRF(s.handleTaskReject))
@@ -358,7 +384,7 @@ func (s *Server) handleTaskPromote(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.Redirect(w, r, "/tasks/"+url.PathEscape(id), http.StatusSeeOther)
+	http.Redirect(w, r, s.path("/tasks/"+url.PathEscape(id)), http.StatusSeeOther)
 }
 
 func (s *Server) handleTaskReject(w http.ResponseWriter, r *http.Request) {
@@ -402,7 +428,315 @@ func (s *Server) transitionTaskHandler(w http.ResponseWriter, r *http.Request, n
 		return
 	}
 
-	http.Redirect(w, r, "/tasks/"+url.PathEscape(id), http.StatusSeeOther)
+	http.Redirect(w, r, s.path("/tasks/"+url.PathEscape(id)), http.StatusSeeOther)
+}
+
+func (s *Server) handleObjectiveNew(w http.ResponseWriter, r *http.Request) {
+	store, err := s.openStore(r.Context())
+	if err != nil {
+		http.Error(w, fmt.Sprintf("open store: %v", err), http.StatusInternalServerError)
+		return
+	}
+	defer store.Close()
+
+	projects, err := store.ListProjects(r.Context())
+	if err != nil {
+		http.Error(w, fmt.Sprintf("list projects: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	token, err := s.ensureCSRFCookie(w, r)
+	if err != nil {
+		http.Error(w, "failed to generate csrf token", http.StatusInternalServerError)
+		return
+	}
+
+	selectedID := strings.TrimSpace(r.URL.Query().Get("project_id"))
+	if selectedID == "" && len(projects) > 0 {
+		selectedID = projects[0].ID
+	}
+
+	data := objectiveFormData{
+		Projects:          projects,
+		SelectedProjectID: selectedID,
+		Step:              "draft",
+		BasePath:          s.basePath,
+		CSRFToken:         token,
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.tmpl.ExecuteTemplate(w, "objective_new", data); err != nil {
+		http.Error(w, fmt.Sprintf("render objective form: %v", err), http.StatusInternalServerError)
+	}
+}
+
+func (s *Server) handleObjectiveRefine(w http.ResponseWriter, r *http.Request) {
+	store, err := s.openStore(r.Context())
+	if err != nil {
+		http.Error(w, fmt.Sprintf("open store: %v", err), http.StatusInternalServerError)
+		return
+	}
+	defer store.Close()
+
+	projects, err := store.ListProjects(r.Context())
+	if err != nil {
+		http.Error(w, fmt.Sprintf("list projects: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	token, err := s.ensureCSRFCookie(w, r)
+	if err != nil {
+		http.Error(w, "failed to generate csrf token", http.StatusInternalServerError)
+		return
+	}
+
+	projectID := strings.TrimSpace(r.FormValue("project_id"))
+	title := strings.TrimSpace(r.FormValue("title"))
+	goal := strings.TrimSpace(r.FormValue("goal"))
+	allowedScope := strings.TrimSpace(r.FormValue("allowed_scope"))
+	constraints := strings.TrimSpace(r.FormValue("constraints"))
+
+	data := objectiveFormData{
+		Projects:          projects,
+		SelectedProjectID: projectID,
+		Title:             title,
+		Goal:              goal,
+		AllowedScope:      allowedScope,
+		Constraints:       constraints,
+		Step:              "draft",
+		BasePath:          s.basePath,
+		CSRFToken:         token,
+	}
+
+	if projectID == "" || title == "" || goal == "" {
+		data.Error = "Project, title, and objective summary are required."
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = s.tmpl.ExecuteTemplate(w, "objective_new", data)
+		return
+	}
+
+	if _, err := store.GetProject(r.Context(), projectID); err != nil {
+		data.Error = fmt.Sprintf("Project not found: %v", err)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = s.tmpl.ExecuteTemplate(w, "objective_new", data)
+		return
+	}
+
+	data.Step = "refine"
+	data.Questions = buildScopeQuestions(allowedScope, constraints, nil)
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.tmpl.ExecuteTemplate(w, "objective_new", data); err != nil {
+		http.Error(w, fmt.Sprintf("render objective refinement: %v", err), http.StatusInternalServerError)
+	}
+}
+
+func (s *Server) handleObjectiveEnqueue(w http.ResponseWriter, r *http.Request) {
+	store, err := s.openStore(r.Context())
+	if err != nil {
+		http.Error(w, fmt.Sprintf("open store: %v", err), http.StatusInternalServerError)
+		return
+	}
+	defer store.Close()
+
+	projects, err := store.ListProjects(r.Context())
+	if err != nil {
+		http.Error(w, fmt.Sprintf("list projects: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	token, err := s.ensureCSRFCookie(w, r)
+	if err != nil {
+		http.Error(w, "failed to generate csrf token", http.StatusInternalServerError)
+		return
+	}
+
+	projectID := strings.TrimSpace(r.FormValue("project_id"))
+	title := strings.TrimSpace(r.FormValue("title"))
+	goal := strings.TrimSpace(r.FormValue("goal"))
+	allowedScope := strings.TrimSpace(r.FormValue("allowed_scope"))
+	constraints := strings.TrimSpace(r.FormValue("constraints"))
+
+	answers := map[string]string{
+		"q_target_paths":        strings.TrimSpace(r.FormValue("q_target_paths")),
+		"q_excluded_boundaries": strings.TrimSpace(r.FormValue("q_excluded_boundaries")),
+		"q_acceptance_checks":   strings.TrimSpace(r.FormValue("q_acceptance_checks")),
+	}
+	questions := buildScopeQuestions(allowedScope, constraints, answers)
+
+	data := objectiveFormData{
+		Projects:          projects,
+		SelectedProjectID: projectID,
+		Title:             title,
+		Goal:              goal,
+		AllowedScope:      allowedScope,
+		Constraints:       constraints,
+		Questions:         questions,
+		Step:              "refine",
+		BasePath:          s.basePath,
+		CSRFToken:         token,
+	}
+
+	if projectID == "" || title == "" || goal == "" {
+		data.Error = "Project, title, and objective summary are required."
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = s.tmpl.ExecuteTemplate(w, "objective_new", data)
+		return
+	}
+
+	if _, err := store.GetProject(r.Context(), projectID); err != nil {
+		data.Error = fmt.Sprintf("Project not found: %v", err)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = s.tmpl.ExecuteTemplate(w, "objective_new", data)
+		return
+	}
+
+	effectiveScopeRaw := answers["q_target_paths"]
+	if effectiveScopeRaw == "" {
+		effectiveScopeRaw = allowedScope
+	}
+	scopeItems := parseScopeList(effectiveScopeRaw)
+	if len(scopeItems) == 0 || answers["q_acceptance_checks"] == "" {
+		data.Error = "Target paths/scope and acceptance checks are required before generating and enqueueing the plan."
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = s.tmpl.ExecuteTemplate(w, "objective_new", data)
+		return
+	}
+
+	taskID, err := s.newObjectiveTaskID()
+	if err != nil {
+		http.Error(w, "failed to generate task id", http.StatusInternalServerError)
+		return
+	}
+
+	planObjective, planPrompt := composeRefinedPlan(title, goal, scopeItems, constraints, answers)
+	now := s.now()
+	newTask := task.Task{
+		ID:        taskID,
+		ProjectID: projectID,
+		Title:     title,
+		Objective: planObjective,
+		Scope:     scopeItems,
+		Kind:      task.KindAgent,
+		AgentRequest: &provider.ExecutionRequest{
+			Prompt: planPrompt,
+		},
+		Priority:    task.PriorityNormal,
+		AuthLevel:   task.AuthLevelDevLocal,
+		State:       task.StateReady,
+		MaxAttempts: 3,
+		Timeout:     30 * time.Minute,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+
+	if err := store.Create(r.Context(), newTask); err != nil {
+		http.Error(w, fmt.Sprintf("enqueue task: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	http.Redirect(w, r, s.path("/tasks/"+url.PathEscape(taskID)), http.StatusSeeOther)
+}
+
+func buildScopeQuestions(allowedScope, constraints string, answers map[string]string) []scopeQuestion {
+	val := func(key, fallback string) string {
+		if answers != nil {
+			if v, ok := answers[key]; ok {
+				return v
+			}
+		}
+		return fallback
+	}
+	return []scopeQuestion{
+		{
+			Key:         "q_target_paths",
+			Label:       "1. Allowed files or directories (comma or newline separated)",
+			Placeholder: "e.g. internal/webui/, docs/architecture/",
+			Value:       val("q_target_paths", allowedScope),
+		},
+		{
+			Key:         "q_excluded_boundaries",
+			Label:       "2. Out-of-scope boundaries & invariants to preserve",
+			Placeholder: "e.g. Do not modify go.mod, database schema, or public CLI flags",
+			Value:       val("q_excluded_boundaries", constraints),
+		},
+		{
+			Key:         "q_acceptance_checks",
+			Label:       "3. Verification criteria & acceptance checks",
+			Placeholder: "e.g. Unit tests in internal/webui pass; CSRF and BasePath preserved",
+			Value:       val("q_acceptance_checks", ""),
+		},
+	}
+}
+
+func parseScopeList(raw string) []string {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r' || r == ';'
+	})
+	seen := make(map[string]struct{}, len(fields))
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		trimmed := strings.TrimSpace(f)
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func composeRefinedPlan(title, goal string, scope []string, constraints string, answers map[string]string) (string, string) {
+	exclusions := strings.TrimSpace(answers["q_excluded_boundaries"])
+	if exclusions == "" {
+		exclusions = constraints
+	}
+	if exclusions == "" {
+		exclusions = "None specified (strictly adhere to allowed scope)"
+	}
+	checks := strings.TrimSpace(answers["q_acceptance_checks"])
+	scopeJoined := strings.Join(scope, ", ")
+
+	var obj strings.Builder
+	obj.WriteString(goal)
+	obj.WriteString("\n\nRefined Scope:\n- Allowed Paths: ")
+	obj.WriteString(scopeJoined)
+	obj.WriteString("\n- Boundaries: ")
+	obj.WriteString(exclusions)
+	obj.WriteString("\n- Acceptance Checks: ")
+	obj.WriteString(checks)
+
+	var prompt strings.Builder
+	prompt.WriteString("Objective: ")
+	prompt.WriteString(title)
+	prompt.WriteString("\n\nSummary:\n")
+	prompt.WriteString(goal)
+	prompt.WriteString("\n\nExecution Plan:\n")
+	prompt.WriteString("1. Inspect and restrict changes strictly to allowed scope: ")
+	prompt.WriteString(scopeJoined)
+	prompt.WriteString("\n2. Respect boundaries and constraints: ")
+	prompt.WriteString(exclusions)
+	prompt.WriteString("\n3. Implement the requested changes deterministically and concisely.")
+	prompt.WriteString("\n4. Validate against acceptance criteria: ")
+	prompt.WriteString(checks)
+
+	return obj.String(), prompt.String()
+}
+
+func (s *Server) newObjectiveTaskID() (string, error) {
+	var buf [4]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("obj-%s-%s", s.now().UTC().Format("20060102-150405"), hex.EncodeToString(buf[:])), nil
 }
 
 func (s *Server) handleScheduleToggle(w http.ResponseWriter, r *http.Request) {

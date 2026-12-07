@@ -249,3 +249,209 @@ func TestPromoteWithValidCSRF(t *testing.T) {
 		t.Fatalf("POST /tasks/task-promote/promote unexpected status = %d: %s", postRec.Code, postRec.Body.String())
 	}
 }
+
+func TestObjectiveCreationRefinementFlowWithBasePath(t *testing.T) {
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "praxis.db")
+	evidenceDir := filepath.Join(tmpDir, "evidence")
+	ledgerPath := filepath.Join(tmpDir, "approvals.jsonl")
+
+	ctx := context.Background()
+	store, err := storage.Open(ctx, dbPath, storage.Options{})
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+
+	proj := project.Project{
+		ID:           "proj-praxis",
+		Name:         "Praxis Core",
+		RootPath:     tmpDir,
+		TargetBranch: "main",
+		Active:       true,
+	}
+	if err := store.CreateProject(ctx, proj); err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+	_ = store.Close()
+
+	srv, err := NewServer(ServerOptions{
+		ListenAddr: "127.0.0.1:8080",
+		BasePath:   "/praxis",
+		DBPath:     dbPath,
+		AppPaths: config.AppPaths{
+			DBPath:             dbPath,
+			EvidenceDir:        evidenceDir,
+			ApprovalLedgerPath: ledgerPath,
+		},
+		DefaultApprover:    "test-operator",
+		ApprovalLedgerPath: ledgerPath,
+		Now:                func() time.Time { return time.Date(2026, 12, 7, 13, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// 1. GET /praxis/ should expose link to /praxis/objectives/new
+	dashReq := httptest.NewRequest(http.MethodGet, "/praxis/", nil)
+	dashRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(dashRec, dashReq)
+	if dashRec.Code != http.StatusOK {
+		t.Fatalf("GET /praxis/ status = %d, want 200", dashRec.Code)
+	}
+	if !strings.Contains(dashRec.Body.String(), "/praxis/objectives/new") {
+		t.Fatalf("dashboard missing /praxis/objectives/new link")
+	}
+
+	// 2. GET /praxis/objectives/new renders draft form and issues CSRF cookie scoped to basePath
+	newReq := httptest.NewRequest(http.MethodGet, "/praxis/objectives/new", nil)
+	newRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(newRec, newReq)
+	if newRec.Code != http.StatusOK {
+		t.Fatalf("GET /praxis/objectives/new status = %d, want 200: %s", newRec.Code, newRec.Body.String())
+	}
+	if !strings.Contains(newRec.Body.String(), "/praxis/objectives/refine") {
+		t.Fatalf("draft page missing form action /praxis/objectives/refine")
+	}
+
+	var csrfCookie *http.Cookie
+	for _, c := range newRec.Result().Cookies() {
+		if c.Name == csrfCookieName {
+			csrfCookie = c
+			break
+		}
+	}
+	if csrfCookie == nil || csrfCookie.Value == "" {
+		t.Fatalf("expected non-empty %s cookie", csrfCookieName)
+	}
+	if csrfCookie.Path != "/praxis/" {
+		t.Fatalf("csrf cookie path = %q, want /praxis/", csrfCookie.Path)
+	}
+
+	// 3. POST /praxis/objectives/refine without CSRF must be blocked (403)
+	unauthRefine := httptest.NewRequest(http.MethodPost, "/praxis/objectives/refine", nil)
+	unauthRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(unauthRec, unauthRefine)
+	if unauthRec.Code != http.StatusForbidden {
+		t.Fatalf("POST /praxis/objectives/refine without CSRF status = %d, want 403", unauthRec.Code)
+	}
+
+	// 4. POST /praxis/objectives/refine with valid CSRF renders Step 2 scope refinement questions without enqueueing yet
+	refineForm := url.Values{
+		"csrf_token":    {csrfCookie.Value},
+		"project_id":    {"proj-praxis"},
+		"title":         {"Refine WebUI objective flow"},
+		"goal":          {"Add structured scope refinement before plan enqueue"},
+		"allowed_scope": {"internal/webui/"},
+		"constraints":   {"No chatbot UI, preserve CSRF"},
+	}
+	refineReq := httptest.NewRequest(http.MethodPost, "/praxis/objectives/refine", strings.NewReader(refineForm.Encode()))
+	refineReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	refineReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	refineReq.AddCookie(csrfCookie)
+	refineRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(refineRec, refineReq)
+	if refineRec.Code != http.StatusOK {
+		t.Fatalf("POST /praxis/objectives/refine status = %d, want 200: %s", refineRec.Code, refineRec.Body.String())
+	}
+	refineBody := refineRec.Body.String()
+	for _, expected := range []string{
+		"/praxis/objectives/enqueue",
+		"q_target_paths",
+		"q_excluded_boundaries",
+		"q_acceptance_checks",
+		"internal/webui/",
+	} {
+		if !strings.Contains(refineBody, expected) {
+			t.Fatalf("refinement step missing %q", expected)
+		}
+	}
+
+	// Verify no task was enqueued prematurely during refinement step
+	verifyStore, err := storage.Open(ctx, dbPath, storage.Options{})
+	if err != nil {
+		t.Fatalf("storage.Open verify: %v", err)
+	}
+	preTasks, err := verifyStore.List(ctx)
+	_ = verifyStore.Close()
+	if err != nil {
+		t.Fatalf("List preTasks: %v", err)
+	}
+	if len(preTasks) != 0 {
+		t.Fatalf("expected 0 tasks before enqueue, got %d", len(preTasks))
+	}
+
+	// 5. POST /praxis/objectives/enqueue missing acceptance checks returns 400 and stays on refinement step
+	incompleteForm := url.Values{
+		"csrf_token":            {csrfCookie.Value},
+		"project_id":            {"proj-praxis"},
+		"title":                 {"Refine WebUI objective flow"},
+		"goal":                  {"Add structured scope refinement before plan enqueue"},
+		"q_target_paths":        {"internal/webui/server.go, internal/webui/templates.go"},
+		"q_excluded_boundaries": {"Do not touch go.mod"},
+		"q_acceptance_checks":   {""},
+	}
+	incReq := httptest.NewRequest(http.MethodPost, "/praxis/objectives/enqueue", strings.NewReader(incompleteForm.Encode()))
+	incReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	incReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	incReq.AddCookie(csrfCookie)
+	incRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(incRec, incReq)
+	if incRec.Code != http.StatusBadRequest {
+		t.Fatalf("incomplete enqueue status = %d, want 400", incRec.Code)
+	}
+
+	// 6. POST /praxis/objectives/enqueue with complete refinement answers generates and enqueues ready task
+	enqueueForm := url.Values{
+		"csrf_token":            {csrfCookie.Value},
+		"project_id":            {"proj-praxis"},
+		"title":                 {"Refine WebUI objective flow"},
+		"goal":                  {"Add structured scope refinement before plan enqueue"},
+		"q_target_paths":        {"internal/webui/server.go, internal/webui/templates.go\ninternal/webui/webui_test.go"},
+		"q_excluded_boundaries": {"Do not touch go.mod or external packages"},
+		"q_acceptance_checks":   {"All internal/webui unit tests pass with CSRF and BasePath"},
+	}
+	enqReq := httptest.NewRequest(http.MethodPost, "/praxis/objectives/enqueue", strings.NewReader(enqueueForm.Encode()))
+	enqReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	enqReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	enqReq.AddCookie(csrfCookie)
+	enqRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(enqRec, enqReq)
+	if enqRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /praxis/objectives/enqueue status = %d, want 303: %s", enqRec.Code, enqRec.Body.String())
+	}
+
+	loc := enqRec.Header().Get("Location")
+	if !strings.HasPrefix(loc, "/praxis/tasks/obj-") {
+		t.Fatalf("redirect Location = %q, want prefix /praxis/tasks/obj-", loc)
+	}
+
+	finalStore, err := storage.Open(ctx, dbPath, storage.Options{})
+	if err != nil {
+		t.Fatalf("storage.Open final: %v", err)
+	}
+	defer finalStore.Close()
+
+	tasks, err := finalStore.List(ctx)
+	if err != nil {
+		t.Fatalf("List tasks: %v", err)
+	}
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 enqueued task, got %d", len(tasks))
+	}
+	created := tasks[0]
+	if created.State != task.StateReady {
+		t.Fatalf("task state = %q, want %q", created.State, task.StateReady)
+	}
+	if created.ProjectID != "proj-praxis" {
+		t.Fatalf("task ProjectID = %q, want proj-praxis", created.ProjectID)
+	}
+	if len(created.Scope) != 3 || created.Scope[0] != "internal/webui/server.go" {
+		t.Fatalf("unexpected parsed task Scope: %v", created.Scope)
+	}
+	if created.AgentRequest == nil || !strings.Contains(created.AgentRequest.Prompt, "Execution Plan:") {
+		t.Fatalf("expected structured Execution Plan prompt, got %+v", created.AgentRequest)
+	}
+	if !strings.Contains(created.Objective, "Acceptance Checks: All internal/webui unit tests pass") {
+		t.Fatalf("task Objective missing refined acceptance checks: %s", created.Objective)
+	}
+}

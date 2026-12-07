@@ -77,6 +77,18 @@ button {
   font-weight: 600;
 }
 button:hover { border-color: var(--accent); }
+.btn-link {
+  display: inline-block;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.45rem 0.85rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+.btn-link:hover { border-color: var(--accent); text-decoration: none; }
 .muted { color: var(--muted); font-size: 0.85rem; }
 @media (max-width: 720px) {
   table, thead, tbody, th, td, tr { display: block; }
@@ -89,7 +101,10 @@ button:hover { border-color: var(--accent); }
 <body>
 <header>
   <h1>Praxis Control Plane</h1>
-  <div class="muted">Projects: {{len .Projects}} | Tasks: {{len .Tasks}} | Awaiting Approval: {{.AwaitingCount}}</div>
+  <div class="row">
+    <span class="muted">Projects: {{len .Projects}} | Tasks: {{len .Tasks}} | Awaiting Approval: {{.AwaitingCount}}</span>
+    <a class="btn-link" href="{{$.BasePath}}/objectives/new">New Objective</a>
+  </div>
 </header>
 <main>
   <section class="card">
@@ -287,6 +302,189 @@ pre.diff {
     </ul>
     {{else}}
     <p class="muted">No events recorded.</p>
+    {{end}}
+  </section>
+</main>
+</body>
+</html>
+{{end}}
+
+{{define "objective_new"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>New Objective — Praxis WebUI</title>
+<style>
+:root {
+  --bg: #0f1117;
+  --surface: #161b22;
+  --surface-2: #1f2630;
+  --border: #30363d;
+  --text: #e6edf3;
+  --muted: #8b949e;
+  --accent: #58a6ff;
+  --ok: #3fb950;
+  --bad: #f85149;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.5;
+}
+header {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 1rem 1.5rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+header h1 { margin: 0; font-size: 1.2rem; }
+main { max-width: 860px; margin: 0 auto; padding: 1.5rem; display: grid; gap: 1.25rem; }
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1.25rem;
+}
+.card h2 { margin: 0 0 0.75rem; font-size: 1rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.field { display: grid; gap: 0.35rem; margin-bottom: 1rem; }
+label { font-size: 0.88rem; font-weight: 600; color: var(--text); }
+input[type="text"], select, textarea {
+  width: 100%;
+  background: #0b0e14;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.55rem 0.7rem;
+  font-family: inherit;
+  font-size: 0.9rem;
+}
+textarea { min-height: 84px; resize: vertical; }
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin-top: 0.5rem; }
+button {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.55rem 1rem;
+  cursor: pointer;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+button.primary { border-color: var(--ok); color: var(--ok); }
+button:hover { border-color: var(--accent); }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.alert-error {
+  background: rgba(248, 81, 73, 0.14);
+  border: 1px solid var(--bad);
+  color: var(--bad);
+  border-radius: 6px;
+  padding: 0.65rem 0.85rem;
+  margin-bottom: 1rem;
+  font-size: 0.88rem;
+}
+.muted { color: var(--muted); font-size: 0.85rem; }
+.step-indicator {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--accent);
+  background: rgba(88, 166, 255, 0.14);
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  padding: 0.15rem 0.65rem;
+}
+</style>
+</head>
+<body>
+<header>
+  <h1><a href="{{$.BasePath}}/">← Dashboard</a> / New Objective</h1>
+  <span class="step-indicator">{{if eq .Step "refine"}}Step 2 of 2: Scope Refinement{{else}}Step 1 of 2: Objective Draft{{end}}</span>
+</header>
+<main>
+  <section class="card">
+    {{if .Error}}<div class="alert-error">{{.Error}}</div>{{end}}
+
+    {{if not .Projects}}
+      <p class="muted">No projects registered. Register an active project before creating an objective.</p>
+    {{else if eq .Step "refine"}}
+      <h2>Scope Refinement Questions</h2>
+      <p class="muted">Confirm boundaries and verification checks before generating and enqueueing the execution plan.</p>
+      <form method="POST" action="{{$.BasePath}}/objectives/enqueue">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <div class="field">
+          <label for="project_id">Project</label>
+          <select id="project_id" name="project_id" required>
+            {{range .Projects}}
+            <option value="{{.ID}}" {{if eq .ID $.SelectedProjectID}}selected{{end}}>{{.Name}} ({{.ID}})</option>
+            {{end}}
+          </select>
+        </div>
+        <div class="field">
+          <label for="title">Title</label>
+          <input id="title" type="text" name="title" value="{{.Title}}" required>
+        </div>
+        <div class="field">
+          <label for="goal">Objective Summary</label>
+          <textarea id="goal" name="goal" required>{{.Goal}}</textarea>
+        </div>
+        <input type="hidden" name="allowed_scope" value="{{.AllowedScope}}">
+        <input type="hidden" name="constraints" value="{{.Constraints}}">
+
+        {{range .Questions}}
+        <div class="field">
+          <label for="{{.Key}}">{{.Label}}</label>
+          <textarea id="{{.Key}}" name="{{.Key}}" placeholder="{{.Placeholder}}">{{.Value}}</textarea>
+        </div>
+        {{end}}
+
+        <div class="actions">
+          <button class="primary" type="submit">Generate &amp; Enqueue Plan</button>
+          <a href="{{$.BasePath}}/objectives/new?project_id={{.SelectedProjectID}}">Reset Draft</a>
+        </div>
+      </form>
+    {{else}}
+      <h2>Define Objective</h2>
+      <p class="muted">Describe the desired outcome. Next, structured scope refinement questions will bound the execution plan.</p>
+      <form method="POST" action="{{$.BasePath}}/objectives/refine">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <div class="field">
+          <label for="project_id">Project</label>
+          <select id="project_id" name="project_id" required>
+            {{range .Projects}}
+            <option value="{{.ID}}" {{if eq .ID $.SelectedProjectID}}selected{{end}}>{{.Name}} ({{.ID}})</option>
+            {{end}}
+          </select>
+        </div>
+        <div class="field">
+          <label for="title">Title</label>
+          <input id="title" type="text" name="title" value="{{.Title}}" placeholder="e.g. Harden WebUI session headers" required>
+        </div>
+        <div class="field">
+          <label for="goal">Objective Summary</label>
+          <textarea id="goal" name="goal" placeholder="Concise description of what should be implemented or fixed" required>{{.Goal}}</textarea>
+        </div>
+        <div class="field">
+          <label for="allowed_scope">Initial Scope Hint (optional)</label>
+          <input id="allowed_scope" type="text" name="allowed_scope" value="{{.AllowedScope}}" placeholder="e.g. internal/webui/">
+        </div>
+        <div class="field">
+          <label for="constraints">Initial Constraints (optional)</label>
+          <input id="constraints" type="text" name="constraints" value="{{.Constraints}}" placeholder="e.g. Preserve existing routes and zero third-party deps">
+        </div>
+        <div class="actions">
+          <button class="primary" type="submit">Continue to Scope Refinement</button>
+          <a href="{{$.BasePath}}/">Cancel</a>
+        </div>
+      </form>
     {{end}}
   </section>
 </main>
