@@ -195,10 +195,16 @@ func Evaluate(baseline Baseline, audit AuditReport, candidateRun *TestRunSummary
 			specificReasons = append(specificReasons, fmt.Sprintf("aggregated validation exit_code=%d", candidateRun.ExitCode))
 		}
 		if candidateRun.Skipped > 0 {
-			for _, sk := range candidateRun.SkippedNames {
-				comp.SkippedTests = append(comp.SkippedTests, sk)
+			baseSkip := map[string]struct{}{}
+			if baseline.TestSummary != nil {
+				baseSkip = toSet(baseline.TestSummary.SkippedNames)
 			}
-			hasHardRejection = true
+			for _, sk := range candidateRun.SkippedNames {
+				if _, preExisting := baseSkip[sk]; !preExisting {
+					comp.SkippedTests = append(comp.SkippedTests, sk)
+					hasHardRejection = true
+				}
+			}
 		}
 
 		if baseline.TestSummary != nil {
