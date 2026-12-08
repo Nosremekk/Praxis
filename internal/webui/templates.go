@@ -77,6 +77,17 @@ button {
   font-weight: 600;
 }
 button:hover { border-color: var(--accent); }
+button.primary { border-color: var(--ok); color: var(--ok); }
+button.danger { border-color: var(--bad); color: var(--bad); }
+.inline-actions { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+.alert-ok {
+  background: rgba(63, 185, 80, 0.14);
+  border: 1px solid var(--ok);
+  color: var(--ok);
+  border-radius: 6px;
+  padding: 0.6rem 0.9rem;
+  font-size: 0.88rem;
+}
 .btn-link {
   display: inline-block;
   background: var(--surface-2);
@@ -103,10 +114,59 @@ button:hover { border-color: var(--accent); }
   <h1>Praxis Control Plane</h1>
   <div class="row">
     <span class="muted">Projects: {{len .Projects}} | Tasks: {{len .Tasks}} | Awaiting Approval: {{.AwaitingCount}}</span>
+    <a class="btn-link" href="{{$.BasePath}}/projects/import">Import GitHub Repo</a>
     <a class="btn-link" href="{{$.BasePath}}/objectives/new">New Objective</a>
   </div>
 </header>
 <main>
+  {{if .Notice}}<div class="alert-ok">{{.Notice}}</div>{{end}}
+
+  <section class="card">
+    <h2>Projects ({{.ProjectsRoot}})</h2>
+    {{if .Projects}}
+    <table>
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Name</th>
+          <th>Branch</th>
+          <th>Local Copy</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Projects}}
+        <tr>
+          <td><code>{{.ID}}</code></td>
+          <td>{{.Name}}</td>
+          <td><code>{{.TargetBranch}}</code></td>
+          <td>
+            {{if .LocalCopyPresent}}<span class="badge badge-succeeded">Present</span>{{else}}<span class="badge">Cleaned</span>{{end}}
+          </td>
+          <td>
+            <div class="inline-actions">
+              {{if and .GitRepo .LocalCopyPresent}}
+              <form method="POST" action="{{$.BasePath}}/projects/{{.ID}}/push">
+                <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                <button class="primary" type="submit">Push Origin</button>
+              </form>
+              {{end}}
+              {{if .LocalCopyPresent}}
+              <form method="POST" action="{{$.BasePath}}/projects/{{.ID}}/cleanup">
+                <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+                <button class="danger" type="submit">Clean Local Copy</button>
+              </form>
+              {{end}}
+            </div>
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+    {{else}}
+    <p class="muted">No projects registered. Import a GitHub repository to begin.</p>
+    {{end}}
+  </section>
   <section class="card">
     <h2>Scheduler</h2>
     <div class="row">
@@ -229,6 +289,14 @@ button {
 }
 button.primary { border-color: var(--ok); color: var(--ok); }
 button.danger { border-color: var(--bad); color: var(--bad); }
+.alert-ok {
+  background: rgba(63, 185, 80, 0.14);
+  border: 1px solid var(--ok);
+  color: var(--ok);
+  border-radius: 6px;
+  padding: 0.6rem 0.9rem;
+  font-size: 0.88rem;
+}
 pre.diff {
   background: #0b0e14;
   border: 1px solid var(--border);
@@ -252,6 +320,7 @@ pre.diff {
   <span class="badge badge-{{.Task.State}}">{{.Task.State}}</span>
 </header>
 <main>
+  {{if .Notice}}<div class="alert-ok">{{.Notice}}</div>{{end}}
   <section class="card">
     <h2>{{.Task.Title}}</h2>
     <p>{{.Task.Objective}}</p>
@@ -270,6 +339,12 @@ pre.diff {
       <form method="POST" action="{{$.BasePath}}/tasks/{{.Task.ID}}/reject">
         <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
         <button class="danger" type="submit">Reject</button>
+      </form>
+      {{end}}
+      {{if .CanPush}}
+      <form method="POST" action="{{$.BasePath}}/tasks/{{.Task.ID}}/push">
+        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        <button class="primary" type="submit">Push to Origin</button>
       </form>
       {{end}}
       <form method="POST" action="{{$.BasePath}}/tasks/{{.Task.ID}}/cancel">
@@ -297,7 +372,7 @@ pre.diff {
     {{if .Events}}
     <ul>
       {{range .Events}}
-      <li><code>{{.CreatedAt}}</code> — <strong>{{.Type}}</strong>: {{.Message}}</li>
+      <li><code>{{.RecordedAt}}</code> — <strong>{{.EventType}}</strong>: {{.Message}}</li>
       {{end}}
     </ul>
     {{else}}
@@ -381,6 +456,17 @@ button {
 }
 button.primary { border-color: var(--ok); color: var(--ok); }
 button:hover { border-color: var(--accent); }
+button.primary { border-color: var(--ok); color: var(--ok); }
+button.danger { border-color: var(--bad); color: var(--bad); }
+.inline-actions { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+.alert-ok {
+  background: rgba(63, 185, 80, 0.14);
+  border: 1px solid var(--ok);
+  color: var(--ok);
+  border-radius: 6px;
+  padding: 0.6rem 0.9rem;
+  font-size: 0.88rem;
+}
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 .alert-error {
@@ -486,6 +572,129 @@ a:hover { text-decoration: underline; }
         </div>
       </form>
     {{end}}
+  </section>
+</main>
+</body>
+</html>
+{{end}}
+
+{{define "project_import"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Import GitHub Repository — Praxis WebUI</title>
+<style>
+:root {
+  --bg: #0f1117;
+  --surface: #161b22;
+  --surface-2: #1f2630;
+  --border: #30363d;
+  --text: #e6edf3;
+  --muted: #8b949e;
+  --accent: #58a6ff;
+  --ok: #3fb950;
+  --bad: #f85149;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.5;
+}
+header {
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: 1rem 1.5rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+header h1 { margin: 0; font-size: 1.2rem; }
+main { max-width: 760px; margin: 0 auto; padding: 1.5rem; display: grid; gap: 1.25rem; }
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 1.25rem;
+}
+.card h2 { margin: 0 0 0.75rem; font-size: 1rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.field { display: grid; gap: 0.35rem; margin-bottom: 1rem; }
+label { font-size: 0.88rem; font-weight: 600; color: var(--text); }
+input[type="text"] {
+  width: 100%;
+  background: #0b0e14;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.55rem 0.7rem;
+  font-family: inherit;
+  font-size: 0.9rem;
+}
+input:focus { outline: none; border-color: var(--accent); }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; margin-top: 0.5rem; }
+button {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.55rem 1rem;
+  cursor: pointer;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+button.primary { border-color: var(--ok); color: var(--ok); }
+button:hover { border-color: var(--accent); }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.alert-error {
+  background: rgba(248, 81, 73, 0.14);
+  border: 1px solid var(--bad);
+  color: var(--bad);
+  border-radius: 6px;
+  padding: 0.65rem 0.85rem;
+  margin-bottom: 1rem;
+  font-size: 0.88rem;
+}
+.muted { color: var(--muted); font-size: 0.85rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1><a href="{{$.BasePath}}/">← Dashboard</a> / Import Repository</h1>
+</header>
+<main>
+  <section class="card">
+    <h2>Clone GitHub Repository</h2>
+    <p class="muted">Clones into <code>{{.ProjectsRoot}}/&lt;project_id&gt;</code> and registers the project in Praxis.</p>
+    {{if .Error}}<div class="alert-error">{{.Error}}</div>{{end}}
+    <form method="POST" action="{{$.BasePath}}/projects/import">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <div class="field">
+        <label for="repo_url">GitHub Repository (owner/repo, HTTPS, or SSH)</label>
+        <input id="repo_url" type="text" name="repo_url" value="{{.RepoURL}}" placeholder="e.g. owner/repo or https://github.com/owner/repo.git" required>
+      </div>
+      <div class="field">
+        <label for="project_id">Project ID (optional — defaults to repository name)</label>
+        <input id="project_id" type="text" name="project_id" value="{{.ProjectID}}" placeholder="e.g. my-service">
+      </div>
+      <div class="field">
+        <label for="name">Display Name (optional)</label>
+        <input id="name" type="text" name="name" value="{{.Name}}" placeholder="e.g. My Service">
+      </div>
+      <div class="field">
+        <label for="target_branch">Target Branch</label>
+        <input id="target_branch" type="text" name="target_branch" value="{{.TargetBranch}}" placeholder="main">
+      </div>
+      <div class="actions">
+        <button class="primary" type="submit">Clone &amp; Register</button>
+        <a href="{{$.BasePath}}/">Cancel</a>
+      </div>
+    </form>
   </section>
 </main>
 </body>

@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -26,14 +28,20 @@ import (
 )
 
 const (
-	csrfCookieName = "praxis_csrf"
-	cspHeaderValue = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
+	csrfCookieName     = "praxis_csrf"
+	cspHeaderValue     = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
+	defaultProjectsDir = "/var/lib/praxis/projects"
+	gitOpTimeout       = 2 * time.Minute
 )
+
+var safeSlugPattern = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 
 // ServerOptions configures the Praxis WebUI HTTP server.
 type ServerOptions struct {
 	ListenAddr         string
 	BasePath           string
+	ProjectsRootDir    string
+	AllowFileGitRemote bool
 	DBPath             string
 	AppPaths           config.AppPaths
 	DefaultApprover    string
@@ -56,22 +64,43 @@ type diffLine struct {
 	Text  string
 }
 
+type projectSummary struct {
+	project.Project
+	LocalCopyPresent bool
+}
+
 type dashboardData struct {
-	Projects      any
+	Projects      []projectSummary
+	ProjectsRoot  string
 	Tasks         []task.Task
 	AwaitingCount int
 	Schedule      scheduler.ScheduleConfig
 	WindowEval    scheduler.WindowEvaluation
+	Notice        string
 	BasePath      string
 	CSRFToken     string
 }
 
 type taskDetailData struct {
 	Task      task.Task
+	Project   project.Project
+	CanPush   bool
 	Events    any
 	DiffLines []diffLine
+	Notice    string
 	BasePath  string
 	CSRFToken string
+}
+
+type projectImportFormData struct {
+	RepoURL      string
+	ProjectID    string
+	Name         string
+	TargetBranch string
+	ProjectsRoot string
+	Error        string
+	BasePath     string
+	CSRFToken    string
 }
 
 type scopeQuestion struct {
@@ -153,11 +182,16 @@ func NewServer(opts ServerOptions) (*Server, error) {
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET "+s.path("/healthz"), s.handleHealthz)
 	s.mux.HandleFunc("GET "+s.path("/"), s.handleDashboard)
+	s.mux.HandleFunc("GET "+s.path("/projects/import"), s.handleProjectImportForm)
+	s.mux.HandleFunc("POST "+s.path("/projects/import"), s.requireCSRF(s.handleProjectImport))
+	s.mux.HandleFunc("POST "+s.path("/projects/{id}/push"), s.requireCSRF(s.handleProjectPush))
+	s.mux.HandleFunc("POST "+s.path("/projects/{id}/cleanup"), s.requireCSRF(s.handleProjectCleanup))
 	s.mux.HandleFunc("GET "+s.path("/objectives/new"), s.handleObjectiveNew)
 	s.mux.HandleFunc("POST "+s.path("/objectives/refine"), s.requireCSRF(s.handleObjectiveRefine))
 	s.mux.HandleFunc("POST "+s.path("/objectives/enqueue"), s.requireCSRF(s.handleObjectiveEnqueue))
 	s.mux.HandleFunc("GET "+s.path("/tasks/{id}"), s.handleTaskDetail)
 	s.mux.HandleFunc("POST "+s.path("/tasks/{id}/promote"), s.requireCSRF(s.handleTaskPromote))
+	s.mux.HandleFunc("POST "+s.path("/tasks/{id}/push"), s.requireCSRF(s.handleTaskPush))
 	s.mux.HandleFunc("POST "+s.path("/tasks/{id}/reject"), s.requireCSRF(s.handleTaskReject))
 	s.mux.HandleFunc("POST "+s.path("/tasks/{id}/cancel"), s.requireCSRF(s.handleTaskCancel))
 	s.mux.HandleFunc("POST "+s.path("/tasks/{id}/retry"), s.requireCSRF(s.handleTaskRetry))
@@ -244,6 +278,15 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	summaries := make([]projectSummary, 0, len(projects))
+	for _, p := range projects {
+		info, statErr := os.Stat(p.RootPath)
+		summaries = append(summaries, projectSummary{
+			Project:          p,
+			LocalCopyPresent: statErr == nil && info.IsDir(),
+		})
+	}
+
 	tasks, err := store.List(r.Context())
 	if err != nil {
 		http.Error(w, fmt.Sprintf("list tasks: %v", err), http.StatusInternalServerError)
@@ -269,11 +312,13 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data := dashboardData{
-		Projects:      projects,
+		Projects:      summaries,
+		ProjectsRoot:  s.projectsRootDir(),
 		Tasks:         tasks,
 		AwaitingCount: awaiting,
 		Schedule:      schedCfg,
 		WindowEval:    schedCfg.EvaluateWindow(s.now(), 0),
+		Notice:        strings.TrimSpace(r.URL.Query().Get("notice")),
 		BasePath:      s.basePath,
 		CSRFToken:     token,
 	}
@@ -299,6 +344,14 @@ func (s *Server) handleTaskDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	proj, projErr := store.GetProject(r.Context(), t.ProjectID)
+	canPush := false
+	if projErr == nil && proj.GitRepo && t.State == task.StateSucceeded {
+		if info, statErr := os.Stat(proj.RootPath); statErr == nil && info.IsDir() {
+			canPush = true
+		}
+	}
+
 	events, err := store.ListEvents(r.Context(), id)
 	if err != nil {
 		events = nil
@@ -312,8 +365,11 @@ func (s *Server) handleTaskDetail(w http.ResponseWriter, r *http.Request) {
 
 	data := taskDetailData{
 		Task:      t,
+		Project:   proj,
+		CanPush:   canPush,
 		Events:    events,
 		DiffLines: parseDiffLines(s.loadTaskDiff(&t)),
+		Notice:    strings.TrimSpace(r.URL.Query().Get("notice")),
 		BasePath:  s.basePath,
 		CSRFToken: token,
 	}
@@ -439,11 +495,12 @@ func (s *Server) handleObjectiveNew(w http.ResponseWriter, r *http.Request) {
 	}
 	defer store.Close()
 
-	projects, err := store.ListProjects(r.Context())
+	allProjects, err := store.ListProjects(r.Context())
 	if err != nil {
 		http.Error(w, fmt.Sprintf("list projects: %v", err), http.StatusInternalServerError)
 		return
 	}
+	projects := filterActiveProjects(allProjects)
 
 	token, err := s.ensureCSRFCookie(w, r)
 	if err != nil {
@@ -478,11 +535,12 @@ func (s *Server) handleObjectiveRefine(w http.ResponseWriter, r *http.Request) {
 	}
 	defer store.Close()
 
-	projects, err := store.ListProjects(r.Context())
+	allProjects, err := store.ListProjects(r.Context())
 	if err != nil {
 		http.Error(w, fmt.Sprintf("list projects: %v", err), http.StatusInternalServerError)
 		return
 	}
+	projects := filterActiveProjects(allProjects)
 
 	token, err := s.ensureCSRFCookie(w, r)
 	if err != nil {
@@ -516,8 +574,12 @@ func (s *Server) handleObjectiveRefine(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := store.GetProject(r.Context(), projectID); err != nil {
-		data.Error = fmt.Sprintf("Project not found: %v", err)
+	if proj, err := store.GetProject(r.Context(), projectID); err != nil || !proj.Active {
+		if err != nil {
+			data.Error = fmt.Sprintf("Project not found: %v", err)
+		} else {
+			data.Error = fmt.Sprintf("Project %q is inactive (re-import repository before creating objectives).", projectID)
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusBadRequest)
 		_ = s.tmpl.ExecuteTemplate(w, "objective_new", data)
@@ -541,11 +603,12 @@ func (s *Server) handleObjectiveEnqueue(w http.ResponseWriter, r *http.Request) 
 	}
 	defer store.Close()
 
-	projects, err := store.ListProjects(r.Context())
+	allProjects, err := store.ListProjects(r.Context())
 	if err != nil {
 		http.Error(w, fmt.Sprintf("list projects: %v", err), http.StatusInternalServerError)
 		return
 	}
+	projects := filterActiveProjects(allProjects)
 
 	token, err := s.ensureCSRFCookie(w, r)
 	if err != nil {
@@ -587,8 +650,12 @@ func (s *Server) handleObjectiveEnqueue(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if _, err := store.GetProject(r.Context(), projectID); err != nil {
-		data.Error = fmt.Sprintf("Project not found: %v", err)
+	if proj, err := store.GetProject(r.Context(), projectID); err != nil || !proj.Active {
+		if err != nil {
+			data.Error = fmt.Sprintf("Project not found: %v", err)
+		} else {
+			data.Error = fmt.Sprintf("Project %q is inactive (re-import repository before creating objectives).", projectID)
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusBadRequest)
 		_ = s.tmpl.ExecuteTemplate(w, "objective_new", data)
@@ -641,6 +708,16 @@ func (s *Server) handleObjectiveEnqueue(w http.ResponseWriter, r *http.Request) 
 	}
 
 	http.Redirect(w, r, s.path("/tasks/"+url.PathEscape(taskID)), http.StatusSeeOther)
+}
+
+func filterActiveProjects(projects []project.Project) []project.Project {
+	out := make([]project.Project, 0, len(projects))
+	for _, p := range projects {
+		if p.Active {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func buildScopeQuestions(allowedScope, constraints string, answers map[string]string) []scopeQuestion {
@@ -737,6 +814,502 @@ func (s *Server) newObjectiveTaskID() (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("obj-%s-%s", s.now().UTC().Format("20060102-150405"), hex.EncodeToString(buf[:])), nil
+}
+
+func (s *Server) projectsRootDir() string {
+	dir := strings.TrimSpace(s.opts.ProjectsRootDir)
+	if dir == "" {
+		return defaultProjectsDir
+	}
+	return filepath.Clean(dir)
+}
+
+func (s *Server) handleProjectImportForm(w http.ResponseWriter, r *http.Request) {
+	token, err := s.ensureCSRFCookie(w, r)
+	if err != nil {
+		http.Error(w, "failed to generate csrf token", http.StatusInternalServerError)
+		return
+	}
+
+	data := projectImportFormData{
+		TargetBranch: "main",
+		ProjectsRoot: s.projectsRootDir(),
+		BasePath:     s.basePath,
+		CSRFToken:    token,
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.tmpl.ExecuteTemplate(w, "project_import", data); err != nil {
+		http.Error(w, fmt.Sprintf("render project import: %v", err), http.StatusInternalServerError)
+	}
+}
+
+func (s *Server) handleProjectImport(w http.ResponseWriter, r *http.Request) {
+	token, err := s.ensureCSRFCookie(w, r)
+	if err != nil {
+		http.Error(w, "failed to generate csrf token", http.StatusInternalServerError)
+		return
+	}
+
+	repoURL := strings.TrimSpace(r.FormValue("repo_url"))
+	projectID := strings.TrimSpace(r.FormValue("project_id"))
+	name := strings.TrimSpace(r.FormValue("name"))
+	branch := strings.TrimSpace(r.FormValue("target_branch"))
+	if branch == "" {
+		branch = "main"
+	}
+
+	renderErr := func(status int, msg string) {
+		data := projectImportFormData{
+			RepoURL:      repoURL,
+			ProjectID:    projectID,
+			Name:         name,
+			TargetBranch: branch,
+			ProjectsRoot: s.projectsRootDir(),
+			Error:        msg,
+			BasePath:     s.basePath,
+			CSRFToken:    token,
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(status)
+		_ = s.tmpl.ExecuteTemplate(w, "project_import", data)
+	}
+
+	cleanURL, derivedSlug, err := normalizeGitHubCloneURL(repoURL, s.opts.AllowFileGitRemote)
+	if err != nil {
+		renderErr(http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if projectID == "" {
+		projectID = derivedSlug
+	}
+	if !isSafeSlug(projectID) {
+		renderErr(http.StatusBadRequest, "Project ID must contain only letters, digits, '.', '_', or '-'.")
+		return
+	}
+	if !isSafeSlug(branch) && !isSafeBranchRef(branch) {
+		renderErr(http.StatusBadRequest, "Invalid target branch name.")
+		return
+	}
+	if name == "" {
+		name = projectID
+	}
+
+	rootBase, err := filepath.Abs(s.projectsRootDir())
+	if err != nil {
+		renderErr(http.StatusInternalServerError, fmt.Sprintf("Resolve projects root: %v", err))
+		return
+	}
+	if err := os.MkdirAll(rootBase, 0o755); err != nil {
+		renderErr(http.StatusInternalServerError, fmt.Sprintf("Create projects root: %v", err))
+		return
+	}
+	realBase, err := filepath.EvalSymlinks(rootBase)
+	if err != nil {
+		renderErr(http.StatusInternalServerError, fmt.Sprintf("Resolve projects root symlink: %v", err))
+		return
+	}
+
+	destDir := filepath.Join(realBase, projectID)
+	if !isStrictChildPath(realBase, destDir) {
+		renderErr(http.StatusBadRequest, "Target path escapes managed projects directory.")
+		return
+	}
+
+	store, err := s.openStore(r.Context())
+	if err != nil {
+		http.Error(w, fmt.Sprintf("open store: %v", err), http.StatusInternalServerError)
+		return
+	}
+	defer store.Close()
+
+	existing, existingErr := store.GetProject(r.Context(), projectID)
+	if existingErr == nil {
+		if _, statErr := os.Stat(existing.RootPath); statErr == nil {
+			renderErr(http.StatusConflict, fmt.Sprintf("Project %q already exists with an active local copy.", projectID))
+			return
+		}
+	}
+
+	if _, statErr := os.Lstat(destDir); statErr == nil {
+		renderErr(http.StatusConflict, fmt.Sprintf("Destination directory %q already exists.", destDir))
+		return
+	}
+
+	cloneArgs := []string{"clone", "--origin", "origin", "--branch", branch, "--", cleanURL, destDir}
+	if _, err := runGitCommand(r.Context(), realBase, cloneArgs...); err != nil {
+		_ = os.RemoveAll(destDir)
+		renderErr(http.StatusBadRequest, fmt.Sprintf("git clone failed: %v", err))
+		return
+	}
+
+	now := s.now()
+	if existingErr == nil {
+		existing.Name = name
+		existing.RootPath = destDir
+		existing.TargetBranch = branch
+		existing.Active = true
+		existing.GitRepo = true
+		existing.UpdatedAt = now
+		if err := store.UpdateProject(r.Context(), existing); err != nil {
+			_ = os.RemoveAll(destDir)
+			renderErr(http.StatusBadRequest, fmt.Sprintf("Update project: %v", err))
+			return
+		}
+	} else {
+		proj := project.Project{
+			ID:           projectID,
+			Name:         name,
+			RootPath:     destDir,
+			TargetBranch: branch,
+			Active:       true,
+			MaxAuthLevel: task.AuthLevelDevLocal,
+			GitRepo:      true,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+		if err := store.CreateProject(r.Context(), proj); err != nil {
+			_ = os.RemoveAll(destDir)
+			renderErr(http.StatusBadRequest, fmt.Sprintf("Register project: %v", err))
+			return
+		}
+	}
+
+	http.Redirect(w, r, s.path("/?notice="+url.QueryEscape("Repository imported: "+projectID)), http.StatusSeeOther)
+}
+
+func (s *Server) handleTaskPush(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	store, err := s.openStore(r.Context())
+	if err != nil {
+		http.Error(w, fmt.Sprintf("open store: %v", err), http.StatusInternalServerError)
+		return
+	}
+	defer store.Close()
+
+	t, err := store.Get(r.Context(), id)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("task not found: %v", err), http.StatusNotFound)
+		return
+	}
+	if t.State != task.StateSucceeded {
+		http.Error(w, "git push requires task to be promoted (state=succeeded)", http.StatusConflict)
+		return
+	}
+
+	proj, err := store.GetProject(r.Context(), t.ProjectID)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("project not found: %v", err), http.StatusNotFound)
+		return
+	}
+
+	branch, err := s.pushProjectOrigin(r.Context(), store, proj, true)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	_ = store.RecordEvent(r.Context(), t.ID, "git_pushed", fmt.Sprintf("pushed %s to origin via webui", branch))
+	http.Redirect(w, r, s.path("/tasks/"+url.PathEscape(id)+"?notice="+url.QueryEscape("Pushed "+branch+" to origin")), http.StatusSeeOther)
+}
+
+func (s *Server) handleProjectPush(w http.ResponseWriter, r *http.Request) {
+	projectID := r.PathValue("id")
+	store, err := s.openStore(r.Context())
+	if err != nil {
+		http.Error(w, fmt.Sprintf("open store: %v", err), http.StatusInternalServerError)
+		return
+	}
+	defer store.Close()
+
+	proj, err := store.GetProject(r.Context(), projectID)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("project not found: %v", err), http.StatusNotFound)
+		return
+	}
+
+	branch, err := s.pushProjectOrigin(r.Context(), store, proj, false)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	http.Redirect(w, r, s.path("/?notice="+url.QueryEscape("Pushed "+proj.ID+" ("+branch+") to origin")), http.StatusSeeOther)
+}
+
+func (s *Server) pushProjectOrigin(ctx context.Context, store *storage.SQLiteStore, proj project.Project, skipTaskCheck bool) (string, error) {
+	if !proj.GitRepo {
+		return "", fmt.Errorf("project %q is not a git repository", proj.ID)
+	}
+	info, err := os.Stat(proj.RootPath)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("local repository copy for %q is not present on VPS", proj.ID)
+	}
+
+	if !skipTaskCheck {
+		tasks, err := store.List(ctx)
+		if err != nil {
+			return "", fmt.Errorf("list tasks: %w", err)
+		}
+		hasPromoted := false
+		for _, t := range tasks {
+			if t.ProjectID == proj.ID && t.State == task.StateSucceeded {
+				hasPromoted = true
+				break
+			}
+		}
+		if !hasPromoted {
+			return "", fmt.Errorf("push blocked: project %q has no promoted (succeeded) tasks", proj.ID)
+		}
+	}
+
+	porcelain, err := runGitCommand(ctx, proj.RootPath, "status", "--porcelain")
+	if err != nil {
+		return "", fmt.Errorf("inspect repository status: %w", err)
+	}
+	if strings.TrimSpace(porcelain) != "" {
+		return "", fmt.Errorf("push blocked: working tree has uncommitted changes")
+	}
+
+	if _, err := runGitCommand(ctx, proj.RootPath, "remote", "get-url", "origin"); err != nil {
+		return "", fmt.Errorf("origin remote not configured: %w", err)
+	}
+
+	branch := strings.TrimSpace(proj.TargetBranch)
+	if branch == "" {
+		branch = "main"
+	}
+	if !isSafeSlug(branch) && !isSafeBranchRef(branch) {
+		return "", fmt.Errorf("unsafe target branch %q", branch)
+	}
+
+	refspec := fmt.Sprintf("HEAD:refs/heads/%s", branch)
+	if _, err := runGitCommand(ctx, proj.RootPath, "push", "origin", refspec); err != nil {
+		return "", fmt.Errorf("git push origin failed: %w", err)
+	}
+	return branch, nil
+}
+
+func (s *Server) handleProjectCleanup(w http.ResponseWriter, r *http.Request) {
+	projectID := r.PathValue("id")
+	store, err := s.openStore(r.Context())
+	if err != nil {
+		http.Error(w, fmt.Sprintf("open store: %v", err), http.StatusInternalServerError)
+		return
+	}
+	defer store.Close()
+
+	proj, err := store.GetProject(r.Context(), projectID)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("project not found: %v", err), http.StatusNotFound)
+		return
+	}
+
+	rootBase, err := filepath.Abs(s.projectsRootDir())
+	if err != nil {
+		http.Error(w, fmt.Sprintf("resolve projects root: %v", err), http.StatusInternalServerError)
+		return
+	}
+	realBase := filepath.Clean(rootBase)
+	if resolved, evalErr := filepath.EvalSymlinks(rootBase); evalErr == nil {
+		realBase = resolved
+	}
+
+	targetPath := filepath.Clean(proj.RootPath)
+	if resolvedTarget, evalErr := filepath.EvalSymlinks(targetPath); evalErr == nil {
+		targetPath = resolvedTarget
+	}
+	if !isStrictChildPath(realBase, targetPath) {
+		http.Error(w, fmt.Sprintf("cleanup refused: project path %q is outside managed projects directory %q", proj.RootPath, realBase), http.StatusForbidden)
+		return
+	}
+
+	tasks, err := store.List(r.Context())
+	if err != nil {
+		http.Error(w, fmt.Sprintf("list tasks: %v", err), http.StatusInternalServerError)
+		return
+	}
+	for _, t := range tasks {
+		if t.ProjectID != proj.ID {
+			continue
+		}
+		if t.State == task.StateRunning || t.State == task.StateAwaitingApproval || t.State == task.StateReady {
+			http.Error(w, fmt.Sprintf("cleanup blocked: task %q is still in state %s", t.ID, t.State), http.StatusConflict)
+			return
+		}
+	}
+
+	if info, statErr := os.Stat(targetPath); statErr == nil && info.IsDir() {
+		porcelain, gitErr := runGitCommand(r.Context(), targetPath, "status", "--porcelain")
+		if gitErr != nil {
+			http.Error(w, fmt.Sprintf("cleanup blocked: cannot verify clean git status: %v", gitErr), http.StatusConflict)
+			return
+		}
+		if strings.TrimSpace(porcelain) != "" {
+			http.Error(w, "cleanup blocked: repository has uncommitted changes", http.StatusConflict)
+			return
+		}
+
+		branch := strings.TrimSpace(proj.TargetBranch)
+		if branch == "" {
+			branch = "main"
+		}
+		if _, revErr := runGitCommand(r.Context(), targetPath, "rev-parse", "--verify", "refs/remotes/origin/"+branch); revErr == nil {
+			unpushed, logErr := runGitCommand(r.Context(), targetPath, "rev-list", "refs/remotes/origin/"+branch+"..HEAD")
+			if logErr == nil && strings.TrimSpace(unpushed) != "" {
+				http.Error(w, "cleanup blocked: local commits have not been pushed to origin", http.StatusConflict)
+				return
+			}
+		}
+
+		// Mark project inactive before removing directory because UpdateProject validates RootPath existence.
+		if proj.Active {
+			proj.Active = false
+			proj.UpdatedAt = s.now()
+			if err := store.UpdateProject(r.Context(), proj); err != nil {
+				http.Error(w, fmt.Sprintf("deactivate project before cleanup: %v", err), http.StatusInternalServerError)
+				return
+			}
+		}
+
+		if err := os.RemoveAll(targetPath); err != nil {
+			http.Error(w, fmt.Sprintf("remove local copy: %v", err), http.StatusInternalServerError)
+			return
+		}
+	}
+
+	if wtBase := strings.TrimSpace(s.opts.AppPaths.WorktreesDir); wtBase != "" && isSafeSlug(proj.ID) {
+		if absWT, wtErr := filepath.Abs(wtBase); wtErr == nil {
+			projWT := filepath.Join(absWT, proj.ID)
+			if isStrictChildPath(absWT, projWT) {
+				_ = os.RemoveAll(projWT)
+			}
+		}
+	}
+
+	http.Redirect(w, r, s.path("/?notice="+url.QueryEscape("Local copy cleaned: "+proj.ID)), http.StatusSeeOther)
+}
+
+func normalizeGitHubCloneURL(raw string, allowFileRemote bool) (string, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", errors.New("Repository URL or owner/repo is required.")
+	}
+	if strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, " \t\r\n\x00") {
+		return "", "", errors.New("Invalid repository URL.")
+	}
+
+	if allowFileRemote && (strings.HasPrefix(trimmed, "file://") || filepath.IsAbs(trimmed)) {
+		localPath := strings.TrimPrefix(trimmed, "file://")
+		base := strings.TrimSuffix(filepath.Base(filepath.Clean(localPath)), ".git")
+		if !isSafeSlug(base) {
+			return "", "", errors.New("Cannot derive safe project slug from local repository path.")
+		}
+		return trimmed, strings.ToLower(base), nil
+	}
+
+	if strings.HasPrefix(trimmed, "git@github.com:") {
+		pathPart := strings.TrimPrefix(trimmed, "git@github.com:")
+		owner, repo, err := splitGitHubOwnerRepo(pathPart)
+		if err != nil {
+			return "", "", err
+		}
+		return fmt.Sprintf("git@github.com:%s/%s.git", owner, repo), strings.ToLower(repo), nil
+	}
+
+	if !strings.Contains(trimmed, "://") && strings.Count(trimmed, "/") == 1 && !strings.Contains(trimmed, ":") {
+		owner, repo, err := splitGitHubOwnerRepo(trimmed)
+		if err != nil {
+			return "", "", err
+		}
+		return fmt.Sprintf("https://github.com/%s/%s.git", owner, repo), strings.ToLower(repo), nil
+	}
+
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Host, "github.com") {
+		return "", "", errors.New("Only https://github.com/<owner>/<repo>, git@github.com:<owner>/<repo>, or <owner>/<repo> are supported.")
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", errors.New("Repository URL must not embed credentials, query parameters, or fragments.")
+	}
+	owner, repo, err := splitGitHubOwnerRepo(strings.TrimPrefix(u.Path, "/"))
+	if err != nil {
+		return "", "", err
+	}
+	return fmt.Sprintf("https://github.com/%s/%s.git", owner, repo), strings.ToLower(repo), nil
+}
+
+func splitGitHubOwnerRepo(rawPath string) (string, string, error) {
+	cleaned := strings.Trim(rawPath, "/")
+	cleaned = strings.TrimSuffix(cleaned, ".git")
+	parts := strings.Split(cleaned, "/")
+	if len(parts) != 2 {
+		return "", "", errors.New("GitHub repository must follow <owner>/<repo>.")
+	}
+	owner, repo := parts[0], parts[1]
+	if !isSafeSlug(owner) || !isSafeSlug(repo) {
+		return "", "", errors.New("Invalid GitHub owner or repository name.")
+	}
+	return owner, repo, nil
+}
+
+func isSafeSlug(s string) bool {
+	if s == "" || s == "." || s == ".." || strings.HasPrefix(s, "-") || strings.Contains(s, "..") {
+		return false
+	}
+	return safeSlugPattern.MatchString(s)
+}
+
+func isSafeBranchRef(s string) bool {
+	if s == "" || strings.HasPrefix(s, "-") || strings.HasPrefix(s, "/") || strings.HasSuffix(s, "/") ||
+		strings.Contains(s, "..") || strings.Contains(s, "//") || strings.HasSuffix(s, ".lock") {
+		return false
+	}
+	for _, part := range strings.Split(s, "/") {
+		if !isSafeSlug(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func isStrictChildPath(baseDir, targetPath string) bool {
+	cleanBase := filepath.Clean(baseDir)
+	cleanTarget := filepath.Clean(targetPath)
+	rel, err := filepath.Rel(cleanBase, cleanTarget)
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
+func runGitCommand(parentCtx context.Context, dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(parentCtx, gitOpTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(minimalGitEnv(), "GIT_TERMINAL_PROMPT=0")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
+func minimalGitEnv() []string {
+	allowedKeys := []string{"PATH", "HOME", "USER", "LOGNAME", "SSH_AUTH_SOCK", "LANG", "LC_ALL", "GIT_SSH_COMMAND"}
+	env := make([]string, 0, len(allowedKeys)+1)
+	for _, k := range allowedKeys {
+		if v, ok := os.LookupEnv(k); ok && v != "" {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
 }
 
 func (s *Server) handleScheduleToggle(w http.ResponseWriter, r *http.Request) {

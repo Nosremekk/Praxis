@@ -455,3 +455,393 @@ func TestObjectiveCreationRefinementFlowWithBasePath(t *testing.T) {
 		t.Fatalf("task Objective missing refined acceptance checks: %s", created.Objective)
 	}
 }
+
+func TestNormalizeGitHubCloneURL(t *testing.T) {
+	tests := []struct {
+		name      string
+		raw       string
+		allowFile bool
+		wantURL   string
+		wantSlug  string
+		wantErr   bool
+	}{
+		{
+			name:     "shorthand owner/repo",
+			raw:      "AcmeOrg/My-Service",
+			wantURL:  "https://github.com/AcmeOrg/My-Service.git",
+			wantSlug: "my-service",
+		},
+		{
+			name:     "https github url",
+			raw:      "https://github.com/emerson/praxis.git",
+			wantURL:  "https://github.com/emerson/praxis.git",
+			wantSlug: "praxis",
+		},
+		{
+			name:     "ssh github url",
+			raw:      "git@github.com:emerson/praxis",
+			wantURL:  "git@github.com:emerson/praxis.git",
+			wantSlug: "praxis",
+		},
+		{
+			name:    "reject non-github host",
+			raw:     "https://gitlab.com/emerson/praxis.git",
+			wantErr: true,
+		},
+		{
+			name:    "reject embedded credentials",
+			raw:     "https://token@github.com/emerson/praxis.git",
+			wantErr: true,
+		},
+		{
+			name:    "reject option injection",
+			raw:     "--upload-pack=evil",
+			wantErr: true,
+		},
+		{
+			name:      "reject file remote by default",
+			raw:       "file:///tmp/origin.git",
+			allowFile: false,
+			wantErr:   true,
+		},
+		{
+			name:      "allow file remote in test mode",
+			raw:       "file:///tmp/demo-origin.git",
+			allowFile: true,
+			wantURL:   "file:///tmp/demo-origin.git",
+			wantSlug:  "demo-origin",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotURL, gotSlug, err := normalizeGitHubCloneURL(tc.raw, tc.allowFile)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("normalizeGitHubCloneURL(%q) = (%q, %q), want error", tc.raw, gotURL, gotSlug)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("normalizeGitHubCloneURL(%q) unexpected error: %v", tc.raw, err)
+			}
+			if gotURL != tc.wantURL || gotSlug != tc.wantSlug {
+				t.Fatalf("normalizeGitHubCloneURL(%q) = (%q, %q), want (%q, %q)", tc.raw, gotURL, gotSlug, tc.wantURL, tc.wantSlug)
+			}
+		})
+	}
+}
+
+func runGitTestCmd(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestProjectImportPushAndCleanupLifecycleWithBasePathAndCSRF(t *testing.T) {
+	tmpDir := t.TempDir()
+	projectsRoot := filepath.Join(tmpDir, "var-lib-praxis-projects")
+	worktreesRoot := filepath.Join(tmpDir, "worktrees")
+	dbPath := filepath.Join(tmpDir, "praxis.db")
+	evidenceDir := filepath.Join(tmpDir, "evidence")
+	ledgerPath := filepath.Join(tmpDir, "approvals.jsonl")
+
+	// 1. Setup bare origin repository with an initial commit on main
+	bareOrigin := filepath.Join(tmpDir, "widget-app.git")
+	if err := os.MkdirAll(bareOrigin, 0o755); err != nil {
+		t.Fatalf("MkdirAll bareOrigin: %v", err)
+	}
+	runGitTestCmd(t, bareOrigin, "init", "--bare", "-b", "main")
+
+	seedRepo := filepath.Join(tmpDir, "seed")
+	if err := os.MkdirAll(seedRepo, 0o755); err != nil {
+		t.Fatalf("MkdirAll seedRepo: %v", err)
+	}
+	runGitTestCmd(t, seedRepo, "init", "-b", "main")
+	runGitTestCmd(t, seedRepo, "config", "user.email", "seed@example.com")
+	runGitTestCmd(t, seedRepo, "config", "user.name", "Seed")
+	if err := os.WriteFile(filepath.Join(seedRepo, "README.md"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile seed README: %v", err)
+	}
+	runGitTestCmd(t, seedRepo, "add", "README.md")
+	runGitTestCmd(t, seedRepo, "commit", "-m", "initial")
+	runGitTestCmd(t, seedRepo, "remote", "add", "origin", bareOrigin)
+	runGitTestCmd(t, seedRepo, "push", "origin", "main")
+	initialCommit := runGitTestCmd(t, bareOrigin, "rev-parse", "refs/heads/main")
+
+	srv, err := NewServer(ServerOptions{
+		ListenAddr:         "127.0.0.1:8080",
+		BasePath:           "/praxis",
+		ProjectsRootDir:    projectsRoot,
+		AllowFileGitRemote: true,
+		DBPath:             dbPath,
+		AppPaths: config.AppPaths{
+			DBPath:             dbPath,
+			WorktreesDir:       worktreesRoot,
+			EvidenceDir:        evidenceDir,
+			ApprovalLedgerPath: ledgerPath,
+		},
+		DefaultApprover:    "test-operator",
+		ApprovalLedgerPath: ledgerPath,
+		Now:                func() time.Time { return time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	// Verify defaultProjectsDir fallback when ProjectsRootDir is unset
+	defaultSrv, err := NewServer(ServerOptions{
+		ListenAddr: "127.0.0.1:8080",
+		DBPath:     dbPath,
+	})
+	if err != nil {
+		t.Fatalf("NewServer default: %v", err)
+	}
+	if got := defaultSrv.projectsRootDir(); got != "/var/lib/praxis/projects" {
+		t.Fatalf("default projectsRootDir() = %q, want /var/lib/praxis/projects", got)
+	}
+
+	// 2. GET /praxis/projects/import issues CSRF cookie under /praxis/
+	getImpReq := httptest.NewRequest(http.MethodGet, "/praxis/projects/import", nil)
+	getImpRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(getImpRec, getImpReq)
+	if getImpRec.Code != http.StatusOK {
+		t.Fatalf("GET /praxis/projects/import status = %d, want 200: %s", getImpRec.Code, getImpRec.Body.String())
+	}
+	if !strings.Contains(getImpRec.Body.String(), "/praxis/projects/import") {
+		t.Fatalf("import page missing basePath action /praxis/projects/import")
+	}
+
+	var csrfCookie *http.Cookie
+	for _, c := range getImpRec.Result().Cookies() {
+		if c.Name == csrfCookieName {
+			csrfCookie = c
+			break
+		}
+	}
+	if csrfCookie == nil || csrfCookie.Value == "" || csrfCookie.Path != "/praxis/" {
+		t.Fatalf("unexpected csrf cookie: %+v", csrfCookie)
+	}
+
+	// 3. CSRF enforcement on import, push, and cleanup endpoints
+	for _, path := range []string{
+		"/praxis/projects/import",
+		"/praxis/projects/widget-app/push",
+		"/praxis/projects/widget-app/cleanup",
+		"/praxis/tasks/t-1/push",
+	} {
+		unauthReq := httptest.NewRequest(http.MethodPost, path, nil)
+		unauthRec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(unauthRec, unauthReq)
+		if unauthRec.Code != http.StatusForbidden {
+			t.Fatalf("POST %s without CSRF status = %d, want 403", path, unauthRec.Code)
+		}
+	}
+
+	// 4. POST /praxis/projects/import clones repository into projectsRoot/widget-app and registers project
+	importForm := url.Values{
+		"csrf_token":    {csrfCookie.Value},
+		"repo_url":      {"file://" + bareOrigin},
+		"name":          {"Widget App"},
+		"target_branch": {"main"},
+	}
+	impReq := httptest.NewRequest(http.MethodPost, "/praxis/projects/import", strings.NewReader(importForm.Encode()))
+	impReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	impReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	impReq.AddCookie(csrfCookie)
+	impRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(impRec, impReq)
+	if impRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /praxis/projects/import status = %d, want 303: %s", impRec.Code, impRec.Body.String())
+	}
+	if loc := impRec.Header().Get("Location"); !strings.HasPrefix(loc, "/praxis/?notice=") {
+		t.Fatalf("import redirect Location = %q, want prefix /praxis/?notice=", loc)
+	}
+
+	clonedDir := filepath.Join(projectsRoot, "widget-app")
+	if _, err := os.Stat(filepath.Join(clonedDir, ".git")); err != nil {
+		t.Fatalf("expected cloned .git directory at %s: %v", clonedDir, err)
+	}
+
+	// 5. Simulate a promoted commit locally in clonedDir and record task state
+	runGitTestCmd(t, clonedDir, "config", "user.email", "praxis@example.com")
+	runGitTestCmd(t, clonedDir, "config", "user.name", "Praxis Bot")
+	if err := os.WriteFile(filepath.Join(clonedDir, "README.md"), []byte("v2 promoted\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile promoted README: %v", err)
+	}
+	runGitTestCmd(t, clonedDir, "add", "README.md")
+	runGitTestCmd(t, clonedDir, "commit", "-m", "feat: promoted change")
+	promotedCommit := runGitTestCmd(t, clonedDir, "rev-parse", "HEAD")
+	if promotedCommit == initialCommit {
+		t.Fatalf("expected new local commit different from initialCommit")
+	}
+
+	ctx := context.Background()
+	store, err := storage.Open(ctx, dbPath, storage.Options{})
+	if err != nil {
+		t.Fatalf("storage.Open: %v", err)
+	}
+	pendingTask := task.Task{
+		ID:           "task-unpromoted",
+		ProjectID:    "widget-app",
+		Title:        "Awaiting review",
+		Objective:    "Not promoted yet",
+		Kind:         task.KindAgent,
+		AgentRequest: &provider.ExecutionRequest{Prompt: "noop"},
+		State:        task.StateAwaitingApproval,
+		MaxAttempts:  2,
+		Timeout:      time.Minute,
+	}
+	if err := store.Create(ctx, pendingTask); err != nil {
+		_ = store.Close()
+		t.Fatalf("Create pendingTask: %v", err)
+	}
+	_ = store.Close()
+
+	// 6. Push must be rejected (409) for a task that has not been promoted yet
+	pushForm := url.Values{"csrf_token": {csrfCookie.Value}}
+	prematurePushReq := httptest.NewRequest(http.MethodPost, "/praxis/tasks/task-unpromoted/push", strings.NewReader(pushForm.Encode()))
+	prematurePushReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	prematurePushReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	prematurePushReq.AddCookie(csrfCookie)
+	prematurePushRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(prematurePushRec, prematurePushReq)
+	if prematurePushRec.Code != http.StatusConflict {
+		t.Fatalf("push before promotion status = %d, want 409", prematurePushRec.Code)
+	}
+
+	// 7. Cleanup must be blocked (409) while unpushed commits or awaiting_approval tasks exist
+	prematureCleanReq := httptest.NewRequest(http.MethodPost, "/praxis/projects/widget-app/cleanup", strings.NewReader(pushForm.Encode()))
+	prematureCleanReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	prematureCleanReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	prematureCleanReq.AddCookie(csrfCookie)
+	prematureCleanRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(prematureCleanRec, prematureCleanReq)
+	if prematureCleanRec.Code != http.StatusConflict {
+		t.Fatalf("cleanup with awaiting_approval task status = %d, want 409", prematureCleanRec.Code)
+	}
+
+	// Mark task as promoted (StateSucceeded)
+	store2, err := storage.Open(ctx, dbPath, storage.Options{})
+	if err != nil {
+		t.Fatalf("storage.Open 2: %v", err)
+	}
+	tProm, err := store2.Get(ctx, "task-unpromoted")
+	if err != nil {
+		_ = store2.Close()
+		t.Fatalf("Get task: %v", err)
+	}
+	if err := task.Transition(&tProm, task.StateSucceeded, "promoted", time.Now().UTC()); err != nil {
+		_ = store2.Close()
+		t.Fatalf("Transition: %v", err)
+	}
+	if err := store2.Update(ctx, tProm); err != nil {
+		_ = store2.Close()
+		t.Fatalf("Update: %v", err)
+	}
+	_ = store2.Close()
+
+	// Cleanup still blocked before git push because local commit is ahead of origin/main
+	unpushedCleanReq := httptest.NewRequest(http.MethodPost, "/praxis/projects/widget-app/cleanup", strings.NewReader(pushForm.Encode()))
+	unpushedCleanReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	unpushedCleanReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	unpushedCleanReq.AddCookie(csrfCookie)
+	unpushedCleanRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(unpushedCleanRec, unpushedCleanReq)
+	if unpushedCleanRec.Code != http.StatusConflict {
+		t.Fatalf("cleanup with unpushed commit status = %d, want 409: %s", unpushedCleanRec.Code, unpushedCleanRec.Body.String())
+	}
+
+	// 8. POST /praxis/tasks/task-unpromoted/push pushes promoted commit to origin
+	validPushReq := httptest.NewRequest(http.MethodPost, "/praxis/tasks/task-unpromoted/push", strings.NewReader(pushForm.Encode()))
+	validPushReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	validPushReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	validPushReq.AddCookie(csrfCookie)
+	validPushRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(validPushRec, validPushReq)
+	if validPushRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /praxis/tasks/task-unpromoted/push status = %d, want 303: %s", validPushRec.Code, validPushRec.Body.String())
+	}
+
+	remoteHeadAfterPush := runGitTestCmd(t, bareOrigin, "rev-parse", "refs/heads/main")
+	if remoteHeadAfterPush != promotedCommit {
+		t.Fatalf("origin main HEAD = %s, want promoted commit %s", remoteHeadAfterPush, promotedCommit)
+	}
+
+	// Create a project worktree directory to verify cleanup removes managed worktrees too
+	projWorktreeDir := filepath.Join(worktreesRoot, "widget-app", "task-unpromoted-a1")
+	if err := os.MkdirAll(projWorktreeDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll projWorktreeDir: %v", err)
+	}
+
+	// 9. POST /praxis/projects/widget-app/cleanup removes local VPS clone and deactivates project
+	cleanReq := httptest.NewRequest(http.MethodPost, "/praxis/projects/widget-app/cleanup", strings.NewReader(pushForm.Encode()))
+	cleanReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	cleanReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	cleanReq.AddCookie(csrfCookie)
+	cleanRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(cleanRec, cleanReq)
+	if cleanRec.Code != http.StatusSeeOther {
+		t.Fatalf("POST /praxis/projects/widget-app/cleanup status = %d, want 303: %s", cleanRec.Code, cleanRec.Body.String())
+	}
+
+	if _, err := os.Stat(clonedDir); !os.IsNotExist(err) {
+		t.Fatalf("expected clonedDir %s to be removed, stat err = %v", clonedDir, err)
+	}
+	if _, err := os.Stat(filepath.Join(worktreesRoot, "widget-app")); !os.IsNotExist(err) {
+		t.Fatalf("expected project worktrees dir to be removed, stat err = %v", err)
+	}
+
+	store3, err := storage.Open(ctx, dbPath, storage.Options{})
+	if err != nil {
+		t.Fatalf("storage.Open 3: %v", err)
+	}
+	cleanedProj, err := store3.GetProject(ctx, "widget-app")
+	_ = store3.Close()
+	if err != nil {
+		t.Fatalf("GetProject widget-app: %v", err)
+	}
+	if cleanedProj.Active {
+		t.Fatalf("expected cleaned project Active = false, got true")
+	}
+
+	// 10. Verify cleanup refuses to delete arbitrary directories outside projectsRoot
+	outsideDir := filepath.Join(tmpDir, "outside-unmanaged-repo")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll outsideDir: %v", err)
+	}
+	store4, err := storage.Open(ctx, dbPath, storage.Options{})
+	if err != nil {
+		t.Fatalf("storage.Open 4: %v", err)
+	}
+	extProj := project.Project{
+		ID:           "unmanaged-proj",
+		Name:         "Unmanaged",
+		RootPath:     outsideDir,
+		TargetBranch: "main",
+		Active:       true,
+	}
+	if err := store4.CreateProject(ctx, extProj); err != nil {
+		_ = store4.Close()
+		t.Fatalf("CreateProject unmanaged: %v", err)
+	}
+	_ = store4.Close()
+
+	outsideCleanReq := httptest.NewRequest(http.MethodPost, "/praxis/projects/unmanaged-proj/cleanup", strings.NewReader(pushForm.Encode()))
+	outsideCleanReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	outsideCleanReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	outsideCleanReq.AddCookie(csrfCookie)
+	outsideCleanRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(outsideCleanRec, outsideCleanReq)
+	if outsideCleanRec.Code != http.StatusForbidden {
+		t.Fatalf("cleanup outside projectsRoot status = %d, want 403", outsideCleanRec.Code)
+	}
+	if _, err := os.Stat(outsideDir); err != nil {
+		t.Fatalf("outsideDir must remain untouched: %v", err)
+	}
+}
