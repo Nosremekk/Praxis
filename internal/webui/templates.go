@@ -101,6 +101,50 @@ button.danger { border-color: var(--bad); color: var(--bad); }
 }
 .btn-link:hover { border-color: var(--accent); text-decoration: none; }
 .muted { color: var(--muted); font-size: 0.85rem; }
+.cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 1.25rem;
+}
+.metrics-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 0.75rem;
+  margin-top: 0.5rem;
+}
+.metric-box {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.65rem 0.8rem;
+}
+.metric-label {
+  font-size: 0.78rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+.metric-value {
+  font-size: 1.2rem;
+  font-weight: 700;
+  margin: 0.2rem 0;
+}
+.progress-track {
+  width: 100%;
+  height: 6px;
+  background: #0b0e14;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+  margin: 0.35rem 0;
+}
+.progress-fill {
+  height: 100%;
+  background: var(--accent);
+}
+.progress-fill.ok { background: var(--ok); }
+.progress-fill.warn { background: var(--warn); }
+.progress-fill.bad { background: var(--bad); }
 @media (max-width: 720px) {
   table, thead, tbody, th, td, tr { display: block; }
   thead { display: none; }
@@ -120,6 +164,99 @@ button.danger { border-color: var(--bad); color: var(--bad); }
 </header>
 <main>
   {{if .Notice}}<div class="alert-ok">{{.Notice}}</div>{{end}}
+
+  <div class="cards-grid">
+    <section class="card" id="antigravity-quota-card">
+      <div class="row">
+        <h2>Antigravity CLI Quota (<code>{{.Quota.ProviderID}}</code>)</h2>
+        <div class="inline-actions">
+          <span class="badge {{.Quota.BadgeClass}}">{{.Quota.StateBadge}}</span>
+          {{if .Quota.CanRefresh}}
+          <form method="POST" action="{{$.BasePath}}/quota/refresh">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+            <button type="submit">Refresh Quota</button>
+          </form>
+          {{end}}
+        </div>
+      </div>
+      <p class="muted" style="margin: 0 0 0.5rem;">Observed: {{.Quota.ObservedAtText}}</p>
+      <div class="metrics-pair">
+        <div class="metric-box">
+          <div class="row">
+            <span class="metric-label">5h Window</span>
+            <span class="badge {{.Quota.Window5h.BadgeClass}}">{{.Quota.Window5h.StateBadge}}</span>
+          </div>
+          <div class="metric-value">{{.Quota.Window5h.RemainingText}}</div>
+          {{if .Quota.Window5h.Available}}
+          <div class="progress-track">
+            <div class="progress-fill {{if .Quota.Window5h.Exhausted}}bad{{else if .Quota.Window5h.Stale}}warn{{else}}ok{{end}}" style="width: {{.Quota.Window5h.BarWidthPct}}%;"></div>
+          </div>
+          {{end}}
+          <div class="muted">Reset: {{.Quota.Window5h.ResetAtText}}</div>
+        </div>
+        <div class="metric-box">
+          <div class="row">
+            <span class="metric-label">Weekly Window</span>
+            <span class="badge {{.Quota.Weekly.BadgeClass}}">{{.Quota.Weekly.StateBadge}}</span>
+          </div>
+          <div class="metric-value">{{.Quota.Weekly.RemainingText}}</div>
+          {{if .Quota.Weekly.Available}}
+          <div class="progress-track">
+            <div class="progress-fill {{if .Quota.Weekly.Exhausted}}bad{{else if .Quota.Weekly.Stale}}warn{{else}}ok{{end}}" style="width: {{.Quota.Weekly.BarWidthPct}}%;"></div>
+          </div>
+          {{end}}
+          <div class="muted">Reset: {{.Quota.Weekly.ResetAtText}}</div>
+        </div>
+      </div>
+      {{if .Quota.Groups}}
+      <table style="margin-top: 0.75rem;">
+        <thead>
+          <tr>
+            <th>Group</th>
+            <th>5h Remaining</th>
+            <th>Weekly Remaining</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Quota.Groups}}
+          <tr>
+            <td>{{.GroupName}}</td>
+            <td>{{.Window5h.RemainingText}}</td>
+            <td>{{.Weekly.RemainingText}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+      {{end}}
+    </section>
+
+    <section class="card" id="vps-disk-card">
+      <div class="row">
+        <h2>VPS Disk Space</h2>
+        <span class="badge {{.Disk.BadgeClass}}">{{.Disk.StateBadge}}</span>
+      </div>
+      <p class="muted" style="margin: 0 0 0.5rem;">Path: <code>{{.Disk.Path}}</code> | Total: {{.Disk.TotalText}}</p>
+      {{if .Disk.Available}}
+      <div class="progress-track">
+        <div class="progress-fill {{if eq .Disk.StateBadge "low_space"}}bad{{else if eq .Disk.StateBadge "warning"}}warn{{else}}ok{{end}}" style="width: {{.Disk.BarWidthPct}}%;"></div>
+      </div>
+      <div class="metrics-pair">
+        <div class="metric-box">
+          <div class="metric-label">Free Space</div>
+          <div class="metric-value">{{.Disk.FreeText}}</div>
+          <div class="muted">{{.Disk.FreePctText}} available</div>
+        </div>
+        <div class="metric-box">
+          <div class="metric-label">Used Space</div>
+          <div class="metric-value">{{.Disk.UsedText}}</div>
+          <div class="muted">{{.Disk.UsedPctText}} used</div>
+        </div>
+      </div>
+      {{else}}
+      <p class="muted">Disk metrics unavailable{{if .Disk.Error}}: {{.Disk.Error}}{{end}}</p>
+      {{end}}
+    </section>
+  </div>
 
   <section class="card">
     <h2>Projects ({{.ProjectsRoot}})</h2>

@@ -15,7 +15,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"praxis/internal/config"
@@ -28,10 +30,12 @@ import (
 )
 
 const (
-	csrfCookieName     = "praxis_csrf"
-	cspHeaderValue     = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
-	defaultProjectsDir = "/var/lib/praxis/projects"
-	gitOpTimeout       = 2 * time.Minute
+	csrfCookieName        = "praxis_csrf"
+	cspHeaderValue        = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
+	defaultProjectsDir    = "/var/lib/praxis/projects"
+	gitOpTimeout          = 2 * time.Minute
+	antigravityProviderID = "antigravity-cli"
+	defaultQuotaMaxAge    = 15 * time.Minute
 )
 
 var safeSlugPattern = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
@@ -47,6 +51,9 @@ type ServerOptions struct {
 	DefaultApprover    string
 	ApprovalLedgerPath string
 	Now                func() time.Time
+	QuotaObserver      provider.QuotaObserver
+	DiskProbePath      string
+	DiskStatFunc       func(string) (DiskStats, error)
 }
 
 // Server serves the Praxis WebUI dashboard and task approval endpoints.
@@ -57,6 +64,59 @@ type Server struct {
 	mux        *http.ServeMux
 	tmpl       *template.Template
 	now        func() time.Time
+	diskStatFn func(string) (DiskStats, error)
+}
+
+// DiskStats holds deterministic filesystem capacity measurements in bytes.
+type DiskStats struct {
+	TotalBytes uint64
+	FreeBytes  uint64
+	UsedBytes  uint64
+}
+
+type quotaWindowSummary struct {
+	Label            string
+	Available        bool
+	Disabled         bool
+	Exhausted        bool
+	Stale            bool
+	RemainingText    string
+	RemainingPercent float64
+	BarWidthPct      int
+	StateBadge       string
+	BadgeClass       string
+	ResetAtText      string
+}
+
+type quotaGroupRow struct {
+	GroupName string
+	Window5h  quotaWindowSummary
+	Weekly    quotaWindowSummary
+}
+
+type quotaCardView struct {
+	ProviderID     string
+	StateBadge     string
+	BadgeClass     string
+	ObservedAtText string
+	Window5h       quotaWindowSummary
+	Weekly         quotaWindowSummary
+	Groups         []quotaGroupRow
+	CanRefresh     bool
+}
+
+type diskCardView struct {
+	Path        string
+	Available   bool
+	StateBadge  string
+	BadgeClass  string
+	TotalText   string
+	UsedText    string
+	FreeText    string
+	UsedPctText string
+	FreePctText string
+	BarWidthPct int
+	Error       string
 }
 
 type diffLine struct {
@@ -76,6 +136,8 @@ type dashboardData struct {
 	AwaitingCount int
 	Schedule      scheduler.ScheduleConfig
 	WindowEval    scheduler.WindowEvaluation
+	Quota         quotaCardView
+	Disk          diskCardView
 	Notice        string
 	BasePath      string
 	CSRFToken     string
@@ -162,6 +224,11 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		nowFn = time.Now
 	}
 
+	diskStatFn := opts.DiskStatFunc
+	if diskStatFn == nil {
+		diskStatFn = readLocalDiskStats
+	}
+
 	s := &Server{
 		opts:       opts,
 		listenAddr: addr,
@@ -169,6 +236,7 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		mux:        http.NewServeMux(),
 		tmpl:       tmpl,
 		now:        nowFn,
+		diskStatFn: diskStatFn,
 	}
 	s.registerRoutes()
 	if s.basePath != "" {
@@ -196,6 +264,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST "+s.path("/tasks/{id}/cancel"), s.requireCSRF(s.handleTaskCancel))
 	s.mux.HandleFunc("POST "+s.path("/tasks/{id}/retry"), s.requireCSRF(s.handleTaskRetry))
 	s.mux.HandleFunc("POST "+s.path("/schedule/toggle"), s.requireCSRF(s.handleScheduleToggle))
+	s.mux.HandleFunc("POST "+s.path("/quota/refresh"), s.requireCSRF(s.handleQuotaRefresh))
 }
 
 // Handler returns the HTTP handler wrapped with security headers.
@@ -311,13 +380,19 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := s.now()
+	quotaObs, _ := store.LatestQuotaObservations(r.Context(), antigravityProviderID)
+	quotaSnaps, _ := store.ListProviderSnapshots(r.Context(), antigravityProviderID, "quota", 1)
+
 	data := dashboardData{
 		Projects:      summaries,
 		ProjectsRoot:  s.projectsRootDir(),
 		Tasks:         tasks,
 		AwaitingCount: awaiting,
 		Schedule:      schedCfg,
-		WindowEval:    schedCfg.EvaluateWindow(s.now(), 0),
+		WindowEval:    schedCfg.EvaluateWindow(now, 0),
+		Quota:         s.buildQuotaCardView(now, quotaObs, quotaSnaps),
+		Disk:          s.buildDiskCardView(schedCfg.Resources.MinFreeDiskMB),
 		Notice:        strings.TrimSpace(r.URL.Query().Get("notice")),
 		BasePath:      s.basePath,
 		CSRFToken:     token,
@@ -1338,6 +1413,492 @@ func (s *Server) handleScheduleToggle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.Redirect(w, r, s.path("/"), http.StatusSeeOther)
+}
+
+func (s *Server) handleQuotaRefresh(w http.ResponseWriter, r *http.Request) {
+	obs := s.opts.QuotaObserver
+	if obs == nil {
+		obs = provider.NewAntigravityCLIProvider(provider.DefaultSafeAntigravityCLIConfig(nil))
+	}
+
+	store, err := s.openStore(r.Context())
+	if err != nil {
+		http.Error(w, fmt.Sprintf("open store: %v", err), http.StatusInternalServerError)
+		return
+	}
+	defer store.Close()
+
+	snap, obsErr := obs.ObserveQuota(r.Context())
+	if strings.TrimSpace(snap.ProviderID) == "" {
+		snap.ProviderID = antigravityProviderID
+	}
+	if snap.ObservedAt.IsZero() {
+		snap.ObservedAt = s.now().UTC()
+	}
+	if snap.ParseStatus == "" {
+		if obsErr != nil {
+			snap.ParseStatus = "error"
+		} else {
+			snap.ParseStatus = "incompatible"
+		}
+	}
+	if err := store.SaveQuotaSnapshot(r.Context(), snap); err != nil {
+		http.Error(w, fmt.Sprintf("save quota snapshot: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	notice := fmt.Sprintf("Quota refreshed (%s: %d buckets)", snap.ProviderID, len(snap.Buckets))
+	if obsErr != nil {
+		notice = fmt.Sprintf("Quota refresh recorded status=%s", snap.ParseStatus)
+	} else if snap.ParseStatus != "ok" {
+		notice = fmt.Sprintf("Quota refresh status: %s", snap.ParseStatus)
+	}
+	http.Redirect(w, r, s.path("/?notice="+url.QueryEscape(notice)), http.StatusSeeOther)
+}
+
+func classifyQuotaWindowKind(window, bucketID string) string {
+	for _, candidate := range []string{window, bucketID} {
+		w := strings.ToLower(strings.TrimSpace(candidate))
+		if w == "" {
+			continue
+		}
+		switch {
+		case w == "5h" || strings.Contains(w, "5h") || strings.Contains(w, "5-hour") ||
+			strings.Contains(w, "5_hour") || strings.Contains(w, "5hour") || strings.Contains(w, "five_hour"):
+			return "5h"
+		case w == "weekly" || w == "7d" || w == "week" || strings.Contains(w, "week") || strings.Contains(w, "7d"):
+			return "weekly"
+		}
+	}
+	return ""
+}
+
+func unavailableQuotaWindow(label string) quotaWindowSummary {
+	return quotaWindowSummary{
+		Label:         label,
+		Available:     false,
+		RemainingText: "indisponível",
+		StateBadge:    "indisponível",
+		BadgeClass:    "",
+		ResetAtText:   "—",
+	}
+}
+
+func summarizeSingleQuotaBucket(label string, b provider.QuotaBucketObservation, now time.Time) quotaWindowSummary {
+	resetText := "—"
+	if b.ResetAt != nil && !b.ResetAt.IsZero() {
+		resetText = b.ResetAt.UTC().Format("2006-01-02 15:04 UTC")
+	}
+
+	if b.Validity == provider.QuotaValidityIncompatible {
+		return quotaWindowSummary{
+			Label:         label,
+			RemainingText: "incompatível",
+			StateBadge:    "incompatible",
+			BadgeClass:    "badge-failed",
+			ResetAtText:   resetText,
+		}
+	}
+
+	if b.Disabled {
+		return quotaWindowSummary{
+			Label:         label,
+			Disabled:      true,
+			RemainingText: "desativada",
+			StateBadge:    "disabled",
+			BadgeClass:    "",
+			ResetAtText:   resetText,
+		}
+	}
+
+	if b.RemainingPercent == nil {
+		return quotaWindowSummary{
+			Label:         label,
+			RemainingText: "desconhecido",
+			StateBadge:    "desconhecido",
+			BadgeClass:    "",
+			ResetAtText:   resetText,
+		}
+	}
+
+	pct := *b.RemainingPercent
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	barPct := int(pct + 0.5)
+	stale := b.IsStale(now, defaultQuotaMaxAge) || (b.ResetAt != nil && now.After(*b.ResetAt) && b.ObservedAt.Before(*b.ResetAt))
+	exhausted := pct <= 0
+
+	stateBadge := "valid"
+	badgeClass := "badge-succeeded"
+	switch {
+	case exhausted:
+		stateBadge = "exhausted"
+		badgeClass = "badge-failed"
+	case stale:
+		stateBadge = "stale"
+		badgeClass = "badge-awaiting_approval"
+	case pct < 20:
+		stateBadge = "low"
+		badgeClass = "badge-awaiting_approval"
+	}
+
+	return quotaWindowSummary{
+		Label:            label,
+		Available:        true,
+		Exhausted:        exhausted,
+		Stale:            stale,
+		RemainingText:    fmt.Sprintf("%.1f%%", pct),
+		RemainingPercent: pct,
+		BarWidthPct:      barPct,
+		StateBadge:       stateBadge,
+		BadgeClass:       badgeClass,
+		ResetAtText:      resetText,
+	}
+}
+
+func aggregateQuotaWindow(label string, items []quotaWindowSummary) quotaWindowSummary {
+	if len(items) == 0 {
+		return unavailableQuotaWindow(label)
+	}
+	var chosen *quotaWindowSummary
+	allDisabled := true
+	hasIncompatible := false
+	for i := range items {
+		it := &items[i]
+		if !it.Disabled {
+			allDisabled = false
+		}
+		if it.StateBadge == "incompatible" {
+			hasIncompatible = true
+		}
+		if !it.Available {
+			continue
+		}
+		if chosen == nil || it.RemainingPercent < chosen.RemainingPercent {
+			chosen = it
+		}
+	}
+	if chosen != nil {
+		agg := *chosen
+		agg.Label = label
+		for _, it := range items {
+			if it.Stale && !agg.Exhausted {
+				agg.Stale = true
+				agg.StateBadge = "stale"
+				agg.BadgeClass = "badge-awaiting_approval"
+			}
+		}
+		return agg
+	}
+	if allDisabled {
+		return quotaWindowSummary{
+			Label:         label,
+			Disabled:      true,
+			RemainingText: "desativada",
+			StateBadge:    "disabled",
+			ResetAtText:   "—",
+		}
+	}
+	if hasIncompatible {
+		return quotaWindowSummary{
+			Label:         label,
+			RemainingText: "incompatível",
+			StateBadge:    "incompatible",
+			BadgeClass:    "badge-failed",
+			ResetAtText:   "—",
+		}
+	}
+	return quotaWindowSummary{
+		Label:         label,
+		RemainingText: "desconhecido",
+		StateBadge:    "desconhecido",
+		ResetAtText:   "—",
+	}
+}
+
+func (s *Server) buildQuotaCardView(now time.Time, obs []provider.QuotaBucketObservation, snaps []storage.ProviderSnapshotRecord) quotaCardView {
+	view := quotaCardView{
+		ProviderID:     antigravityProviderID,
+		StateBadge:     "desconhecido",
+		ObservedAtText: "nenhuma observação registrada",
+		Window5h:       unavailableQuotaWindow("5h Window"),
+		Weekly:         unavailableQuotaWindow("Weekly Window"),
+		CanRefresh:     true,
+	}
+
+	var latestObs time.Time
+	if len(snaps) > 0 && !snaps[0].ObservedAt.IsZero() {
+		latestObs = snaps[0].ObservedAt
+		if snaps[0].ParseStatus != "ok" && len(obs) == 0 {
+			view.StateBadge = snaps[0].ParseStatus
+			view.BadgeClass = "badge-failed"
+			view.ObservedAtText = latestObs.UTC().Format("2006-01-02 15:04 UTC")
+			return view
+		}
+	}
+
+	if len(obs) == 0 {
+		return view
+	}
+
+	type groupAcc struct {
+		name    string
+		win5h   []quotaWindowSummary
+		weekly  []quotaWindowSummary
+		hasData bool
+	}
+	groupsMap := make(map[string]*groupAcc)
+	var groupOrder []string
+	var all5h []quotaWindowSummary
+	var allWeekly []quotaWindowSummary
+
+	for _, b := range obs {
+		if b.ObservedAt.After(latestObs) {
+			latestObs = b.ObservedAt
+		}
+		gName := strings.TrimSpace(b.QuotaGroup)
+		if gName == "" {
+			gName = "default"
+		}
+		acc, exists := groupsMap[gName]
+		if !exists {
+			acc = &groupAcc{name: gName}
+			groupsMap[gName] = acc
+			groupOrder = append(groupOrder, gName)
+		}
+		kind := classifyQuotaWindowKind(b.Window, b.BucketID)
+		switch kind {
+		case "5h":
+			sum := summarizeSingleQuotaBucket("5h", b, now)
+			acc.win5h = append(acc.win5h, sum)
+			acc.hasData = true
+			all5h = append(all5h, sum)
+		case "weekly":
+			sum := summarizeSingleQuotaBucket("Weekly", b, now)
+			acc.weekly = append(acc.weekly, sum)
+			acc.hasData = true
+			allWeekly = append(allWeekly, sum)
+		}
+	}
+
+	sort.Strings(groupOrder)
+	for _, gName := range groupOrder {
+		acc := groupsMap[gName]
+		if !acc.hasData {
+			continue
+		}
+		view.Groups = append(view.Groups, quotaGroupRow{
+			GroupName: gName,
+			Window5h:  aggregateQuotaWindow("5h", acc.win5h),
+			Weekly:    aggregateQuotaWindow("Weekly", acc.weekly),
+		})
+	}
+
+	view.Window5h = aggregateQuotaWindow("5h Window", all5h)
+	view.Weekly = aggregateQuotaWindow("Weekly Window", allWeekly)
+	if !latestObs.IsZero() {
+		view.ObservedAtText = latestObs.UTC().Format("2006-01-02 15:04 UTC")
+	}
+
+	switch {
+	case view.Window5h.Exhausted || view.Weekly.Exhausted:
+		view.StateBadge = "exhausted"
+		view.BadgeClass = "badge-failed"
+	case view.Window5h.Stale || view.Weekly.Stale:
+		view.StateBadge = "stale"
+		view.BadgeClass = "badge-awaiting_approval"
+	case view.Window5h.Available || view.Weekly.Available:
+		view.StateBadge = "observed"
+		view.BadgeClass = "badge-succeeded"
+	default:
+		view.StateBadge = "desconhecido"
+		view.BadgeClass = ""
+	}
+	return view
+}
+
+func (s *Server) diskProbeCandidates() []string {
+	var raw []string
+	if p := strings.TrimSpace(s.opts.DiskProbePath); p != "" {
+		raw = append(raw, p)
+	}
+	if p := strings.TrimSpace(s.opts.ProjectsRootDir); p != "" {
+		raw = append(raw, p)
+	}
+	if p := strings.TrimSpace(s.opts.AppPaths.DataDir); p != "" {
+		raw = append(raw, p)
+	}
+	if p := strings.TrimSpace(s.dbPath()); p != "" {
+		raw = append(raw, filepath.Dir(p))
+	}
+	raw = append(raw, defaultProjectsDir, ".")
+	return raw
+}
+
+func resolveExistingProbePath(p string) string {
+	cur := filepath.Clean(strings.TrimSpace(p))
+	if cur == "" {
+		return ""
+	}
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return ""
+}
+
+func readLocalDiskStats(path string) (DiskStats, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return DiskStats{}, err
+	}
+	if st.Bsize <= 0 {
+		return DiskStats{}, fmt.Errorf("invalid filesystem block size %d", st.Bsize)
+	}
+	bsize := uint64(st.Bsize)
+	total := st.Blocks * bsize
+	freeAvail := st.Bavail * bsize
+	freeAll := st.Bfree * bsize
+	var used uint64
+	if total >= freeAll {
+		used = total - freeAll
+	}
+	if freeAvail > total {
+		freeAvail = total
+	}
+	return DiskStats{
+		TotalBytes: total,
+		FreeBytes:  freeAvail,
+		UsedBytes:  used,
+	}, nil
+}
+
+func formatByteSize(b uint64) string {
+	const (
+		kib = 1024
+		mib = 1024 * kib
+		gib = 1024 * mib
+		tib = 1024 * gib
+	)
+	switch {
+	case b >= tib:
+		return fmt.Sprintf("%.2f TiB", float64(b)/float64(tib))
+	case b >= gib:
+		return fmt.Sprintf("%.2f GiB", float64(b)/float64(gib))
+	case b >= mib:
+		return fmt.Sprintf("%.1f MiB", float64(b)/float64(mib))
+	case b >= kib:
+		return fmt.Sprintf("%.1f KiB", float64(b)/float64(kib))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func (s *Server) buildDiskCardView(minFreeMB int64) diskCardView {
+	probePath := ""
+	if explicit := strings.TrimSpace(s.opts.DiskProbePath); explicit != "" && s.opts.DiskStatFunc != nil {
+		probePath = filepath.Clean(explicit)
+	} else {
+		for _, cand := range s.diskProbeCandidates() {
+			if resolved := resolveExistingProbePath(cand); resolved != "" {
+				probePath = resolved
+				break
+			}
+		}
+	}
+	if probePath == "" {
+		return diskCardView{
+			Path:        "indisponível",
+			Available:   false,
+			StateBadge:  "indisponível",
+			TotalText:   "indisponível",
+			UsedText:    "indisponível",
+			FreeText:    "indisponível",
+			UsedPctText: "—",
+			FreePctText: "—",
+		}
+	}
+
+	st, err := s.diskStatFn(probePath)
+	if err != nil || st.TotalBytes == 0 {
+		errMsg := "filesystem metrics unavailable"
+		if err != nil {
+			errMsg = err.Error()
+		}
+		return diskCardView{
+			Path:        probePath,
+			Available:   false,
+			StateBadge:  "indisponível",
+			BadgeClass:  "badge-failed",
+			TotalText:   "indisponível",
+			UsedText:    "indisponível",
+			FreeText:    "indisponível",
+			UsedPctText: "—",
+			FreePctText: "—",
+			Error:       errMsg,
+		}
+	}
+
+	used := st.UsedBytes
+	if used == 0 && st.TotalBytes > st.FreeBytes {
+		used = st.TotalBytes - st.FreeBytes
+	}
+	if used > st.TotalBytes {
+		used = st.TotalBytes
+	}
+	free := st.FreeBytes
+	if free > st.TotalBytes {
+		free = st.TotalBytes
+	}
+
+	usedPct := (float64(used) / float64(st.TotalBytes)) * 100.0
+	freePct := (float64(free) / float64(st.TotalBytes)) * 100.0
+	barPct := int(usedPct + 0.5)
+	if barPct < 0 {
+		barPct = 0
+	}
+	if barPct > 100 {
+		barPct = 100
+	}
+
+	if minFreeMB <= 0 {
+		minFreeMB = 1024
+	}
+	minFreeBytes := uint64(minFreeMB) * 1024 * 1024
+
+	stateBadge := "healthy"
+	badgeClass := "badge-succeeded"
+	switch {
+	case free < minFreeBytes || usedPct >= 90.0:
+		stateBadge = "low_space"
+		badgeClass = "badge-failed"
+	case usedPct >= 80.0:
+		stateBadge = "warning"
+		badgeClass = "badge-awaiting_approval"
+	}
+
+	return diskCardView{
+		Path:        probePath,
+		Available:   true,
+		StateBadge:  stateBadge,
+		BadgeClass:  badgeClass,
+		TotalText:   formatByteSize(st.TotalBytes),
+		UsedText:    formatByteSize(used),
+		FreeText:    formatByteSize(free),
+		UsedPctText: fmt.Sprintf("%.1f%%", usedPct),
+		FreePctText: fmt.Sprintf("%.1f%%", freePct),
+		BarWidthPct: barPct,
+	}
 }
 
 func (s *Server) taskEvidenceDir(t *task.Task) string {
