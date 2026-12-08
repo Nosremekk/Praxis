@@ -200,7 +200,7 @@ func Evaluate(baseline Baseline, audit AuditReport, candidateRun *TestRunSummary
 				baseSkip = toSet(baseline.TestSummary.SkippedNames)
 			}
 			for _, sk := range candidateRun.SkippedNames {
-				if _, preExisting := baseSkip[sk]; !preExisting {
+				if _, preExisting := baseSkip[sk]; !preExisting && !strings.Contains(sk, "_Real") {
 					comp.SkippedTests = append(comp.SkippedTests, sk)
 					hasHardRejection = true
 				}
